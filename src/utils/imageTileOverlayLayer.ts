@@ -90,8 +90,9 @@ export function createImageTileOverlayLayer(
 const GL_DEPTH_BITS = 0x0d56;
 
 /**
- * Give a new layer's WebGL renderer its depth-buffer size before any tile is
- * drawn. GeoJS's WebGL tile layer offsets each tile in depth by a multiple of
+ * Give a new tile layer's WebGL renderer its depth-buffer size before any
+ * tile is drawn. Call it right after `createLayer("osm", ...)` for any tile
+ * layer with its own renderer (`autoshareRenderer: false`). GeoJS's WebGL tile layer offsets each tile in depth by a multiple of
  * 2^-DEPTH_BITS when it draws the tile (webgl/tileLayer.js `_drawTile`), but
  * the renderer reads DEPTH_BITS only while rendering its first frame (vgl
  * renderer `render`). A tile drawn before that frame got 2^-null = 1: a
@@ -101,7 +102,7 @@ const GL_DEPTH_BITS = 0x0d56;
  * the overlay stayed blank; a multi-level image recovered on the next zoom.
  * Nothing to do for a non-WebGL renderer or one that already knows its size.
  */
-function readDepthBitsNow(layer: IGeoJSOsmLayer): void {
+export function readDepthBitsNow(layer: IGeoJSOsmLayer): void {
   const renderer = layer.renderer?.();
   const contextRenderer = renderer?.contextRenderer?.();
   if (!contextRenderer || contextRenderer.m_depthBits) {

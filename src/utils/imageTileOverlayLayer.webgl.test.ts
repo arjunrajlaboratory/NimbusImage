@@ -1,7 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import geojs from "geojs";
 
-import { createImageTileOverlayLayer } from "./imageTileOverlayLayer";
+import {
+  createImageTileOverlayLayer,
+  readDepthBitsNow,
+} from "./imageTileOverlayLayer";
 
 /**
  * Real GeoJS with its mock WebGL (DEPTH_BITS = 16), so the tile layer's own
@@ -73,5 +76,16 @@ describe("createImageTileOverlayLayer depth offset", () => {
       expect(quad.zOffset).toBeGreaterThan(0);
       expect(quad.zOffset).toBeLessThan(1e-3);
     }
+  });
+
+  it("gives any tile layer with its own renderer its depth size", () => {
+    // The viewer's image layers, annotation overview raster and minimap are
+    // plain osm layers with autoshareRenderer false: the same race.
+    const params = geojs.util.pixelCoordinateParams(node, 1024, 1024, 256, 256);
+    params.layer.autoshareRenderer = false;
+    const layer = map.createLayer("osm", params.layer);
+    expect(layer.renderer().contextRenderer().m_depthBits).toBeNull();
+    readDepthBitsNow(layer);
+    expect(layer.renderer().contextRenderer().m_depthBits).toBe(16);
   });
 });

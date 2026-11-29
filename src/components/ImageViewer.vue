@@ -258,7 +258,10 @@ import transcriptsStore from "@/store/transcripts";
 import TranscriptOverlay from "@/components/TranscriptOverlay.vue";
 import scalarMapsStore from "@/store/scalarMaps";
 import ScalarMapOverlay from "@/components/ScalarMapOverlay.vue";
-import { orderLayersAboveImages } from "@/utils/imageTileOverlayLayer";
+import {
+  orderLayersAboveImages,
+  readDepthBitsNow,
+} from "@/utils/imageTileOverlayLayer";
 import connectionListStore from "@/store/connectionList";
 import { TOUR_ANCHORS } from "@/tours/anchors";
 import progressStore from "@/store/progress";
@@ -1814,6 +1817,7 @@ function _syncAnnotationOverviewLayer(
     mapentry.annotationOverviewLayer = markRaw(
       mapentry.map.createLayer("osm", params.layer),
     );
+    readDepthBitsNow(mapentry.annotationOverviewLayer);
     hookAnnotationOverviewTileErrors(mapentry.annotationOverviewLayer);
     mapentry.annotationOverviewLayer.node().css({ "mix-blend-mode": "unset" });
     const mapIndex = maps.value.indexOf(mapentry);
@@ -1915,6 +1919,7 @@ function _setupTileLayers(
       mapentry.params.layer.queue = mapentry.imageLayers[0].queue;
     }
     const newMap = markRaw(map.createLayer("osm", mapentry.params.layer));
+    readDepthBitsNow(newMap);
     newMap.node().css({ "mix-blend-mode": compositionMode.value });
     mapentry.imageLayers.push(newMap);
     const layer = mapentry.imageLayers[mapentry.imageLayers.length - 1];
