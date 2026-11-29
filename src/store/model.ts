@@ -1233,6 +1233,10 @@ export interface IGeoJSQuad {
 export interface IGeoJSRenderer extends IGeoJsObject {
   _maxTextureSize: number;
   constructor: Function & { _maxTextureSize: number };
+  // WebGL renderers only. The vgl renderer caches the context's DEPTH_BITS
+  // (null until its first frame); tile layers derive tile depth from it.
+  contextRenderer?: () => { m_depthBits: number | null };
+  _glContext?: () => WebGLRenderingContext;
 }
 
 // https://opengeoscience.github.io/geojs/apidocs/geo.osmLayer.html

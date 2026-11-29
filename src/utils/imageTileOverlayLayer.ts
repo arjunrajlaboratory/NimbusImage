@@ -81,7 +81,40 @@ export function createImageTileOverlayLayer(
   );
   layer.node().css({ "mix-blend-mode": "unset" });
   layer.opacity(options.opacity);
+  readDepthBitsNow(layer);
   return layer;
+}
+
+// WebGL's DEPTH_BITS parameter (the spec's constant, not read off the
+// context: GeoJS's mock context in tests does not carry it).
+const GL_DEPTH_BITS = 0x0d56;
+
+/**
+ * Give a new layer's WebGL renderer its depth-buffer size before any tile is
+ * drawn. GeoJS's WebGL tile layer offsets each tile in depth by a multiple of
+ * 2^-DEPTH_BITS when it draws the tile (webgl/tileLayer.js `_drawTile`), but
+ * the renderer reads DEPTH_BITS only while rendering its first frame (vgl
+ * renderer `render`). A tile drawn before that frame got 2^-null = 1: a
+ * clip-space offset of 2 that puts it behind the far plane, fixed for the
+ * tile's life. On a single-level image every tile arrives in one batch,
+ * often before the layer's first frame, and no zoom ever replaces them, so
+ * the overlay stayed blank; a multi-level image recovered on the next zoom.
+ * Nothing to do for a non-WebGL renderer or one that already knows its size.
+ */
+function readDepthBitsNow(layer: IGeoJSOsmLayer): void {
+  const renderer = layer.renderer?.();
+  const contextRenderer = renderer?.contextRenderer?.();
+  if (!contextRenderer || contextRenderer.m_depthBits) {
+    return;
+  }
+  const gl = renderer?._glContext?.();
+  if (typeof gl?.getParameter !== "function") {
+    return;
+  }
+  const bits = gl.getParameter(GL_DEPTH_BITS);
+  if (typeof bits === "number" && bits > 0) {
+    contextRenderer.m_depthBits = bits;
+  }
 }
 
 // Tiles already given a failure hook (cache hits return the same tile).
