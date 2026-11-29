@@ -138,22 +138,34 @@ Inputs per group: cell centroids `p_i` in pixels and values `v_i` (for
    `sendWarning`.
 3. **Smooth.** `Ŵ = gaussian_filter(W, σ/h, mode='constant')` and the same for
    `Ŝ`.
-4. **Statistic.**
-   - `Density`: `M = Ŵ / (h² · pixelArea)` → cells per µm².
-   - `Sum`: `M = Ŝ / (h² · pixelArea)` → value per µm².
+4. **Statistic.** With `K = gaussian_filter(I, σ/h, mode='constant')`, where
+   `I` is each grid cell's share inside the image (1, or less in the last row
+   and column), the kernel mass that falls inside the image:
+   - `Density`: `M = (Ŵ / K) / (h² · pixelArea)` → cells per µm².
+   - `Sum`: `M = (Ŝ / K) / (h² · pixelArea)` → value per µm².
    - `Mean`: `M = Ŝ / Ŵ` (a Nadaraya–Watson kernel-weighted mean). The ratio
      cancels edge effects, which is the edge correction the paper does
      separately.
+
+   Dividing by `K` is the paper's edge correction for `Density` and `Sum`:
+   tissue beyond the image is unobserved, not empty. Without it, tissue that
+   fills the image reads about half as dense along the border, and
+   `Bottom percent` or band 5 traces the image frame.
    - `Fraction above cutoff`: `Mean` with `v_i` replaced by
      `1 if v_i ≥ Cutoff else 0`.
-5. **Support mask (tissue).** Grid cells where `Ŵ ≥ τ`, with
-   `τ = 0.5 / (2πσ²/h²)`, i.e. at least about half a cell's worth of kernel
-   mass nearby. Outside the mask `M` is undefined: empty background must not
+5. **Support mask (tissue).** Grid cells where `Ŵ / K ≥ τ`, with `τ` half
+   the peak of the discrete kernel for one count (`gaussian_filter` of a unit
+   impulse at width `σ/h`; about `0.5 / (2πσ²/h²)` when `σ/h` is near 4). The
+   continuous formula exceeds the discrete peak once the 4096-cell cap makes
+   `h` much larger than `σ`, which would drop every lone cell. Outside the mask `M` is undefined: empty background must not
    become a "low-density hotspot", and `Mean` must not divide by ~0. All
    percentiles are computed over masked grid cells only, so "top 20% of
    tissue" means top 20% of tissue *area*, matching the paper's partition.
 6. **Threshold** → boolean map `B` (or five band maps), intersected with the
-   support mask.
+   support mask. When ties at a cutoff make the selected share of tissue
+   differ from the requested one by more than a few points (a `Fraction above
+   cutoff` map is exactly 0 wherever no positive cell is near), warn with
+   both shares, as the map panel shows them (§8).
 
 Bandwidth is user-chosen, not LOO-CV: users iterate on it, and a radius in
 µm is easier to reason about. Auto-bandwidth can be added later (§9).
@@ -179,8 +191,13 @@ connection and tag (the requester's organoid/colony case).
 `skimage.measure.find_contours` on the padded boolean map, or
 `rasterio.features.shapes`, then convert grid coordinates to image pixels
 (`x = col · h + x0`, mind the 0.5-pixel and x/y conventions in
-ImageAnalysisProject `CLAUDE.md`), then `shapely` `make_valid`, then
-`simplify(h / 2)`, then drop polygons under `Min region area`.
+ImageAnalysisProject `CLAUDE.md`), then clip to the image (the grid's last
+row and column can reach past it). That exact, clipped outline decides
+membership and `Min region area`. Draw the outlines of a location simplified
+together with `shapely.coverage_simplify` (tolerance `h`), which keeps shared
+edges shared so neighbouring regions and bands never overlap; a region that
+simplifying shrinks by more than a quarter (a lone grid cell becomes a
+triangle) is drawn with its exact outline.
 
 **Holes.** Nimbus polygons are a single ring, with no interior rings. Emit
 the exterior ring only, and compute membership against the full polygon
@@ -190,9 +207,12 @@ connected.
 
 ### 4.4 Membership
 
-A cell is a member of a region if its centroid lies in the region polygon
-(with holes, §4.3). Use `shapely.STRtree` or `shapely.contains_xy`
-vectorized. Do not loop `polygon.contains` per cell. Every cell in `Cell tags`
+A cell is a member of a region if its centroid lies in or on the region's
+outline (property mode: the exact grid outline of §4.3, so a cell is a member
+exactly when its grid cell is selected; with holes). A cell on the edge that
+two regions or bands share joins only the first, so memberships stay
+disjoint. Use `shapely.STRtree` (`covers`) or vectorized predicates. Do not
+loop `polygon.contains` per cell. Every cell in `Cell tags`
 is eligible, not only cells above threshold. That is the point of the
 feature.
 
@@ -310,9 +330,13 @@ folder and describe it in the item's metadata. Part B reads only this.
     "locations": [{"XY": 0, "Z": 0, "Time": 0, "key": "xy0_z0_t0"}],
     "valueRange": [min, max],
     "percentiles": [p0, p1, ..., p100],
-    "units": "µm²"
+    "units": ""
   }
   ```
+
+  `units` is `cells/µm²` (Density), `per µm²` (Sum), `fraction` (Fraction
+  above cutoff), or `""` for Mean: the worker does not know a property's
+  unit. Without a pixel size, `µm²` becomes `px²`.
 
   Geometry: `array[row, col]` covers image pixels
   `x ∈ [originPx[0] + col·gridSpacingPx, originPx[0] + (col+1)·gridSpacingPx)`
