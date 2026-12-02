@@ -157,6 +157,7 @@ Plugin endpoints are registered in `__init__.py` (lines 159-173). Endpoint names
 | `/api/v1/project` | `server/api/project.py` | Project management |
 | `/api/v1/resource` | `server/api/resource.py` | Custom resource search |
 | `/api/v1/share_link` | `server/api/shareLink.py` | Share-view links: a hidden read-only Girder user + `DATA_READ`/`USER_INFO_READ` token per link (create/list/me/revoke). See `codebaseDocumentation/SHARING.md` "Share links". |
+| `/api/v1/scalar_map` | `server/api/scalarMap.py` | Saved scalar maps (hotspot worker output): items in the dataset folder with `meta.nimbusScalarMap` and one `.npz` file. List (`?datasetId=`, READ), PNG tiles on the image pyramid (`/{itemId}/tiles/{z}/{x}/{y}`, colormap/range/threshold), delete (WRITE). Rendering and the byte-bounded array cache in `server/helpers/scalarMap.py`. See `codebaseDocumentation/SCALAR_MAP_LAYER.md` (file contract: `HOTSPOT_REGIONS_WORKER.md` §5.8). |
 | `/api/v1/spatial` | `SpatialPlugin/upenncontrast_spatial/server/api/spatial.py` | **Separate plugin** (`upenncontrast_spatial`): a dataset's spatial-transcriptomics expression table (`spatial.zarr.zip` item) — register, schema, feature search, column/row, aggregate over a list-filter object, materialize a gene panel into a property. See `codebaseDocumentation/SPATIAL_PLUGIN.md`. |
 | `/api/v1/item/{id}/raw_region` | `server/api/rawRegion.py` | Added to Girder's core `item` route (via `system.addSystemEndpoints`). One frame's region as an uncompressed single-page TIFF in the source dtype. Coordinates are clamped to the image (no negative-offset semantics), downsampling uses `resample=None` (nearest neighbor from the level large_image reads, which may be a lower, averaged pyramid level), and output is capped at `MAX_RAW_REGION_BYTES` (64 MiB of samples, counting dtype and bands). Use it instead of large_image's `tiles/region?encoding=TIFF`, which divides 16-bit data down to 8 bits. Serves raw-channel snapshot TIFFs and line scans. |
 | `/api/v1/system/loaded_plugins` | `system.py` | Public list of loaded Girder plugin names. The client asks it once per server so the optional `upenncontrast_spatial` UI stays out of deployments that do not install it (an unregistered route reaches a cross-origin client as a CORS-less network error, not a 404). |
@@ -196,6 +197,9 @@ async updateSomething(value: any) {
   await this.syncConfiguration('keyName');  // Sync to backend
 }
 ```
+
+**A flag is a state machine:**
+A ref, store field or module-level variable that answers "what is this doing right now" (`loading`, `running`, `saving`, `isDragging`, a pending id) is a state machine whether or not it is written as one. Before adding or changing one, answer the seven questions in the `nimbus-frontend` skill ("State flags are state machines"): is the fact already held in a store, what are the states, who writes each transition (including a child's own buttons, a remount, navigation and logout), how does each state end (success, failure, cancel, abandonment), how long does it live and who clears it, can two overlap, and what does each `await` assume. Reviews check the same list (`branch-review`, frontend check 15). The audit that produced these rules, and its regression checklist, is `codebaseDocumentation/IMPLICIT_STATE_MACHINES.md`.
 
 **DatasetView vs Configuration:**
 - `Configuration` - Shared settings (layers, tools, scales)

@@ -174,7 +174,7 @@ Finding things in the interface:
   instead of) a click path. You cannot open the palette for them.
 - Panels and workspaces: the viewer's floating panels (Navigator, Layers,
   Tools on the left; Object Browser, Filters, Analysis, Transcripts,
-  Snapshots, Settings on the right) are each open or closed. A closed
+  Map Layers, Snapshots, Settings on the right) are each open or closed. A closed
   panel is a labeled chip at the top edge of the viewer, on its side, and
   clicking the chip opens it (there are no panel buttons in the top bar).
   The user can resize and reorder panels, and their layout is remembered

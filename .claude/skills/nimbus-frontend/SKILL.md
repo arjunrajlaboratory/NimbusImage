@@ -1,6 +1,6 @@
 ---
 name: nimbus-frontend
-description: "Use when writing or modifying Vue 3 components, Vuex store modules, TypeScript interfaces, or Vuetify 4 UI in the src/ directory. Covers: <script setup> composition API, vuex-module-decorators (@Module, @Action, @Mutation), Vuetify 4 theming (CSS Cascade Layers, light/dark mode), select slot patterns (no .raw wrapper), dialog patterns, API client usage (GirderAPI.ts, AnnotationsAPI.ts), logging utilities (logWarning/logError instead of console.*), button conventions (5-role taxonomy — primary/secondary/tertiary/destructive/icon-only — with required variant and size), button loading states, @girder/components compatibility, and style guidelines."
+description: "Use when writing or modifying Vue 3 components, Vuex store modules, TypeScript interfaces, or Vuetify 4 UI in the src/ directory. Covers: <script setup> composition API, vuex-module-decorators (@Module, @Action, @Mutation), Vuetify 4 theming (CSS Cascade Layers, light/dark mode), select slot patterns (no .raw wrapper), dialog patterns, API client usage (GirderAPI.ts, AnnotationsAPI.ts), logging utilities (logWarning/logError instead of console.*), button conventions (5-role taxonomy — primary/secondary/tertiary/destructive/icon-only — with required variant and size), button loading states, state flags and in-flight tracking (loading/running/saving/dragging flags are state machines: design them before adding one), @girder/components compatibility, and style guidelines."
 ---
 
 # Nimbus Frontend Development
@@ -184,9 +184,59 @@ Note the *array* convention differs: `annotations` is a plain reactive array of
 `markRaw`ed items (`setAnnotations` does `annotations.map(markRaw)`), so
 `markRaw` goes on the items there, not the array.
 
+### Mutation and action names are global: give them a module prefix
+
+Every store module is `@Module({ dynamic: true, store, name })` with no
+`namespaced`, so vuex-module-decorators commits and dispatches by the bare
+name, and Vuex keeps **one handler list per name across all modules**. A
+`@Mutation` or `@Action` whose name another module also declares runs in
+**both**, silently, with whatever payload the caller passed. The scalar map
+store's first `setMaps` also ran the main store's GeoJS `setMaps`, which threw
+`TypeError: maps.map is not a function` inside `index.ts`. Every list then
+"failed" in the live app, while every unit test (one module, in isolation)
+passed. The reverse commit would have wiped the scalar map list.
+
+- Name every mutation and action with a module-specific prefix
+  (`setScalarMaps`, `refreshScalarMaps`), not only the ones that collide
+  today. Generic names (`setLoading`, `setError`, `setStatus`, `reset`) are the
+  ones that collide.
+- Getters are global too: a duplicate getter keeps the first and logs
+  `[vuex] duplicate getter key`.
+- Isolated store tests cannot see this. Guard a module with a static check
+  like `src/store/__tests__/scalarMapsNameCollisions.test.ts`, and verify in
+  the live app.
+- **Known debt** (cross-firing today, not yet fixed): `setLoading` in
+  `annotationListServer`, `spatial`, `sync` and `transcripts` (each commit also
+  moves `sync`'s in-flight load counter); `setError` in `spatial` and
+  `transcripts`; `setStatus` in `toolSuggestions` and `transcripts`.
+  (`setCurrentLargeImage` is an action in `girderResources` and a mutation in
+  `index.ts`; actions and mutations are separate registries, so those two do
+  not cross-fire.)
+
 ### Store Edits Break HMR — Hard-Reload
 
 Editing any `src/store/*.ts` while `pnpm run dev` runs corrupts the store: vuex-module-decorators registers getters at import time with no HMR accept handler, so a hot re-import double-registers → `[vuex] duplicate getter key` cascade and broken state (e.g. annotations stuck at 0). **Hard-reload the page after every store-module edit** before trusting any in-browser behavior. Component `.vue` edits HMR fine — prefer putting temporary instrumentation in `.vue` files.
+
+### Plain Methods Do Not Exist Inside an `@Action`
+
+Inside an `@Action`, `this` is the module accessor built by `getModule`: it carries state, getters, mutations and actions only. An undecorated class method (`private helper() {...}`) is not on it, so `this.helper()` throws `TypeError: this.helper is not a function`, which a bare `@Action` then reports as `ERR_ACTION_ACCESS_UNDEFINED`. `tsc` and lint stay green because the class type does have the method. `createNotLoggedInNotification` shipped this way: ten logged-out guards rejected instead of showing their warning.
+
+- Put a helper that needs no module state in a **module-level function** above the class and call it without `this`. Make it an `@Action` only if it needs `this`.
+- A test that mocks `@/store` cannot see this. Dispatch the real action (`src/store/notLoggedIn.test.ts`, `src/store/colorByProperty.test.ts`).
+- Guard branches are the usual hiding place: the logged-out or no-dataset path is the one nobody runs by hand.
+
+### Logged-Out Users: Refuse and Warn, or Apply and Stay Silent
+
+An action has two honest choices for a guest. Mixing them tells the user an action failed when it worked.
+
+- **Refuse**: return before changing anything and call `createNotLoggedInNotification()` (`addLayer`, `deleteDataset`, `createDatasetView`). Actions that need the server belong here.
+- **Apply for the session**: change the local configuration and call `syncConfiguration`, which skips the save for a guest without warning. Edits to the open configuration belong here (layers, tools, snapshots, visibility settings).
+
+Three traps this produced on one PR:
+
+- **A refusal resolves; it does not reject.** A caller that runs its success path on any resolution (`.then(() => router.back())`, close a dialog, emit) reports a success that did not happen. When a caller acts on the outcome, make the action resolve to a boolean or `null` and check it. `if (promise)` on a dispatch is always true.
+- **"Deleted" must mean the thing itself is gone.** `deleteDataset` and `deleteConfiguration` also clean up dataset views. Joining both in one `Promise.all` reports failure after the dataset was deleted; one `Promise.allSettled` reports success after the delete failed. Decide the result from the delete request alone, and start the cleanup only after it succeeds (`deleteWithItsDatasetViews`).
+- **Notifications render from `ProgressBarGroup`, mounted once in `App.vue`** above dialogs. Mounted inside a page component, a notification raised anywhere else is created and never shown.
 
 ### Actions That Throw Need `@Action({ rawError: true })`
 
@@ -297,6 +347,22 @@ Watch out for stringify cost on large objects.
 **This bug recurs even after being fixed once nearby — grep for it.** A second, separate `watch([...9 getters...], cb, { deep: true })` in the same file (`AnnotationList.vue`'s "server-mode reactive refetch" block, a few lines below the `currentFilters` watch above) had the identical bug, confirmed via live instrumentation firing every 30-80ms with **zero** of the 9 tracked values actually changing. Each spurious firing called `setOptions({ page: 1 })`, silently resetting the server-paginated annotation list's page after every click-to-row navigation — while the *rows* stayed correct (the accompanying debounced refetch never settled long enough to fire), so only the page number/footer/Index column were wrong. This looked exactly like "clicking an annotation goes to the wrong spot in the list," and a plausible-looking `VDataTableServer` `update:options` stale-echo race was chased first as the cause (it even reproduced once) before instrumenting the watcher itself proved it was actually firing with no real change. **When you find and fix one instance of this pattern, `grep -n "deep:\s*true" src` for siblings in the same or related files before considering it fixed — a documented fix comment next to one watcher does not protect a copy-pasted watcher elsewhere.**
 
 Not every `{ deep: true }` is this bug — it only applies when the watched source is a **getter function that rebuilds a fresh object/array on each call** (a Vuex/Pinia getter, a `computed`, or a plain function reading store state). A `ref()`/`reactive()` passed **directly** as the watch source (not wrapped in a function) is the correct, safe use of `deep: true` — Vue tracks its stable identity and only fires on genuine in-place mutations. Don't blanket-remove `deep: true` without checking which case you're in.
+
+### A state write that a watcher fires must skip equal values, or watchers loop
+
+The mirror of the trap above, on the writing side. A plain `watch(() => store.someArray, fetch)` compares by identity, so a mutation that assigns a **fresh copy with the same contents** still fires it. That is harmless until two watchers form a ring through a fetch. A tab left open on a 105K-annotation dataset sent `POST annotation_property_values/batch` about 7 times a second for 9 hours (the prod Atlas CPU went from 1% to 7%) because:
+
+1. `ensureVisiblePropertyValues` fetches values for visible annotations missing a displayed path, then merges them into `propertyValues` (always a new object);
+2. the global `propertyValues` watcher (`setupWatchers` in `index.ts`) runs `updateDisplayedFromComputedProperties`, whose `setDisplayedPropertyPaths` assigned a new array even when nothing was pruned;
+3. `AnnotationViewer.vue`'s `displayedPropertyPaths` watcher calls `ensureVisiblePropertyValues` again;
+4. visible annotations the property has no value for (another tag) are still "missing", so it refetches the same ids and the cycle restarts.
+
+Fixed by returning early from `setDisplayedPropertyPaths` when the clamped list equals the current one. Two lessons generalize:
+
+- **A setter fed by a watcher keeps the old reference when nothing changed.** That is the one place that breaks every ring at once, and it also stops needless re-renders of every column consumer.
+- **"Fetch what's missing" needs a fixed point.** If the server can legitimately return nothing for an id, "missing" never clears, so anything that re-runs the fetch re-requests the same ids. Check that each re-run trigger only fires on a real change.
+
+To test a ring, replicate the watchers with `store.watch` against the real module (see `"fetches once when a visible annotation has no value for the column"` in `src/store/__tests__/properties.test.ts`). Store tests mock `@/store/index`, so `setupWatchers` never runs and component watchers aren't involved; a replica keeps passing if the real watcher changes. So also pin the rule that breaks the ring directly, e.g. `toBe` on the array identity (`"keeps the displayed path array when nothing is pruned"`). Make the API mock **stop resolving after a few calls**: an unbounded promise ring starves `setTimeout`, so without the cap the pre-fix run hangs the test file instead of failing it.
 
 ### An "unknown" value needs ONE spelling and ONE predicate
 
@@ -481,7 +547,7 @@ the new one*, which nothing catches because the component unmounts fine and the
 trailing call usually lands harmlessly.
 
 Guard it with a test that records the throttles **at construction** — the
-version that listed them by name stayed green while two uncancelled ones
+version that listed them by name stayed green while two uncanceled ones
 shipped, and a version that scanned `wrapper.vm` only moved the hand-maintained
 list to `defineExpose` (an unexposed throttle stays invisible there):
 
@@ -1112,13 +1178,105 @@ cut 708,983 to 72,925.
   read that one list; a new narrowing filter that skips it is invisible on
   all three. See `codebaseDocumentation/ACTIVE_CONSTRAINT_CUES.md`.
 
-## State flags: four shapes that leave the UI stuck
+## State flags are state machines: design them before adding one
 
 A flag that tracks "what is this doing right now" (`running`, `loading`,
-`configuring`, `isDragging`) is an implicit state machine. An audit of the
-whole UI found about 25 of them; nearly every bug was one of four shapes. See
-`codebaseDocumentation/IMPLICIT_STATE_MACHINES.md` for the list and its
-regression checklist.
+`configuring`, `isDragging`, a "pending" id, a phase string) is an implicit
+state machine. An audit of the whole UI found about 25 of them, and the
+review that followed took seven passes because each fix was written against
+one path. See `codebaseDocumentation/IMPLICIT_STATE_MACHINES.md` for the list
+and its regression checklist.
+
+The rest of this section records what went wrong. This part is what to do
+first, whenever a change adds or touches a ref, store field or module-level
+variable of that kind.
+
+### Seven questions before the first line
+
+Answer each one. Where the answer is not obvious from the type, write it in
+a comment above the state: the next change will be made by someone who reads
+only that file.
+
+1. **Is the answer already held somewhere?** A second record of the same
+   fact will disagree with the first. Read the owners table below and derive
+   from the owner (a computed over the store) instead of adding a flag.
+2. **What are the states?** Name them. Two flags that cannot both be true,
+   or one that implies another, are one state: use a single
+   `null | { phase: "dragging" | "saving", ... }` so an impossible
+   combination cannot be written and one assignment resets everything
+   (`dragState` in `AnnotationViewer.vue`). A longer flow gets one named
+   phase value, with where it failed recorded beside it and not as another
+   running state (`phase` and `failedPhase` in `NewDataset.vue`).
+3. **Who writes each transition?** List every writer, including the ones you
+   did not write: a child component's own buttons and exposed methods, a
+   `v-if` or `:key` that remounts the owner, a route change, a dataset
+   switch, a logout, a watcher, a response that arrives late.
+4. **How does each state end?** Four exits, every time: success, failure (a
+   rejection, so the reset is in `finally`), cancel, and abandonment
+   (unmount, window blur, navigation, the target going away, a release that
+   never arrives). A state with no failure or abandonment exit is the
+   spinner that never stops.
+5. **How long does it live, and who clears it?** Pick the shortest lifetime
+   that works and put the state where that lifetime is enforced:
+
+   | It must survive | Put it | It is cleared by |
+   |---|---|---|
+   | nothing beyond this component | a local ref | unmount |
+   | a remount (`:key`, `v-if`, a dialog closing, another tool selected) | a store module | you, on every exit |
+   | only the open dataset | the per-dataset store state | `setSelectedDataset` |
+   | navigation between datasets | a store map keyed by every id that scopes it (user, configuration, dataset, tool or property; see `toolRunKey` in `store/jobs.ts`) | you, plus the session check below |
+
+   Tool and property ids are shared by every dataset of a collection, so a
+   key of the tool id alone is the wrong scope. Anything kept across
+   navigation is also reached after a logout: the Logout button reloads the
+   page, but work in flight still resumes in the window before the reload.
+6. **Can two overlap?** A double-click, a second request before the first
+   answers, two components asking at once. Choose one policy and write it
+   down: **refuse** (take the lock synchronously, before the first `await`),
+   **count** (`sync.setSaving`), or **latest wins** (claim a sequence token
+   before any early return). A plain boolean is right only when overlap is
+   impossible by construction.
+7. **What does each `await` assume?** Everything read before an `await` may
+   be false after it: the dataset, the configuration, the view, the session,
+   whether the component is still mounted. Re-check it, or better, confirm
+   the effect landed. Adding an `await` to an existing function puts this
+   question to every caller: read them.
+
+### Owners that already exist
+
+Read these (a computed over the getter). Do not add a flag beside them.
+Two are private to their module, marked below: a change that needs them
+extends that module instead of keeping a second record elsewhere.
+
+| Question | Owner |
+|---|---|
+| Is a save or load in flight? What was the last error? | `sync.setSaving` / `sync.setLoading` (`store/sync.ts`); they are counts, so every `true` needs its `false` in a `finally` |
+| Is a dataset or view loading? Which dataset is on screen? | `sync.datasetLoading`; `shownDatasetId()` (`store/index.ts`), not `store.dataset`, which is the outgoing one until the load lands |
+| Is this worker tool running here? Which job? How did it end? | `jobs.isToolRunInFlight`, `jobIdForToolInDataset`, `toolJobOutcome` (`store/jobs.ts`); submit through the store actions so the run is recorded before the job exists |
+| Is this property computing? How did the last run end? | `propertyStore.getStatus(id)`; `jobs.jobIdForPropertyInDataset` |
+| Is a pipeline running? | `pipelinesStore.runningPipelineId`, and the controller from `usePipelineRun.ts` |
+| Is an "apply to all" batch running? Was it cancelled? | `runBatch` and `batchRuns.shownRun` / `anyInFlight` (`store/batchRuns.ts`); `runBatch` returns `cancelRequested` |
+| Has the login session ended since this started? | `sessionEndedSignal()` (`store/batchRuns.ts`), captured before the first `await`. For a submission answered late, `trackJob`, a file-local helper in `store/annotation.ts` and in `store/properties.ts` (private): every submit site in those files goes through it |
+| Is a route-driven change of mine still in flight? | `pendingSets` in `utils/useRouteMapper.ts` (private) |
+| Where is the upload flow? | `store.uploadWorkflow`, and `phase` / `failedPhase` in `NewDataset.vue` |
+
+### Tests that go with it
+
+- One test per transition in question 3, including the failure and the
+  abandonment exits. Hold the request with a promise the test resolves, so
+  the state in the middle can be asserted.
+- Call the entry point twice before the first call settles and assert one
+  request (or the policy from question 6).
+- Settle things in the wrong order: the older response last, the unmount
+  before the response, the logout before the answer.
+- Assert on the rendered component as well as the store. A write to a raw
+  object leaves the store correct and the spinner on.
+- Confirm each test fails without its code (mutate, run, restore), then add
+  one line per invariant to the feature's regression checklist.
+
+### The four shapes that leave the UI stuck
+
+Nearly every bug the audit found was one of these.
 
 1. **Reset after an `await` with no `try/finally`.** Set the flag, await, reset
    on the next line: a rejection skips the reset and the spinner never stops.
@@ -1373,7 +1531,7 @@ effect the code under test is checking for:
 ```ts
 function appendAnalysisPlot(id: string) { /* what the real action does */ }
 beforeEach(() => { mock.addAnalysisPlot.mockImplementation(appendAnalysisPlot); });
-// A test layering extra behaviour composes rather than replaces:
+// A test layering extra behavior composes rather than replaces:
 mock.addAnalysisPlot.mockImplementation((id) => { appendAnalysisPlot(id); ...extra... });
 ```
 

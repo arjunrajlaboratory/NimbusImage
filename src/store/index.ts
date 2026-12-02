@@ -24,11 +24,13 @@ import { v4 as uuidv4 } from "uuid";
 
 import AnnotationsAPI from "./AnnotationsAPI";
 import SpatialAPI from "./SpatialAPI";
+import ScalarMapAPI from "./ScalarMapAPI";
 import ShareLinkAPI from "./ShareLinkAPI";
 import McpOAuthAPI from "./McpOAuthAPI";
 import PropertiesAPI from "./PropertiesAPI";
 import ToolSuggestionsAPI from "./ToolSuggestionsAPI";
 import AgentAPI from "./AgentAPI";
+import { extractErrorMessage } from "@/utils/errors";
 import GirderAPI from "./GirderAPI";
 import ExportAPI from "./ExportAPI";
 import ProjectsAPI from "./ProjectsAPI";
@@ -461,7 +463,7 @@ function liveGirderRest(instance: Main): RestClientInstance {
 const FINISHED_JOB_STATUSES: number[] = [
   jobStates.success,
   jobStates.error,
-  jobStates.cancelled,
+  jobStates.canceled,
 ];
 // How long the notification stream gets to deliver a job's end after the
 // request that ran it returned, before the job is read instead: a healthy
@@ -769,6 +771,94 @@ async function followJobToEnd(
   }
 }
 
+// Warn that an action was refused because nobody is logged in. This is a
+// module-level function, not a method of Main: inside an @Action `this` is the
+// module accessor, which carries only state, getters, mutations and actions,
+// so a plain method called as `this.method()` is not a function there.
+function createNotLoggedInNotification() {
+  const title = "Authentication Required";
+  const message = "You must be logged in to perform this action.";
+  // One submission can refuse several actions at once (adding five datasets
+  // to a collection calls createDatasetView five times). Show the warning
+  // once while it is on screen, not once per refusal.
+  if (
+    progress.notifications.some(
+      (notification) =>
+        notification.title === title && notification.message === message,
+    )
+  ) {
+    return;
+  }
+  progress.createNotification({
+    type: NotificationType.WARNING,
+    title,
+    message,
+    timeout: 5,
+  });
+}
+
+// Delete a dataset or a collection together with the dataset views that point
+// at it. Resolves to whether the dataset or collection itself was deleted:
+// the caller navigates away on that answer, so it must not depend on the view
+// cleanup.
+// - Nothing is awaited before the delete request, so it goes out under the
+//   session the user confirmed in.
+// - The views are listed and deleted only after the delete succeeded. A
+//   refused or failed delete must leave them alone, or the page the user stays
+//   on would list views that are gone. Listing afterwards (the endpoint
+//   filters on the stored ids and does not load the parent) also picks up a
+//   view another tab added in the meantime.
+// - A failed delete is shown as a notification: the caller keeps its confirm
+//   dialog open, and the sync indicator is behind that dialog's scrim.
+// - View cleanup is best effort. A failure is flagged on the sync indicator.
+// - onDeleted, which clears what the calling page is showing, runs last: the
+//   page's confirm button stays clickable until this resolves, and a second
+//   click must still find the dataset or collection it names.
+async function deleteWithItsDatasetViews({
+  api,
+  what,
+  viewFilter,
+  deleteIt,
+  onDeleted,
+}: {
+  api: GirderAPI;
+  what: "dataset" | "collection";
+  viewFilter: { datasetId: string } | { configurationId: string };
+  deleteIt: () => Promise<unknown>;
+  onDeleted: () => Promise<void>;
+}): Promise<boolean> {
+  sync.setSaving(true);
+  try {
+    await deleteIt();
+  } catch (error) {
+    sync.setSaving(error as Error);
+    progress.createNotification({
+      type: NotificationType.ERROR,
+      title: `Could not delete the ${what}`,
+      // Girder's own reason ("Admin access denied for folder ...") when it
+      // sent one: this toast is the only error the user sees.
+      message: extractErrorMessage(error),
+      timeout: 10,
+    });
+    return false;
+  }
+  let cleanupError: Error | null = null;
+  try {
+    const views: IDatasetView[] = await api.findDatasetViews(viewFilter);
+    const failedCleanup = (
+      await Promise.allSettled(views.map(({ id }) => api.deleteDatasetView(id)))
+    ).find((result) => result.status === "rejected");
+    if (failedCleanup) {
+      cleanupError = (failedCleanup as PromiseRejectedResult).reason;
+    }
+  } catch (error) {
+    cleanupError = error as Error;
+  }
+  await onDeleted();
+  sync.setSaving(cleanupError ?? false);
+  return true;
+}
+
 @Module({ dynamic: true, store, name: "main" })
 export class Main extends VuexModule {
   girderRest = createGirderRestClient({
@@ -804,6 +894,7 @@ export class Main extends VuexModule {
   api = new GirderAPI(this.girderRestProxy);
   annotationsAPI = new AnnotationsAPI(this.girderRestProxy);
   spatialAPI = new SpatialAPI(this.girderRestProxy);
+  scalarMapAPI = new ScalarMapAPI(this.girderRestProxy);
   shareLinkAPI = new ShareLinkAPI(this.girderRestProxy);
   mcpOAuthAPI = new McpOAuthAPI(this.girderRestProxy);
   propertiesAPI = new PropertiesAPI(this.girderRestProxy);
@@ -842,6 +933,10 @@ export class Main extends VuexModule {
 
   currentLargeImage: IGirderLargeImage | null = null;
   allLargeImages: IGirderLargeImage[] = [];
+  // The dataset allLargeImages was listed for. The list is not reset on a
+  // dataset switch, so until the new dataset's own listing lands it still
+  // holds the previous dataset's images.
+  allLargeImagesDatasetId: string | null = null;
 
   datasetView: IDatasetView | null = null;
 
@@ -1554,18 +1649,6 @@ export class Main extends VuexModule {
     this.syncConfiguration("tools");
   }
 
-  /**
-   * Helper function to create a notification when user is not logged in
-   */
-  private createNotLoggedInNotification() {
-    progress.createNotification({
-      type: NotificationType.WARNING,
-      title: "Authentication Required",
-      message: "You must be logged in to perform this action.",
-      timeout: 5,
-    });
-  }
-
   @Action
   removeToolFromConfiguration(toolId: string) {
     if (this.selectedTool?.configuration.id === toolId) {
@@ -1751,6 +1834,7 @@ export class Main extends VuexModule {
     this.pendingCameraDeepLink = null;
     this.currentLargeImage = null;
     this.allLargeImages = [];
+    this.allLargeImagesDatasetId = null;
     this.selectedTool = null;
     this.hasUserLoggedOut = true;
   }
@@ -1814,7 +1898,7 @@ export class Main extends VuexModule {
   @Action
   async deleteLargeImage(largeImage: IGirderLargeImage) {
     if (!this.isLoggedIn) {
-      this.createNotLoggedInNotification();
+      createNotLoggedInNotification();
       return;
     }
     if (!this.dataset?.id || !largeImage._id) {
@@ -1840,8 +1924,15 @@ export class Main extends VuexModule {
   }
 
   @Mutation
-  setAllLargeImages(images: IGirderLargeImage[]) {
+  setAllLargeImages({
+    images,
+    datasetId,
+  }: {
+    images: IGirderLargeImage[];
+    datasetId: string;
+  }) {
     this.allLargeImages = images;
+    this.allLargeImagesDatasetId = datasetId;
   }
 
   @Action
@@ -1858,52 +1949,57 @@ export class Main extends VuexModule {
     const datasetId = this.dataset.id;
     const isCurrent = () => this.dataset?.id === datasetId;
 
-    const oldAllLargeImages = this.allLargeImages;
+    // Only a list loaded for this dataset can say which images are new
+    const oldAllLargeImages =
+      this.allLargeImagesDatasetId === datasetId ? this.allLargeImages : null;
 
     const newAllLargeImages =
       await this.girderResources.getAllLargeImages(datasetId);
     if (!isCurrent()) {
       return null;
     }
+    // Set even when empty, so deleting the last image clears the list
+    this.setAllLargeImages({ images: newAllLargeImages, datasetId });
+    if (newAllLargeImages.length === 0) {
+      logError("Store", "No large images found");
+      return null;
+    }
 
-    if (newAllLargeImages) {
-      // Find all large_image items that are in newAllLargeImages but not in oldAllLargeImages
-      // and take the first one
+    if (switchToNewLargeImage) {
+      if (!oldAllLargeImages) {
+        // Nothing to compare against: this dataset's images were never
+        // listed (a switch is still loading them), so none is known to be
+        // new. The dataset load in flight selects the current image.
+        return null;
+      }
+      // Switch to the first large image that was not there before, if any
       const newLargeImage = newAllLargeImages.find(
         (img) => !oldAllLargeImages.some((oldImg) => oldImg._id === img._id),
       );
-      this.setAllLargeImages(newAllLargeImages);
-      if (newAllLargeImages.length > 0 && switchToNewLargeImage) {
-        // If we are switching to a new large image, we need to update the current large image
-        if (newLargeImage) {
-          this.updateCurrentLargeImage(newLargeImage);
-          return newLargeImage;
-        } else {
-          return null;
-        }
-      } else {
-        // The held image may be another dataset's (it is not reset on a
-        // switch), so it only stands if it is one of this dataset's images.
-        const heldImageId = this.currentLargeImage?._id;
-        if (
-          newAllLargeImages.length > 0 &&
-          !newAllLargeImages.some((img) => img._id === heldImageId)
-        ) {
-          const currentLargeImage =
-            await this.girderResources.getCurrentLargeImage(datasetId);
-          if (!isCurrent()) {
-            return null;
-          }
-          if (currentLargeImage) {
-            this.setCurrentLargeImage(currentLargeImage);
-            return currentLargeImage;
-          }
-        }
+      if (newLargeImage) {
+        this.updateCurrentLargeImage(newLargeImage);
       }
+      return newLargeImage ?? null;
     }
 
-    logError("Store", "No large images found");
-    return null;
+    // The held image may be another dataset's (it is not reset on a switch),
+    // so it only stands if it is one of this dataset's images. When it does,
+    // there is nothing to change and nothing to log.
+    const heldImageId = this.currentLargeImage?._id;
+    if (newAllLargeImages.some((img) => img._id === heldImageId)) {
+      return null;
+    }
+    const currentLargeImage =
+      await this.girderResources.getCurrentLargeImage(datasetId);
+    if (!isCurrent()) {
+      return null;
+    }
+    if (!currentLargeImage) {
+      logError("Store", "Large images exist but none could be selected");
+      return null;
+    }
+    this.setCurrentLargeImage(currentLargeImage);
+    return currentLargeImage;
   }
 
   @Action
@@ -2103,7 +2199,7 @@ export class Main extends VuexModule {
 
   /**
    * Ask App.vue to open these palettes (see `paletteOpenRequests`). App.vue
-   * clears the request once it has honoured it, so asking for the same palette
+   * clears the request once it has honored it, so asking for the same palette
    * twice in a row still opens it the second time.
    */
   @Action
@@ -2185,7 +2281,7 @@ export class Main extends VuexModule {
     configurationId: string;
   }) {
     if (!this.isLoggedIn) {
-      this.createNotLoggedInNotification();
+      createNotLoggedInNotification();
       return null;
     }
     return this.api.createDatasetView({
@@ -2252,7 +2348,7 @@ export class Main extends VuexModule {
     // The view owns this attempt. Leaving its route cancels the commit even
     // when no newer login or share-link request has changed the session.
     if (signal?.aborted) {
-      throw new Error("Share-link request was cancelled.");
+      throw new Error("Share-link request was canceled.");
     }
     if (
       sequence !== shareBootstrapSequence ||
@@ -2282,7 +2378,7 @@ export class Main extends VuexModule {
     const session = shareLinkSession;
     shareLinkSession = null;
     if (!session) {
-      // No link took over (it was invalid or cancelled), so this client is
+      // No link took over (it was invalid or canceled), so this client is
       // the saved login. A tab that started on a shared URL skipped
       // initialize(): settle that login now, or a page waiting on
       // authRestored (the consent page) spins forever.
@@ -2834,13 +2930,15 @@ export class Main extends VuexModule {
     return { ...(await request) };
   }
 
+  // Resolves to whether the view was deleted; a failed request still rejects.
   @Action
-  deleteDatasetView(datasetView: IDatasetView) {
+  async deleteDatasetView(datasetView: IDatasetView): Promise<boolean> {
     if (!this.isLoggedIn) {
-      this.createNotLoggedInNotification();
-      return;
+      createNotLoggedInNotification();
+      return false;
     }
-    return this.api.deleteDatasetView(datasetView.id);
+    await this.api.deleteDatasetView(datasetView.id);
+    return true;
   }
 
   @Action
@@ -2854,7 +2952,7 @@ export class Main extends VuexModule {
     path: IGirderSelectAble;
   }) {
     if (!this.isLoggedIn) {
-      this.createNotLoggedInNotification();
+      createNotLoggedInNotification();
       return null;
     }
     try {
@@ -2979,7 +3077,7 @@ export class Main extends VuexModule {
     folderId: string;
   }) {
     if (!this.isLoggedIn) {
-      this.createNotLoggedInNotification();
+      createNotLoggedInNotification();
       return null;
     }
     if (!this.dataset) {
@@ -3102,29 +3200,27 @@ export class Main extends VuexModule {
     }
   }
 
+  // Resolves to whether the collection itself was deleted, so a caller can
+  // tell a refusal or a failed delete from a delete before it navigates away
+  // (see deleteWithItsDatasetViews).
   @Action
-  async deleteConfiguration(configuration: IDatasetConfiguration) {
+  async deleteConfiguration(
+    configuration: IDatasetConfiguration,
+  ): Promise<boolean> {
     if (!this.isLoggedIn) {
-      this.createNotLoggedInNotification();
-      return;
+      createNotLoggedInNotification();
+      return false;
     }
-    try {
-      sync.setSaving(true);
-      const promises: Promise<any>[] = [];
-      promises.push(this.api.deleteConfiguration(configuration));
-      const views = await this.api.findDatasetViews({
-        configurationId: configuration.id,
-      });
-      for (const { id } of views) {
-        promises.push(this.api.deleteDatasetView(id));
-      }
-      await Promise.allSettled(promises);
-      await this.context.dispatch("ressourceDeleted", configuration.id);
-      this.deleteConfigurationImpl(configuration);
-      sync.setSaving(false);
-    } catch (error) {
-      sync.setSaving(error as Error);
-    }
+    return deleteWithItsDatasetViews({
+      api: this.api,
+      what: "collection",
+      viewFilter: { configurationId: configuration.id },
+      deleteIt: () => this.api.deleteConfiguration(configuration),
+      onDeleted: async () => {
+        await this.context.dispatch("ressourceDeleted", configuration.id);
+        this.deleteConfigurationImpl(configuration);
+      },
+    });
   }
 
   @Mutation
@@ -3139,28 +3235,20 @@ export class Main extends VuexModule {
     }
   }
 
+  // Resolves to whether the dataset was deleted (see deleteConfiguration).
   @Action
-  async deleteDataset(dataset: IDataset) {
+  async deleteDataset(dataset: IDataset): Promise<boolean> {
     if (!this.isLoggedIn) {
-      this.createNotLoggedInNotification();
-      return;
+      createNotLoggedInNotification();
+      return false;
     }
-    try {
-      sync.setSaving(true);
-      const promises: Promise<any>[] = [];
-      promises.push(this.api.deleteDataset(dataset));
-      const views = await this.api.findDatasetViews({
-        datasetId: dataset.id,
-      });
-      for (const { id } of views) {
-        promises.push(this.api.deleteDatasetView(id));
-      }
-      await Promise.all(promises);
-      this.deleteDatasetImpl(dataset);
-      sync.setSaving(false);
-    } catch (error) {
-      sync.setSaving(error as Error);
-    }
+    return deleteWithItsDatasetViews({
+      api: this.api,
+      what: "dataset",
+      viewFilter: { datasetId: dataset.id },
+      deleteIt: () => this.api.deleteDataset(dataset),
+      onDeleted: async () => this.deleteDatasetImpl(dataset),
+    });
   }
 
   @Action
@@ -3402,10 +3490,16 @@ export class Main extends VuexModule {
     const throwOnError =
       typeof payload === "string" ? false : payload.throwOnError ?? false;
     if (!this.isLoggedIn) {
-      this.createNotLoggedInNotification();
       if (throwOnError) {
+        createNotLoggedInNotification();
         throw new Error("Authentication is required to save configuration");
       }
+      // Every caller of this has already applied its change to the local
+      // configuration. A guest keeps that change for the session and it is
+      // not saved, so there is nothing to warn about: "you must be logged in
+      // to perform this action" would be false for an action that worked.
+      // Actions that need the server refuse before changing anything and
+      // warn themselves (addLayer, deleteDataset).
       return;
     }
     if (!this.configuration) {
@@ -3487,9 +3581,8 @@ export class Main extends VuexModule {
   @Action
   scheduleAnnotationBrowserSave() {
     // Anonymous viewers can filter and gate; their state just stays
-    // session-only. Without this, syncConfiguration's own isLoggedIn branch
-    // fires createNotLoggedInNotification, so every lasso drag or filter tweak
-    // popped a login notification for a read-only visitor.
+    // session-only, so there is no save to schedule (syncConfiguration would
+    // skip it anyway).
     if (!this.isLoggedIn) {
       return;
     }
@@ -3749,7 +3842,7 @@ export class Main extends VuexModule {
   @Action
   async renameConfiguration(newName: string) {
     if (!this.isLoggedIn) {
-      this.createNotLoggedInNotification();
+      createNotLoggedInNotification();
       return;
     }
     if (!this.configuration) {
@@ -3768,7 +3861,7 @@ export class Main extends VuexModule {
   @Action
   async addLayer() {
     if (!this.isLoggedIn) {
-      this.createNotLoggedInNotification();
+      createNotLoggedInNotification();
       return;
     }
     if (!this.configuration || !this.dataset) {
@@ -3976,7 +4069,7 @@ export class Main extends VuexModule {
     layerId: string;
     contrast: IContrast;
     // Extra layer fields to write in the SAME configuration sync as the
-    // contrast. The AI panel's update_layer can change colour/name/visibility
+    // contrast. The AI panel's update_layer can change color/name/visibility
     // and a collection-scoped contrast in one call; sending them as two
     // changeLayer calls wrote the "layers" key twice and could leave the
     // collection partially updated when the second failed (Codex P2 on

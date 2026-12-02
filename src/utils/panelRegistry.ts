@@ -9,7 +9,7 @@
 //
 // Placement rules:
 //   * Right zone is a mutually-exclusive column. A "primary" (Object Browser /
-//     Analysis / Transcripts / Snapshots / Settings) owns it — opening one closes the others.
+//     Analysis / Transcripts / Map Layers / Snapshots / Settings) owns it — opening one closes the others.
 //     The "companion" (Filters) may share the column, but only alongside one of
 //     its `hosts`; any other primary evicts it.
 //   * Left zone (Navigator / Layers / Tools) is an independent vertical stack:
@@ -21,6 +21,7 @@ export type PanelId =
   | "filtersPanel"
   | "analysisPanel"
   | "transcriptsPanel"
+  | "scalarMapsPanel"
   | "snapshotPanel"
   | "settingsPanel"
   | "navigatorPanel"
@@ -40,6 +41,9 @@ export interface IPanelContext {
   // The dataset has a transcript store, or the lookup is running or failed
   // (so the failure can be read and retried from the panel).
   transcriptsReachable: boolean;
+  // The dataset has saved scalar maps, or listing them is running for the
+  // first time or failed (the scalar maps store's `scalarMapsAvailable`).
+  scalarMapsReachable: boolean;
   // A job finished successfully while the Object Browser was not showing,
   // so it holds objects or measurements the user has not seen. Cleared when
   // the browser is shown and when the dataset changes. Only for a job on the
@@ -186,6 +190,19 @@ export const PANELS: readonly IPanelDefinition[] = [
     defaultOpen: false,
     aliases: ["genes", "spatial"],
     available: (context) => context.transcriptsReachable,
+  },
+  // Only offered for a dataset with saved scalar maps, or when listing them
+  // failed.
+  {
+    id: "scalarMapsPanel",
+    title: "Map Layers",
+    description: "Show saved maps (density, hotspots) over the image",
+    icon: "mdi-gradient",
+    zone: "right",
+    role: "primary",
+    defaultOpen: false,
+    aliases: ["heat map", "hotspot", "scalar map", "density map", "maps"],
+    available: (context) => context.scalarMapsReachable,
   },
   {
     id: "snapshotPanel",

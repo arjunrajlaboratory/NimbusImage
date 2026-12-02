@@ -107,7 +107,7 @@ export function createErrorEventCallback(errorObject: IErrorInfoList) {
 }
 
 const FINISHED_JOB_STATUSES: number[] = [
-  jobStates.cancelled,
+  jobStates.canceled,
   jobStates.success,
   jobStates.error,
 ];
@@ -454,7 +454,7 @@ export class Jobs extends VuexModule {
     if (!success) {
       logError(
         `Compute job with id ${jobId} ${
-          status === jobStates.cancelled ? "cancelled" : "failed"
+          status === jobStates.canceled ? "canceled" : "failed"
         }`,
       );
       if (status === jobStates.error) {
@@ -488,6 +488,22 @@ export class Jobs extends VuexModule {
     }
     jobInfo.successResolve(success);
     this.removeJobInfo(jobId);
+    // A worker on the open dataset may have saved, replaced or removed a
+    // scalar map (the Hotspot Regions worker does), whatever its outcome: it
+    // deletes the previous map before uploading the new one, so a failed or
+    // canceled run can still have removed a listed map. List them again so
+    // the Map Layers palette follows without a reload and no layer keeps
+    // requesting tiles for a deleted item. Debounced there: a batch of jobs
+    // ending together is one GET.
+    const openDatasetId = main.dataset?.id;
+    if (
+      openDatasetId &&
+      jobInfo.listeners.some((listener) => listener.datasetId === openDatasetId)
+    ) {
+      void import("./scalarMaps").then(({ scheduleScalarMapsRefresh }) =>
+        scheduleScalarMapsRefresh(),
+      );
+    }
     // A job that worked has left results in the Object Browser. If it is not
     // showing, App.vue marks its toggle until the user looks (the panel
     // registry's `relevant` rule). A failed job has its own notification.

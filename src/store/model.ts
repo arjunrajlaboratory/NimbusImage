@@ -457,7 +457,7 @@ export interface IViewConfiguration {
 export type TLayerMode = "single" | "multiple" | "unroll";
 
 /**
- * How timelapse track segments are coloured. "track" gives every connected
+ * How timelapse track segments are colored. "track" gives every connected
  * component its own hue; "uniform" draws them all in `TRACK_UNIFORM_COLOR`,
  * which is easier to read when many tracks overlap.
  */
@@ -581,7 +581,7 @@ export interface IAnnotationBrowserConfig {
   // Analysis-panel scatter plots and their gate polygons. Optional for
   // compatibility with configurations saved before analysis plots existed.
   analysisPlots?: IAnalysisPlot[];
-  // Property path labelling tracks in the Connections tab ([] = default
+  // Property path labeling tracks in the Connections tab ([] = default
   // short-id labels). Optional for compatibility with configurations saved
   // before track labels existed.
   trackLabelPath?: string[];
@@ -1245,6 +1245,10 @@ export interface IGeoJSQuad {
 export interface IGeoJSRenderer extends IGeoJsObject {
   _maxTextureSize: number;
   constructor: Function & { _maxTextureSize: number };
+  // WebGL renderers only. The vgl renderer caches the context's DEPTH_BITS
+  // (null until its first frame); tile layers derive tile depth from it.
+  contextRenderer?: () => { m_depthBits: number | null };
+  _glContext?: () => WebGLRenderingContext;
 }
 
 // https://opengeoscience.github.io/geojs/apidocs/geo.osmLayer.html
@@ -1270,6 +1274,8 @@ export interface IGeoJSOsmLayer extends IGeoJSLayer {
   _getTileCached?: (
     ...args: unknown[]
   ) => IGeoJSTile & { catch: (callback: (reason?: unknown) => void) => void };
+  // The tile cache; `get(hash, true)` reads without touching its LRU order.
+  cache?: { get: (hash: string, noMove?: boolean) => unknown };
   _options?: {
     minLevel?: number;
     maxLevel?: number;
@@ -2508,7 +2514,7 @@ export interface IPipeline {
 export interface IPipelineRunResult {
   succeeded: number;
   failed: number;
-  cancelled: number;
+  canceled: number;
   failedStepIndex: number | null;
 }
 
@@ -3155,6 +3161,67 @@ export interface IDimensionStrategy {
   // Whether Composite was ticked; absent in strategies saved before it was
   // recorded (treated as off).
   composite?: boolean;
+}
+
+// ---- Scalar map layer (HOTSPOT_REGIONS_WORKER.md §5.8, §8) ----
+
+/** One location group a saved map has an array for. */
+export interface IScalarMapLocation {
+  XY: number;
+  Z: number;
+  Time: number;
+  // The tile route's `location` parameter.
+  key: string;
+}
+
+/** The `nimbusScalarMap` item metadata the hotspot worker writes (§5.8). */
+export interface IScalarMapMeta {
+  version: number;
+  toolId: string;
+  name: string;
+  property: string;
+  statistic: string;
+  cutoff: number | null;
+  cellTags: string[];
+  radius: number;
+  radiusUnit: string;
+  gridSpacingPx: number;
+  originPx: [number, number];
+  shape: [number, number];
+  locations: IScalarMapLocation[];
+  valueRange: [number, number];
+  // 0th..100th percentiles of the masked values, pooled over locations.
+  percentiles: number[];
+  units: string;
+}
+
+/** GET scalar_map?datasetId= */
+export interface IScalarMap {
+  itemId: string;
+  updated: string;
+  // Changes whenever the backing file changes; versions the tile URLs.
+  revision: string;
+  meta: IScalarMapMeta;
+}
+
+export type TScalarMapColormap = "viridis" | "magma" | "inferno" | "gray";
+
+export type TScalarMapThresholdSide = "above" | "below";
+
+/** How one map is drawn; per user session, not persisted. */
+export interface IScalarMapDisplay {
+  visible: boolean;
+  opacity: number;
+  colormap: TScalarMapColormap;
+  min: number;
+  max: number;
+  thresholdEnabled: boolean;
+  // The cutoff sent to the tile route; always the source of the preview.
+  threshold: number;
+  // The share of tissue (0..100) the user picked in percent mode; `threshold`
+  // is derived from it. null once the threshold is set by value.
+  thresholdPercent: number | null;
+  thresholdSide: TScalarMapThresholdSide;
 }
 
 // Self-accept HMR to prevent vuex-module-decorators from re-registering

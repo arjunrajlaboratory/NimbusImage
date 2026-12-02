@@ -343,6 +343,11 @@
       <router-view />
     </v-main>
 
+    <!-- App level, not inside the image viewer: store actions raise
+         notifications from every page (dataset, collection, home) and from
+         the 3D view, where the image viewer is not mounted. -->
+    <progress-bar-group />
+
     <v-navigation-drawer
       :model-value="analyzePanel && !panelsHidden"
       @update:model-value="analyzePanel = $event"
@@ -484,6 +489,18 @@
       <transcripts-panel :visible="transcriptsPanel" />
     </floating-palette>
 
+    <floating-palette
+      v-model="scalarMapsPanel"
+      v-bind="paletteChrome.scalarMapsPanel"
+      :resize-range="zoneResizeRange.right"
+      :title="PANEL_BY_ID.scalarMapsPanel.title"
+      :width="rightPaletteWidth(RIGHT_PALETTE_WIDTHS.scalarMaps)"
+      :top="rightColumnTop"
+      :max-height="rightColumnMaxHeight"
+    >
+      <scalar-maps-panel :visible="scalarMapsPanel" />
+    </floating-palette>
+
     <template v-if="leftPalettesMounted">
       <floating-palette
         ref="navigatorPaletteRef"
@@ -575,6 +592,7 @@ import { useRoute, useRouter } from "vue-router";
 import axios from "axios";
 import UserMenu from "./layout/UserMenu.vue";
 import ServerStatus from "./components/ServerStatus.vue";
+import ProgressBarGroup from "./components/ProgressBarGroup.vue";
 import AnalyzeAnnotations from "./components/AnalyzePanel.vue";
 import AnnotationsSettings from "./components/SettingsPanel.vue";
 import Snapshots from "./components/Snapshots.vue";
@@ -584,6 +602,8 @@ import FiltersPanel from "@/components/FiltersPanel.vue";
 import AnalysisPanel from "@/components/AnalysisPanel.vue";
 import TranscriptsPanel from "@/components/TranscriptsPanel.vue";
 import transcriptsStore from "@/store/transcripts";
+import ScalarMapsPanel from "@/components/ScalarMapsPanel.vue";
+import scalarMapsStore from "@/store/scalarMaps";
 import AnalyzeDialog from "@/components/AnalyzeDialog.vue";
 import MaterializeGenesDialog from "@/components/AnnotationBrowser/MaterializeGenesDialog.vue";
 import { genesDialogOpen } from "@/utils/genesDialog";
@@ -673,6 +693,7 @@ void AnnotationBrowser;
 void FiltersPanel;
 void AnalysisPanel;
 void TranscriptsPanel;
+void ScalarMapsPanel;
 void AnalyzeDialog;
 void PipelineDialog;
 void ColorByPropertyDialog;
@@ -729,6 +750,7 @@ const panelContext = computed<IPanelContext>(() => ({
     transcriptsStore.hasTranscripts ||
     !!transcriptsStore.error ||
     transcriptsStore.loading,
+  scalarMapsReachable: scalarMapsStore.scalarMapsAvailable,
   hasUnseenJobResults: store.annotationPanelBadge,
 }));
 
@@ -794,6 +816,7 @@ const {
   filtersPanel,
   analysisPanel,
   transcriptsPanel,
+  scalarMapsPanel,
   navigatorPanel,
   toolsPanel,
   layersPanel,
@@ -945,6 +968,10 @@ const rightEdgeClearance = computed(() =>
     {
       open: transcriptsPanel.value,
       width: rightPaletteWidth(RIGHT_PALETTE_WIDTHS.transcripts),
+    },
+    {
+      open: scalarMapsPanel.value,
+      width: rightPaletteWidth(RIGHT_PALETTE_WIDTHS.scalarMaps),
     },
     {
       open: settingsPanel.value,
@@ -1116,6 +1143,34 @@ watch(
   (datasetId) => {
     if (datasetId) {
       transcriptsStore.ensureSchema();
+    }
+  },
+  { immediate: true },
+);
+
+// Same for saved scalar maps: whether the Map Layers panel is offered is the
+// store's `scalarMapsAvailable` (the registry's `available` rule reads it
+// through `panelContext`).
+// Listed again every time a dataset is opened in the viewer (a new dataset,
+// a reload of it, or coming back to it), not once per dataset id: a worker
+// may have saved a map since, and with none listed the button that would
+// reveal it is hidden. Forced: a request still in flight from before (the
+// user left the viewer and came back before it settled) may predate a map
+// saved since, so it is superseded, never joined. The palette's own listing
+// joins this one when it runs after it (a child's watcher normally does; if
+// not, the cost is one extra GET whose answer the generation guard drops).
+// (Reads `route` directly: `routeName` is declared further down.)
+watch(
+  [
+    () => store.dataset,
+    () =>
+      route.name === "datasetview" ||
+      route.name === "shared" ||
+      route.name === "embed",
+  ],
+  ([dataset, inViewer]) => {
+    if (dataset && inViewer) {
+      scalarMapsStore.refreshScalarMaps(true);
     }
   },
   { immediate: true },
@@ -1322,7 +1377,8 @@ const panelChips = computed<Record<TPaletteZone, IPanelChip[]>>(() => {
   const closed = (id: PanelId) =>
     !panelLayout.isVisible(id) &&
     isPanelAvailable(id) &&
-    (id !== "transcriptsPanel" || transcriptsChipOffered.value);
+    (id !== "transcriptsPanel" || transcriptsChipOffered.value) &&
+    (id !== "scalarMapsPanel" || scalarMapsChipOffered.value);
   return {
     left: panelLayout.arrangement.value.leftOrder.filter(closed).map(panelChip),
     right: PANELS.filter((panel) => panel.zone === "right")
@@ -1332,31 +1388,40 @@ const panelChips = computed<Record<TPaletteZone, IPanelChip[]>>(() => {
   };
 });
 
-// Whether the Transcripts chip is offered. Not during a dataset's first
-// lookup: most datasets have no transcripts, and a chip that came and went
-// on every dataset load would shift the others in its row. Once the lookup
-// has answered with a store or an error it stays through a retry, so the
-// panel can be reopened while one is running.
-const transcriptsChipOffered = ref(false);
-watch(
-  [
-    () => store.dataset?.id,
-    () => transcriptsStore.hasTranscripts || !!transcriptsStore.error,
-    () => transcriptsStore.loading,
-  ],
-  ([datasetId, answered, loading], [previousDatasetId]) => {
-    if (answered) {
-      transcriptsChipOffered.value = true;
-    } else if (!loading || datasetId !== previousDatasetId) {
-      transcriptsChipOffered.value = false;
-    }
-  },
-  { immediate: true },
+// Whether the chip of a panel only some datasets have (Transcripts, Map
+// Layers) is offered. Not during a dataset's first lookup: most datasets have
+// neither, and a chip that came and went on every dataset load would shift
+// the others in its row. Once the lookup has answered with something to show
+// or an error it stays through a retry, so the panel can be reopened while
+// one is running.
+function useChipOffered(answered: () => boolean, loading: () => boolean) {
+  const offered = ref(false);
+  watch(
+    [() => store.dataset?.id, answered, loading],
+    ([datasetId, hasAnswer, isLoading], [previousDatasetId]) => {
+      if (hasAnswer) {
+        offered.value = true;
+      } else if (!isLoading || datasetId !== previousDatasetId) {
+        offered.value = false;
+      }
+    },
+    { immediate: true },
+  );
+  return offered;
+}
+const transcriptsChipOffered = useChipOffered(
+  () => transcriptsStore.hasTranscripts || !!transcriptsStore.error,
+  () => transcriptsStore.loading,
+);
+const scalarMapsChipOffered = useChipOffered(
+  () => scalarMapsStore.hasMaps || scalarMapsStore.scalarMapsError !== null,
+  () => scalarMapsStore.loading,
 );
 
 // Wide enough for the right zone's six chips with their badges on one line,
 // so a count appearing (or the Transcripts chip) does not wrap the row and
-// move the column.
+// move the column. A dataset with both Transcripts and Map Layers has seven,
+// and its row may wrap.
 const RIGHT_CHIP_ROW_MAX_WIDTH = 640;
 
 const chipRowOccupied = computed<Record<TPaletteZone, boolean>>(() => ({
@@ -1520,6 +1585,7 @@ const PALETTE_DEFAULT_WIDTHS: Record<PanelId, number> = {
   filtersPanel: RIGHT_PALETTE_WIDTHS.filters,
   analysisPanel: RIGHT_PALETTE_WIDTHS.analysis,
   transcriptsPanel: RIGHT_PALETTE_WIDTHS.transcripts,
+  scalarMapsPanel: RIGHT_PALETTE_WIDTHS.scalarMaps,
   snapshotPanel: RIGHT_PALETTE_WIDTHS.snapshots,
   settingsPanel: RIGHT_PALETTE_WIDTHS.settings,
 };

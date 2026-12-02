@@ -25,6 +25,7 @@ GeoJS's annotation layer has several asymmetric, mutating APIs. Each trap below 
 | Hover/selection highlight works on one layer and does nothing on another | The second layer decides its styling during a rebuild pass, so only the state wired to that pass is ever reflected | Give the features a base-style option and restyle them in place — see "Layers that bake style at draw time" |
 | Blocky, blurred color halos around shapes on a transparent tile overlay (raster overview, heat map); the layer's `_activeTiles` holds tiles of every level 0..current | GeoJS `tileLayer` defaults to `keepLower: true`, which never purges coarser levels and draws them beneath the current one — invisible for opaque image tiles, but on a transparent overlay the magnified coarse tiles show through the gaps | Create transparent overlay layers with `keepLower: false` (GeoJS's own comment: "important for semi-transparent layers"); confirm live by counting levels in `layer._activeTiles` |
 | A tile layer silently loads nothing: zero network requests, no errors, later draws/toggles no-ops | `tile.catch`/`tile.then` QUEUES the tile's fetch, and the queue's `needed` predicate requires `tile === cache.get(hash)` — a handler attached inside `_getTile` (pre-`cache.add`) rejects every tile at creation; rejected tiles stay cached with `_queued=true` so nothing ever refetches them | Attach tile promise handlers only post-cache: wrap `_getTileCached`, never `_getTile` — see "Tile promise handlers queue the fetch" |
+| A new WebGL tile overlay loads every tile (200s, `_activeTiles` and the quad feature full) but its canvas stays empty, often only after a page reload or on a single-level image; `layer.draw()` does not help | The WebGL tile layer sets each tile's clip-space `zOffset` from `2^-DEPTH_BITS` when it draws the tile, but the vgl renderer reads `m_depthBits` only during its first frame. A tile drawn before that frame gets `2^-null = 1` (`quad.zOffset` 2), behind the far plane, and keeps it. A multi-level image recovers on the next zoom; a single-level image never replaces its tiles | Set `renderer.contextRenderer().m_depthBits` from the GL context at layer creation (`readDepthBitsNow` in `imageTileOverlayLayer.ts`); diagnose live by reading `layer.features()[0].data()[0].zOffset` (≈1e-7 is right, 2 is this bug) |
 
 ## Layers that bake style at draw time
 
@@ -172,6 +173,16 @@ Rules:
 - Diagnose live: `layer.cache._cache` sizes vs `read_network_requests`; the
   counterfactual `layer.queue._needed = () => true` + `layer.reset()` +
   `layer.draw()` making tiles load proves this mechanism.
+- A rejection is not always a failed request. When the queue outgrows its
+  track size, `next_item` rejects every queued tile the cache no longer
+  holds (a pan or zoom purged it), and so does any queued tile after
+  `reset()` or a URL change. To report real failures, act only when
+  `layer.cache.get(tile.toString(), true) === tile` at rejection time
+  (`hookTileFailures` in `src/utils/imageTileOverlayLayer.ts` does; the
+  scalar map layer uses it to mark maps with failed tiles).
+- A rejected tile that stays cached is never requested again: to retry,
+  `layer.reset()` then `layer.map().draw()` (a layer `draw()` only renders
+  what it has), or change the URL, which does both.
 
 ## Tile URL changes already reset the GeoJS cache
 

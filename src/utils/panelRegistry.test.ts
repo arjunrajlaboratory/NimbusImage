@@ -60,6 +60,7 @@ describe("panelRegistry", () => {
       activeFilterCount: 0,
       activeAnalysisGateCount: 0,
       transcriptsReachable: false,
+      scalarMapsReachable: false,
       hasUnseenJobResults: false,
     };
 
@@ -89,12 +90,17 @@ describe("panelRegistry", () => {
       }
     });
 
-    it("only Transcripts depends on the dataset, and every other panel is always available", () => {
+    it("only Transcripts and Map Layers depend on the dataset, each on its own fact", () => {
       for (const id of PANEL_IDS) {
-        expect(isPanelAvailable(id, quiet)).toBe(id !== "transcriptsPanel");
+        expect(isPanelAvailable(id, quiet)).toBe(
+          id !== "transcriptsPanel" && id !== "scalarMapsPanel",
+        );
         expect(
           isPanelAvailable(id, { ...quiet, transcriptsReachable: true }),
-        ).toBe(true);
+        ).toBe(id !== "scalarMapsPanel");
+        expect(
+          isPanelAvailable(id, { ...quiet, scalarMapsReachable: true }),
+        ).toBe(id !== "transcriptsPanel");
       }
     });
   });

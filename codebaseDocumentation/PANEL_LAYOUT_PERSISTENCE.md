@@ -362,10 +362,12 @@ the montage lost about 520px. Clearing by height costs 36px.
 
 The right row may be up to 640px wide (within the space beside the left
 column), enough for its six chips and their badges on one line, so a count
-appearing does not wrap the row and move the column. The Transcripts chip is
-not offered during a dataset's first lookup (`transcriptsChipOffered`): most
-datasets have none, and a chip that came and went on every load would shift
-its neighbors. Once the lookup has answered it stays through a retry.
+appearing does not wrap the row and move the column. The Transcripts and Map
+Layers chips are not offered during a dataset's first lookup
+(`useChipOffered` in App.vue): most datasets have neither, and a chip that
+came and went on every load would shift its neighbors. Once the lookup has
+answered it stays through a retry. A dataset with both has seven chips, and
+its row may wrap to a second line when every right panel is closed.
 
 **Resizable zones.** Drag a zone's inner edge; double-click resets. A zone
 keeps each palette's own default width until it is resized, then every
@@ -484,7 +486,8 @@ The chip, the command and the palette all read the same rules.
 - **Badge**: a short status (Filters: active filter count; Analysis: active
   gate count), on the chip, capped at "9+", and in the chip's accessible
   label with what it counts.
-- **Available**: whether the panel exists for this dataset (Transcripts). An
+- **Available**: whether the panel exists for this dataset (Transcripts, Map
+  Layers). An
   unavailable panel is hidden with its chip and command; the layout that
   says it is open is left alone.
 - **Relevant**: the panel holds something new the user has not looked at.

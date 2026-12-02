@@ -34,6 +34,7 @@ import {
   LayerSelectionError,
 } from "@/utils/screenshot";
 import { logError } from "@/utils/log";
+import { readDepthBitsNow } from "@/utils/imageTileOverlayLayer";
 
 interface ICorner {
   top: boolean;
@@ -246,6 +247,7 @@ function create() {
   // Always use level 0
   params.layer.tileRounding = () => 0;
   osmLayer.value = map.value.createLayer("osm", params.layer);
+  readDepthBitsNow(osmLayer.value);
   featureLayer.value = map.value.createLayer("feature", {
     features: ["polygon"],
   });
