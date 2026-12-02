@@ -24,11 +24,14 @@ deployment. Unlike the spatial plugin's routes, the client does not check
 
 ## User guide
 
-- The **Map Layers** app-bar button (`mdi-gradient`) appears on a dataset with
-  at least one saved map. It is also offered while a dataset's first list
-  loads and after listing failed, so a network blip does not hide the
-  feature; without maps it is not offered (nor is its command-palette entry),
-  and a later re-list of such a dataset does not flash it.
+- The **Map Layers** chip (`mdi-gradient`, in the right chip row with the
+  other closed panels) appears on a dataset with at least one saved map. It is
+  also offered after listing failed, so a network blip does not hide the
+  feature. Without maps it is not offered, and like the Transcripts chip it
+  does not appear while a list is still running with nothing known yet, so it
+  does not come and go on every dataset load. Its command-palette entry
+  follows the store's `scalarMapsAvailable` (the panel registry's `available`
+  rule), which also counts a dataset's first list.
 - **Show objects**, at the top, is the viewer's own object switch (hotkey A,
   `store.drawAnnotations`): cells are drawn above the maps, as vectors or as
   the overview raster, and this hides both. It is a second control for the
@@ -269,7 +272,7 @@ rule shared with the command), `ImageViewer.vue` (overlay), `jobs.ts`
   already in flight for the same dataset. Opening was not forced at first:
   leaving the viewer and reopening the same dataset before the earlier list
   settled joined that request, whose answer could predate a map saved since,
-  and the Map Layers button stayed hidden.
+  and the Map Layers chip stayed hidden.
 - **After a job.** `jobs.ts` calls `scheduleScalarMapsRefresh()` on every
   terminal state, not only success: the worker deletes the previous map
   before uploading the new one, so a run that fails or is canceled in between
@@ -513,7 +516,7 @@ Run `pnpm test src/utils/imageTileOverlayLayer.test.ts src/utils/imageTileOverla
 
 ### List freshness
 
-- [ ] **The list is fetched on every dataset (re)open, not once per id.** With no maps listed, the button that would reveal a new one is hidden. — *"offers Map Layers only with saved maps, and keeps it reachable after a failed lookup"*
+- [ ] **The list is fetched on every dataset (re)open, not once per id.** With no maps listed, the chip that would reveal a new one is hidden. — *"offers Map Layers only with saved maps, and keeps it reachable after a failed lookup"*
 - [ ] **Any job ending on the open dataset re-lists, failed and canceled included** (the worker deletes the old map before uploading; a run that dies in between still removed it); another dataset's job does not. — *"lists the open dataset's maps again when a job on it %s"*, *"does not list for another dataset's job"*
 - [ ] **A burst of finished jobs is one GET** (trailing 1 s debounce). — *"lists once for a burst of finished jobs"*
 - [ ] **The button does not flash.** `loading` counts as available only during the first list for a dataset; a re-list of a dataset known to have no maps keeps the button hidden. A failed re-list keeps the last good list, and a retry keeps the error (and the button) until it lands. — *"offers the palette during the first list only, not on a re-list of a dataset with no maps"*, *"keeps the last good list and stays offered while a failed re-list is retried"*
