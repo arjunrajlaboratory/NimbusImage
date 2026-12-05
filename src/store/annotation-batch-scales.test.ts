@@ -116,7 +116,7 @@ describe("computeAnnotationsWithWorkerBatch", () => {
     expect(onComplete).toHaveBeenCalledWith({
       succeeded: 0,
       failed: 2,
-      cancelled: 0,
+      canceled: 0,
     });
   });
 });

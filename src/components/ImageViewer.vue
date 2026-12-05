@@ -23,7 +23,6 @@
         <div class="mt-1 font-weight-bold">Click to open scale settings.</div>
       </v-tooltip>
     </teleport>
-    <progress-bar-group />
     <render-coverage-indicator />
     <v-dialog v-model="scaleDialog">
       <v-card>
@@ -81,6 +80,18 @@
         :sizeY="transcriptImage.sizeY"
         :maxLevel="mapentry.params.layer.maxLevel ?? transcriptImage.levels - 1"
         :disabled="unrolling"
+      />
+    </template>
+    <template v-if="scalarMapsStore.hasMaps && transcriptImage">
+      <scalar-map-overlay
+        v-for="mapentry in annotationViewerMaps"
+        :key="'scalar-map-overlay-' + mapKey(mapentry.map)"
+        :map="mapentry.map"
+        :annotationLayer="mapentry.annotationLayer"
+        :sizeX="transcriptImage.sizeX"
+        :sizeY="transcriptImage.sizeY"
+        :maxLevel="mapentry.params.layer.maxLevel ?? transcriptImage.levels - 1"
+        :disabled="imageOverlaysDisabled"
       />
     </template>
     <!-- Mounted ONCE, outside the per-map v-for above. In unroll layer mode
@@ -263,6 +274,12 @@ import { createHasher } from "@/utils/signatures";
 import { debounce } from "lodash";
 import transcriptsStore from "@/store/transcripts";
 import TranscriptOverlay from "@/components/TranscriptOverlay.vue";
+import scalarMapsStore from "@/store/scalarMaps";
+import ScalarMapOverlay from "@/components/ScalarMapOverlay.vue";
+import {
+  orderLayersAboveImages,
+  readDepthBitsNow,
+} from "@/utils/imageTileOverlayLayer";
 import connectionListStore from "@/store/connectionList";
 import { TOUR_ANCHORS } from "@/tours/anchors";
 import progressStore from "@/store/progress";
@@ -300,7 +317,6 @@ import LineScanPanel from "@/components/LineScanPanel.vue";
 import ObjectSegmentationPanel from "@/components/ObjectSegmentationPanel.vue";
 import ImageOverview from "@/components/ImageOverview.vue";
 import ScaleSettings from "@/components/ScaleSettings.vue";
-import ProgressBarGroup from "@/components/ProgressBarGroup.vue";
 import RenderCoverageIndicator from "@/components/RenderCoverageIndicator.vue";
 import LayerInfoGrid from "./LayerInfoGrid.vue";
 import { ITileHistogram } from "@/store/images";
@@ -476,7 +492,7 @@ const samLoadingMessages = computed(() => {
 // so the SAM watcher fires on swap, but skips deep-walking the GeoJS tree.
 const samMapEntry = shallowRef<IMapEntry | null>(null);
 const mouseState = ref<IMouseState | null>(null);
-let synchronisationEnabled = true;
+let synchronizationEnabled = true;
 
 const blankUrl =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVQIHWNgYAAAAAMAAU9ICq8AAAAASUVORK5CYII=";
@@ -777,9 +793,10 @@ const maps = computed({
   set: (value: IMapEntry[]) => store.setMaps(value),
 });
 
-// A stable key per GeoJS map object. The transcript overlay binds its pan
-// listener and layers to its map on mount, so when _setupMap replaces the
-// map at an index (an unroll toggle) the overlay must remount, not be reused.
+// A stable key per GeoJS map object. The transcript and scalar map overlays
+// bind their listeners and layers to their map on mount, so when _setupMap
+// replaces the map at an index (an unroll toggle) an overlay must remount,
+// not be reused.
 const mapKeys = new WeakMap<object, number>();
 let nextMapKey = 0;
 function mapKey(map: IGeoJSMap): number {
@@ -792,8 +809,8 @@ function mapKey(map: IGeoJSMap): number {
   return key;
 }
 
-// The image the transcript density pyramid is sized to: the same one the
-// annotation overview uses.
+// The image the transcript density pyramid and the scalar map layer are
+// sized to: the same one the annotation overview uses.
 const transcriptImage = computed(
   () => layerStackImages.value.find((lsi) => lsi.images[0])?.images[0] ?? null,
 );
@@ -842,6 +859,18 @@ let fitAppliedDatasetId: string | null = null;
 const overview = computed(() => store.overview);
 const dataset = computed(() => store.dataset);
 const unrolling = computed(() => store.unroll);
+// The scalar map overlay draws only where the viewer can draw the matching
+// image. Unrolled, frames sit on a grid the overlay knows nothing about.
+// While a dataset view loads (`sync.datasetLoading`), draw() hides the image
+// tiles: setDatasetViewId applies the incoming XY/Z/Time while store.dataset
+// (and the scalar maps listed for it) is still the outgoing dataset's, so a
+// map drawn then would show the outgoing dataset's data at the incoming
+// position. The transcript overlay keeps the unrolled-only gate: it handles
+// `disabled` through its pan debounce, so this gate would leave its points
+// up after the image hides.
+const imageOverlaysDisabled = computed(
+  () => unrolling.value || sync.datasetLoading,
+);
 const width = computed(() => (store.dataset ? store.dataset.width : 1));
 const height = computed(() => (store.dataset ? store.dataset.height : 1));
 const compositionMode = computed(() => store.compositionMode);
@@ -917,7 +946,7 @@ const mapLayerList = computed<ILayerStackImage[][]>(() => {
 
 // One entry per map, index-aligned with mapLayerList (and so with maps): each
 // map draws its own layer group in the "unroll" layer mode, and a group can
-// cover different frames than its neighbour, so cells are derived per map from
+// cover different frames than its neighbor, so cells are derived per map from
 // the layer whose tiles that map shows.
 const unrollCellsByMap = computed<IUnrollCell[][]>(() => {
   if (!unrolling.value) {
@@ -1184,7 +1213,49 @@ function mouseLeave() {
   }
 }
 
+// The only way a shift-capture ends. "commit" hands the path to the
+// AnnotationViewer (lasso, SAM prompt, segmentation example); "cancel" only
+// clears its preview. No-op unless a capture (not a preview) is active.
+function endMouseCapture(outcome: "commit" | "cancel") {
+  const state = mouseState.value;
+  if (!state || state.isMouseMovePreviewState) {
+    return;
+  }
+  state.outcome = outcome;
+  mouseState.value = null;
+}
+
+// A release outside the maps ends the capture too. Registered in the capture
+// phase so nothing on the way (GeoJS's document handlers) can swallow it;
+// releases over a map are left to mouseUp, which also stops propagation. The
+// layout element itself is not a map: unrolled grids leave empty cells.
+function windowMouseUp(evt: MouseEvent) {
+  const layout = mapLayout.value;
+  if (
+    layout &&
+    evt.target instanceof Node &&
+    evt.target !== layout &&
+    layout.contains(evt.target)
+  ) {
+    return;
+  }
+  endMouseCapture("commit");
+}
+
+// Losing focus mid-gesture (alt-tab, a dialog) never delivers the mouseup
+function windowBlur() {
+  endMouseCapture("cancel");
+}
+
 function mouseMove(evt: MouseEvent, mapIdx: number) {
+  // Back over the map with no button down: the release was missed
+  if (
+    mouseState.value &&
+    !mouseState.value.isMouseMovePreviewState &&
+    evt.buttons === 0
+  ) {
+    endMouseCapture("cancel");
+  }
   if (!mouseState.value || mouseState.value.isMouseMovePreviewState) {
     // Create a preview mouse state
     const mapEntry = maps.value?.[mapIdx];
@@ -1218,10 +1289,10 @@ function mouseUp(evt: MouseEvent) {
     return;
   }
   evt.stopPropagation();
-  mouseState.value = null;
+  endMouseCapture("commit");
 }
 
-function synchroniseCameraFromMap(map: IGeoJSMap) {
+function synchronizeCameraFromMap(map: IGeoJSMap) {
   const size = map.size();
   // Setting camera info will apply to all maps thanks to applyCameraInfo
   cameraInfo.value = {
@@ -1243,7 +1314,7 @@ function setCenter(center: IGeoJSPosition) {
     return;
   }
   map.center(center);
-  synchroniseCameraFromMap(map);
+  synchronizeCameraFromMap(map);
 }
 
 function resetRotation() {
@@ -1263,7 +1334,7 @@ function resetView() {
     return;
   }
   map.bounds(map.maxBounds(undefined, null), null);
-  synchroniseCameraFromMap(map);
+  synchronizeCameraFromMap(map);
 }
 
 function setCorners(evt: any) {
@@ -1288,13 +1359,13 @@ function setCorners(evt: any) {
   const zoom = map.zoom() - Math.log2(Math.max(scaling.x, scaling.y));
   map.zoom(zoom);
   map.center(center, null);
-  synchroniseCameraFromMap(map);
+  synchronizeCameraFromMap(map);
 }
 
 function applyCameraInfo() {
   maps.value.forEach((mapentry) => {
     const map = mapentry.map;
-    synchronisationEnabled = false;
+    synchronizationEnabled = false;
     try {
       map.zoom(cameraInfo.value.zoom, undefined, true, true);
       map.rotation(cameraInfo.value.rotate, undefined, true);
@@ -1302,7 +1373,7 @@ function applyCameraInfo() {
     } catch (err) {
       logWarning(err);
     } finally {
-      synchronisationEnabled = true;
+      synchronizationEnabled = true;
     }
   });
 }
@@ -1450,19 +1521,19 @@ const MAX_UNROLL_LABEL_CELLS = 400;
 
 interface IUnrollLabelState {
   widgets: IGeoJSDomWidget[];
-  // Identifies the labelled grid; a change means the widgets are rebuilt.
+  // Identifies the labeled grid; a change means the widgets are rebuilt.
   signature: string;
 }
 
 const unrollLabelStates = new WeakMap<IGeoJSMap, IUnrollLabelState>();
 
-// Cell count of the last grid that went unlabelled, so the warning is logged
+// Cell count of the last grid that went unlabeled, so the warning is logged
 // once per grid rather than on every draw.
 let warnedUnrollLabelCells = 0;
 
-// The cells of one map's grid that get a label: unlabelled ones (every unrolled
+// The cells of one map's grid that get a label: unlabeled ones (every unrolled
 // dimension has a single value) and grids too dense to label are dropped.
-function labelledUnrollCells(mapIndex: number): IUnrollCell[] {
+function labeledUnrollCells(mapIndex: number): IUnrollCell[] {
   const cells = (unrollCellsByMap.value[mapIndex] ?? []).filter(
     (cell) => cell.label,
   );
@@ -1557,7 +1628,7 @@ function updateUnrollLabels() {
     if (!uiLayer) {
       return;
     }
-    const cells = labelledUnrollCells(mapIndex);
+    const cells = labeledUnrollCells(mapIndex);
     const signature = JSON.stringify([
       cells.map((cell) => [cell.index, cell.label]),
       unrollW.value,
@@ -1623,8 +1694,8 @@ function _setupMap(
   if (maps.value.length <= mllidx || needReset) {
     const map = markRaw(geojs.map(params.map));
     const synchronizationCallback = () => {
-      if (synchronisationEnabled) {
-        synchroniseCameraFromMap(map);
+      if (synchronizationEnabled) {
+        synchronizeCameraFromMap(map);
       }
     };
     map.geoOn(geojs.event.pan, synchronizationCallback);
@@ -1643,6 +1714,11 @@ function _setupMap(
       keyboardOpts.actions = newActions;
     }
     map.interactor().options(interactorOpts);
+    // A map created while the view is locked (dataset change, map reset)
+    // must start locked too, or the lock icon lies
+    if (isViewLocked.value) {
+      applyViewLock(map);
+    }
     const annotationLayer = markRaw(
       map.createLayer("annotation", {
         annotations: geojs.listAnnotations(),
@@ -1814,6 +1890,7 @@ function _syncAnnotationOverviewLayer(
     mapentry.annotationOverviewLayer = markRaw(
       mapentry.map.createLayer("osm", params.layer),
     );
+    readDepthBitsNow(mapentry.annotationOverviewLayer);
     hookAnnotationOverviewTileErrors(mapentry.annotationOverviewLayer);
     mapentry.annotationOverviewLayer.node().css({ "mix-blend-mode": "unset" });
     const mapIndex = maps.value.indexOf(mapentry);
@@ -1915,6 +1992,7 @@ function _setupTileLayers(
       mapentry.params.layer.queue = mapentry.imageLayers[0].queue;
     }
     const newMap = markRaw(map.createLayer("osm", mapentry.params.layer));
+    readDepthBitsNow(newMap);
     newMap.node().css({ "mix-blend-mode": compositionMode.value });
     mapentry.imageLayers.push(newMap);
     const layer = mapentry.imageLayers[mapentry.imageLayers.length - 1];
@@ -2190,37 +2268,20 @@ function draw() {
       map.size({ width: nodeWidth, height: nodeHeight });
     }
     _setupTileLayers(mll, mllidx, someImage, baseLayerIndex);
-    const overviewOffset = mapentry.annotationOverviewLayer ? 1 : 0;
-    if (
-      (mapentry.annotationOverviewLayer &&
-        mapentry.annotationOverviewLayer.zIndex() !== mll.length * 2) ||
-      mapentry.workerPreviewLayer.zIndex() !==
-        mll.length * 2 + overviewOffset ||
-      mapentry.annotationLayer.zIndex() !==
-        mll.length * 2 + 1 + overviewOffset ||
-      mapentry.textLayer.zIndex() !== mll.length * 2 + 2 + overviewOffset ||
-      mapentry.timelapseLayer.zIndex() !==
-        mll.length * 2 + 3 + overviewOffset ||
-      mapentry.timelapseTextLayer.zIndex() !==
-        mll.length * 2 + 4 + overviewOffset ||
-      mapentry.interactionLayer.zIndex() !==
-        mll.length * 2 + 5 + overviewOffset ||
-      (mapentry.uiLayer &&
-        mapentry.uiLayer.zIndex() !== mll.length * 2 + 6 + overviewOffset)
-    ) {
-      if (mapentry.annotationOverviewLayer) {
-        mapentry.annotationOverviewLayer.moveToTop();
-      }
-      mapentry.workerPreviewLayer.moveToTop();
-      mapentry.annotationLayer.moveToTop();
-      mapentry.textLayer.moveToTop();
-      mapentry.timelapseLayer.moveToTop();
-      mapentry.timelapseTextLayer.moveToTop();
-      mapentry.interactionLayer.moveToTop();
-      if (mapentry.uiLayer) {
-        mapentry.uiLayer.moveToTop();
-      }
-    }
+    // Image layers, then the overlays drawn over the image (scalar maps,
+    // transcripts), then the annotation stack. New image layers are created
+    // on top, so without the overlays in this step a display layer added
+    // while an overlay is shown would cover it.
+    orderLayersAboveImages(map, [
+      mapentry.annotationOverviewLayer,
+      mapentry.workerPreviewLayer,
+      mapentry.annotationLayer,
+      mapentry.textLayer,
+      mapentry.timelapseLayer,
+      mapentry.timelapseTextLayer,
+      mapentry.interactionLayer,
+      mapentry.uiLayer,
+    ]);
     _setTileUrls(mll, mllidx, someImage, baseLayerIndex);
     baseLayerIndex += mll.length;
     map.draw();
@@ -2264,6 +2325,13 @@ function draw() {
   readyLayers.value = localReadyLayers;
   for (const { fullLayer, adjLayer, capturedIdx } of layerPairs) {
     const setReady = () => {
+      // GeoJS keeps a busy layer's onIdle handlers until it goes idle, past
+      // later draws. Only this draw's array may be marked: after a map reset
+      // or a layer remap, capturedIdx names another (maybe still loading)
+      // layer pair, and a removed layer going idle must not count for it.
+      if (toRaw(readyLayers.value) !== localReadyLayers) {
+        return;
+      }
       if (fullLayer.idle && adjLayer.idle) {
         readyLayers.value.splice(capturedIdx, 1, true);
       }
@@ -2273,28 +2341,29 @@ function draw() {
   }
 }
 
+function applyViewLock(map: IGeoJSMap) {
+  const interactor = map.interactor();
+
+  if (isViewLocked.value) {
+    // Store the current actions before clearing them
+    if (!defaultActions.value) {
+      defaultActions.value = interactor.options().actions;
+    }
+    // Clear all actions to disable all navigation interactions
+    interactor.options({
+      actions: [],
+    });
+  } else {
+    // Restore the default actions to reenable all navigation interactions
+    interactor.options({
+      actions: defaultActions.value,
+    });
+  }
+}
+
 function toggleViewLock() {
   isViewLocked.value = !isViewLocked.value;
-
-  maps.value.forEach((mapentry) => {
-    const interactor = mapentry.map.interactor();
-
-    if (isViewLocked.value) {
-      // Store the current actions before clearing them
-      if (!defaultActions.value) {
-        defaultActions.value = interactor.options().actions;
-      }
-      // Clear all actions to disable all navigation interactions
-      interactor.options({
-        actions: [],
-      });
-    } else {
-      // Restore the default actions to reenable all navigation interactions
-      interactor.options({
-        actions: defaultActions.value,
-      });
-    }
-  });
+  maps.value.forEach((mapentry) => applyViewLock(mapentry.map));
 }
 
 // The SAM annotation tool and the unified object-segmentation tool are both
@@ -2356,6 +2425,23 @@ watch(mouseMap, () => {
 watch(maps, () => {
   samMapEntry.value = maps.value[0] ?? null;
 });
+
+// A capture whose map entry was replaced or removed (map reset, layer mode
+// change) can never receive its mouseup through that map: cancel it
+watch(
+  () => {
+    const capturedMapEntry = mouseState.value?.mapEntry;
+    return (
+      !!capturedMapEntry &&
+      !maps.value.some((entry) => toRaw(entry) === toRaw(capturedMapEntry))
+    );
+  },
+  (mapEntryGone) => {
+    if (mapEntryGone) {
+      endMouseCapture("cancel");
+    }
+  },
+);
 
 watch([samMapEntry, layersReady, cameraInfo, selectedTool], () => {
   const toolState = selectedTool.value?.state;
@@ -2538,7 +2624,7 @@ function applyCameraDeepLink() {
     }),
   );
   map.center(center);
-  synchroniseCameraFromMap(map);
+  synchronizeCameraFromMap(map);
 }
 
 watch(
@@ -2557,6 +2643,8 @@ onMounted(() => {
   draw();
   // Trigger mapsChanged logic
   samMapEntry.value = maps.value[0] ?? null;
+  window.addEventListener("mouseup", windowMouseUp, true);
+  window.addEventListener("blur", windowBlur);
 
   // Watch for container resizes (e.g. navigation drawer open/close)
   // and update GeoJS map sizes accordingly
@@ -2581,6 +2669,8 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  window.removeEventListener("mouseup", windowMouseUp, true);
+  window.removeEventListener("blur", windowBlur);
   annotationStore.setVisibilitySuppressed(false);
   for (const layer of trackedAnnotationOverviewLayers) {
     cancelAnnotationOverviewLoad(layer);
@@ -2610,6 +2700,7 @@ defineExpose({
   overview,
   dataset,
   unrolling,
+  imageOverlaysDisabled,
   width,
   height,
   compositionMode,
@@ -2659,11 +2750,11 @@ defineExpose({
   samLoadingMessages,
   samMapEntry,
   mouseState,
-  get synchronisationEnabled() {
-    return synchronisationEnabled;
+  get synchronizationEnabled() {
+    return synchronizationEnabled;
   },
-  set synchronisationEnabled(v) {
-    synchronisationEnabled = v;
+  set synchronizationEnabled(v) {
+    synchronizationEnabled = v;
   },
   blankUrl,
   mouseDown,

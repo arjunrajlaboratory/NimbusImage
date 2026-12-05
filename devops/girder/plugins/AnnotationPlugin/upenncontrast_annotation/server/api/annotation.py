@@ -20,6 +20,11 @@ from girder.exceptions import RestException
 from girder.models.folder import Folder
 
 from ..helpers.access_helpers import requireDatasetsAccess
+from ..helpers.constants import (
+    MAX_OVERLAY_IMAGE_EDGE,
+    MAX_OVERLAY_PYRAMID_LEVEL,
+    OVERLAY_TILE_SIZES,
+)
 from ..helpers.colormaps import (
     CATEGORICAL_PALETTE,
     CONTINUOUS_COLORMAPS,
@@ -54,7 +59,13 @@ from ..models.rasterFilter import (
     RasterFilter as RasterFilterModel,
     UnknownRasterFilter,
 )
-from ..helpers.serialization import orJsonDefaults, streamJsonArray
+from ..helpers.aggregation import STREAM_PREFETCH_BATCHES, prefetchedBatches
+from ..helpers.serialization import (
+    createdDocumentsResponse,
+    orJsonDefaults,
+    streamJsonArray,
+    streamRawJsonArray,
+)
 from ..helpers.annotationRaster import (
     COLOR_PATTERN,
     RasterBuildBusy,
@@ -280,7 +291,9 @@ class Annotation(Resource):
             if "datasetId" in ann
         }
         requireDatasetsAccess(datasetIds, self.getCurrentUser())
-        return self._annotationModel.createMultiple(annotations)
+        return createdDocumentsResponse(
+            self._annotationModel.createMultiple(annotations)
+        )
 
     @describeRoute(
         Description("Delete an existing annotation")
@@ -437,7 +450,7 @@ class Annotation(Resource):
         limit, offset, sort = self.getPagingParameters(params, "_id")
 
         # First, check dataset permissions explicitly
-        datasetId = ObjectId(params["datasetId"])
+        datasetId = requireObjectId(params["datasetId"], "datasetId")
         Folder().load(
             datasetId,
             user=self.getCurrentUser(),
@@ -455,11 +468,13 @@ class Annotation(Resource):
         # Support cursor pagination
         after_id = params.get("afterId")
         if after_id:
-            query["_id"] = {"$gt": ObjectId(after_id)}
+            query["_id"] = {"$gt": requireObjectId(after_id, "afterId")}
             offset = 0  # Ignore offset when using cursor
 
-        # Use regular find instead of findWithPermissions
-        cursor = self._annotationModel.find(
+        # Use regular find instead of findWithPermissions. Raw batches go
+        # straight to JSON: decoding a large dataset's annotations into dicts
+        # cost more than the rest of the request (findRawBatches).
+        cursor = self._annotationModel.findRawBatches(
             query,
             sort=sort,
             limit=limit,
@@ -469,7 +484,11 @@ class Annotation(Resource):
         setResponseHeader("Content-Type", "application/json")
         if callable(getattr(cursor, 'count', None)):
             cherrypy.response.headers['Girder-Total-Count'] = cursor.count()
-        return streamJsonArray(cursor, default=orJsonDefaults)
+        # Fetching overlaps transcoding, which releases the GIL.
+        return streamRawJsonArray(
+            prefetchedBatches(cursor, depth=STREAM_PREFETCH_BATCHES),
+            self._annotationModel.collection.codec_options,
+        )
 
     @access.public(scope=TokenScope.DATA_READ)
     @autoDescribeRoute(
@@ -488,7 +507,7 @@ class Annotation(Resource):
         .errorResponse()
     )
     def count(self, params):
-        datasetId = ObjectId(params["datasetId"])
+        datasetId = requireObjectId(params["datasetId"], "datasetId")
         user = self.getCurrentUser()
         Folder().load(
             datasetId,
@@ -826,14 +845,18 @@ class Annotation(Resource):
             exc=True,
         )
 
-        stubs = self._annotationModel.stubs(
+        # Mongo evaluating the pipeline and turning its output into JSON each
+        # take seconds at 700K; the prefetch overlaps them.
+        stubBatches = prefetchedBatches(self._annotationModel.stubBatches(
             datasetId,
             shape=params.get("shape"),
             tags=params.get("tags"),
-        )
+        ))
 
         setResponseHeader("Content-Type", "application/json")
-        return streamJsonArray(stubs, default=orJsonDefaults)
+        return streamRawJsonArray(
+            stubBatches, self._annotationModel.collection.codec_options
+        )
 
     # GeoJS loads OSM tiles through <img> requests, which cannot attach the
     # Girder-Token header used by the REST client.  This read-only route must
@@ -891,14 +914,20 @@ class Annotation(Resource):
         )
 
         for field, value in (("sizeX", sizeX), ("sizeY", sizeY)):
-            if value < 1 or value > 131072:
+            if value < 1 or value > MAX_OVERLAY_IMAGE_EDGE:
                 raise RestException(
-                    "%s must be between 1 and 131072" % field, 400
+                    "%s must be between 1 and %d"
+                    % (field, MAX_OVERLAY_IMAGE_EDGE), 400
                 )
-        if tileSize not in (256, 512, 1024):
-            raise RestException("tileSize must be 256, 512, or 1024", 400)
-        if maxLevel < 0 or maxLevel > 30:
-            raise RestException("maxLevel must be between 0 and 30", 400)
+        if tileSize not in OVERLAY_TILE_SIZES:
+            raise RestException(
+                "tileSize must be one of %s" % (OVERLAY_TILE_SIZES,), 400
+            )
+        if maxLevel < 0 or maxLevel > MAX_OVERLAY_PYRAMID_LEVEL:
+            raise RestException(
+                "maxLevel must be between 0 and %d"
+                % MAX_OVERLAY_PYRAMID_LEVEL, 400
+            )
         if lineWidth < 1 or lineWidth > 10:
             raise RestException("lineWidth must be between 1 and 10", 400)
         if pointRadius < 0.5 or pointRadius > 20:
@@ -1116,12 +1145,14 @@ class Annotation(Resource):
             datasetIds, self.getCurrentUser(), level=AccessType.READ
         )
 
-        cursor = self._annotationModel.find(
+        cursor = self._annotationModel.findRawBatches(
             {"_id": {"$in": objectIds}}
         )
 
         setResponseHeader("Content-Type", "application/json")
-        return streamJsonArray(cursor, default=orJsonDefaults)
+        return streamRawJsonArray(
+            cursor, self._annotationModel.collection.codec_options
+        )
 
     def _loadListRequest(self, withSortAndPaths=False):
         """Shared prologue of the filter-driven POST endpoints (list,

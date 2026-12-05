@@ -29,6 +29,14 @@ from . import analysis
 # commands over 16 MiB) as well as the payload. A configuration holds a
 # few dozen properties at most.
 MAX_UNCOMPUTED_PROPERTIES = 10_000
+# Properties per value-sample request (POST annotation_property_values/
+# sample). Each one is an $or clause tested against every document scanned,
+# and a property with no values makes the walk scan the whole dataset:
+# measured at 709K documents, 3 absent properties cost 0.56s and 20 cost
+# 1.8s. The client splits a larger configuration across requests
+# (MAX_SAMPLED_PROPERTIES_PER_REQUEST in src/store/constants.ts, pinned to
+# this value by PropertiesAPI.test.ts).
+MAX_SAMPLED_PROPERTIES = 100
 MAX_ANNOTATION_IDS = 100_000_000
 # Datasets per batch-count request (POST upenn_annotation/counts): one
 # indexed aggregation over all of them, so this bounds a public request's
@@ -218,6 +226,17 @@ def requireInt(value, field):
         raise RestException("%s must be an integer" % field, code=400)
 
 
+def requireIntWithin(value, field, minimum, maximum):
+    """requireInt, then a clean 400 unless minimum <= value <= maximum."""
+    number = requireInt(value, field)
+    if not minimum <= number <= maximum:
+        raise RestException(
+            "%s must be between %d and %d" % (field, minimum, maximum),
+            code=400,
+        )
+    return number
+
+
 def requireFloat(value, field):
     """Parse a finite float query parameter or raise a clean 400.
 
@@ -278,6 +297,37 @@ def validatePropertyPaths(propertyPaths):
     ):
         raise RestException(
             "propertyPaths must be a list of valid paths", code=400
+        )
+
+
+def validateDisjointPropertyPaths(propertyPaths):
+    """Refuse a path that extends another (["area"] with ["area", "mean"]).
+    Mongo rejects such a projection with "Path collision"; in an endpoint
+    that streams its response, that would arrive after the 200 as a
+    truncated body. Repeated identical paths are fine. Call after
+    validatePropertyPaths."""
+    ordered = sorted(tuple(path) for path in propertyPaths)
+    for shorter, longer in zip(ordered, ordered[1:]):
+        if shorter != longer and longer[:len(shorter)] == shorter:
+            raise RestException(
+                "propertyPaths must not contain a path and its sub-path "
+                "(%s and %s)" % (".".join(shorter), ".".join(longer)),
+                code=400,
+            )
+
+
+def validateSampledPropertyIds(propertyIds):
+    """Validate the `propertyIds` of a value-sample request: a list of at
+    most MAX_SAMPLED_PROPERTIES property ids, each a key that can be put in
+    a `values.<id>` field path (a non-empty string with no '.' or '$')."""
+    requireList(propertyIds, "propertyIds")
+    requireCountWithin(
+        len(propertyIds), MAX_SAMPLED_PROPERTIES, "propertyIds"
+    )
+    if not all(isValidPropertyPath([pid]) for pid in propertyIds):
+        raise RestException(
+            "each property id must be a non-empty string without '.' or '$'",
+            code=400,
         )
 
 

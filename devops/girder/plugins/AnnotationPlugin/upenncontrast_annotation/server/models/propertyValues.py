@@ -329,27 +329,17 @@ class AnnotationPropertyValues(AccessControlMixin, ProxiedModel):
         # propertyPaths only narrows which values keys are returned.
         if not annotationIds:
             return []
-        # Dict projection so _id is explicitly excluded: a list (inclusion)
-        # projection leaves Mongo's default _id:1 in place, leaking the value
-        # doc's id the docstring promises not to return.
         virtualPaths = []
         if propertyPaths:
             propertyPaths, virtualPaths = valueProviders.splitPaths(
                 propertyPaths
             )
-            fields = {"_id": 0, "annotationId": 1}
-            for path in propertyPaths:
-                fields["values." + ".".join(path)] = 1
-        else:
-            fields = {"_id": 0, "annotationId": 1, "values": 1}
         results = []
-        for start in range(0, len(annotationIds), MAX_IDS_PER_QUERY):
-            chunk = annotationIds[start:start + MAX_IDS_PER_QUERY]
-            query = {
-                "datasetId": datasetId,
-                "annotationId": {"$in": chunk},
-            }
-            if propertyPaths or not virtualPaths:
+        if propertyPaths or not virtualPaths:
+            fields = self._byAnnotationIdsFields(propertyPaths)
+            for query in self._byAnnotationIdsQueries(
+                datasetId, annotationIds
+            ):
                 results.extend(self.find(query, fields=fields))
         # Virtual paths (valueProviders): merged into the returned documents
         # so a client working from this fetch sees a gene column exactly like
@@ -373,6 +363,120 @@ class AnnotationPropertyValues(AccessControlMixin, ProxiedModel):
                         doc.setdefault("values", {}), path, value
                     )
         return results
+
+    def findRawBatchesByAnnotationIds(
+        self, datasetId, annotationIds, propertyPaths=None
+    ):
+        """`findByAnnotationIds` as raw BSON batches (see `findRawBatches`),
+        same documents in the same order, for streaming straight to JSON.
+
+        Stored values only: callers must send requests whose propertyPaths
+        include a virtual path (valueProviders) through findByAnnotationIds,
+        which merges the provider's values into the documents."""
+        fields = self._byAnnotationIdsFields(propertyPaths)
+        for query in self._byAnnotationIdsQueries(datasetId, annotationIds):
+            cursor = self.findRawBatches(query, fields=fields)
+            try:
+                yield from cursor
+            finally:
+                cursor.close()
+
+    @staticmethod
+    def _byAnnotationIdsFields(storedPaths):
+        """The projection for findByAnnotationIds: annotationId plus the
+        requested stored paths (all values when none). A dict projection, so
+        _id is explicitly excluded: a list (inclusion) projection leaves
+        Mongo's default _id:1 in place, leaking the value doc's id that
+        findByAnnotationIds promises not to return."""
+        if not storedPaths:
+            return {"_id": 0, "annotationId": 1, "values": 1}
+        fields = {"_id": 0, "annotationId": 1}
+        for path in storedPaths:
+            fields["values." + ".".join(path)] = 1
+        return fields
+
+    @staticmethod
+    def _byAnnotationIdsQueries(datasetId, annotationIds):
+        """One query per MAX_IDS_PER_QUERY ids, keeping each $in under
+        MongoDB's 16 MiB command limit."""
+        for start in range(0, len(annotationIds), MAX_IDS_PER_QUERY):
+            yield {
+                "datasetId": datasetId,
+                "annotationId": {
+                    "$in": annotationIds[start:start + MAX_IDS_PER_QUERY]
+                },
+            }
+
+    def samplesCoveringProperties(self, datasetId, propertyIds):
+        """Value documents that together cover every requested property:
+        for each property id with stored values in the dataset, its oldest
+        and its newest document, projected to the requested properties.
+
+        Lazy-mode clients discover a dataset's property paths (columns) from
+        these. A sample of the dataset's oldest documents misses properties
+        computed only on newer annotations (issue #1463); this asks per
+        property instead. The newest document is included so sub-keys a
+        later compute added are seen as well.
+
+        Each pass reads documents in _id order and stops at the first one
+        carrying any property not yet covered, so a property that has values
+        costs a few documents. A property with none is only known absent at
+        the end of the dataset's range: absent properties share that one
+        scan rather than paying one each (~0.5 s at 709K documents).
+        """
+        oldest = self._firstDocumentsCovering(
+            datasetId, propertyIds, SortDir.ASCENDING)
+        # Only properties the forward pass found have a newest document, so
+        # the backward pass never rescans the range for absent ones.
+        found = list(dict.fromkeys(
+            propertyId for document in oldest
+            for propertyId in document.get("values", {})
+        ))
+        return oldest + self._firstDocumentsCovering(
+            datasetId, found, SortDir.DESCENDING)
+
+    def _firstDocumentsCovering(self, datasetId, propertyIds, direction):
+        """Walk the dataset's documents in _id order (`direction`), keeping
+        each document that carries a requested property not yet seen, until
+        every property is seen or the range ends. Each query resumes after
+        the previous hit, so the walk reads the range at most once however
+        many properties it covers. Documents carry only the properties still
+        sought when they were read."""
+        remaining = list(dict.fromkeys(propertyIds))
+        documents = []
+        boundary = None
+        while remaining:
+            query = {
+                "datasetId": datasetId,
+                "$or": [
+                    {"values." + propertyId: {"$exists": True}}
+                    for propertyId in remaining
+                ],
+            }
+            if boundary is not None:
+                operator = "$gt" if direction == SortDir.ASCENDING else "$lt"
+                query["_id"] = {operator: boundary}
+            fields = {"_id": 1, "annotationId": 1}
+            for propertyId in remaining:
+                fields["values." + propertyId] = 1
+            # The (datasetId, _id) index yields the range already in _id
+            # order, so the walk stops at the first match without a sort.
+            document = next(iter(
+                self.find(query, fields=fields, sort=[("_id", direction)],
+                          limit=1)
+                .hint([("datasetId", SortDir.ASCENDING),
+                       ("_id", SortDir.ASCENDING)])
+            ), None)
+            if document is None:
+                break
+            boundary = document.pop("_id")
+            values = document.get("values", {})
+            remaining = [
+                propertyId for propertyId in remaining
+                if propertyId not in values
+            ]
+            documents.append(document)
+        return documents
 
     def valuesForPath(self, datasetId, propertyPath):
         """Yield (annotationId, value) for every property-value document in

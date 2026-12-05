@@ -56,6 +56,28 @@ vi.mock("@/store/transcripts", async () => {
   };
 });
 
+vi.mock("@/store/scalarMaps", async () => {
+  const { reactive } = await import("vue");
+  return {
+    default: reactive({
+      hasMaps: false,
+      scalarMapsError: null as string | null,
+      loading: false,
+      scalarMapsListed: false,
+      // The store's rule (tested in scalarMaps.test.ts), mirrored so App's
+      // binding to it is exercised.
+      get scalarMapsAvailable(): boolean {
+        return (
+          this.hasMaps ||
+          this.scalarMapsError !== null ||
+          (this.loading && !this.scalarMapsListed)
+        );
+      },
+      refreshScalarMaps: vi.fn(),
+    }),
+  };
+});
+
 vi.mock("axios", () => ({
   default: {
     get: vi
@@ -84,6 +106,7 @@ import store from "@/store";
 import propertyStore from "@/store/properties";
 import filterStore from "@/store/filters";
 import transcriptsStore from "@/store/transcripts";
+import scalarMapsStore from "@/store/scalarMaps";
 import axios from "axios";
 import { logError } from "@/utils/log";
 
@@ -128,6 +151,23 @@ function mountComponent(
   });
 }
 
+// Store actions raise notifications from every page, so the component that
+// renders them has to live in the app shell. It used to be mounted inside the
+// image viewer only, which hid every notification raised on the dataset,
+// collection and home pages and in the 3D view.
+describe("notifications are rendered by the app shell", () => {
+  it("mounts the notification group outside the router view", () => {
+    // On the home route, where no image viewer exists.
+    const wrapper = mountComponent(
+      {},
+      { VApp: { template: "<div><slot /></div>" } },
+    );
+    expect(wrapper.findComponent({ name: "ProgressBarGroup" }).exists()).toBe(
+      true,
+    );
+  });
+});
+
 // shallowMount stubs every Vuetify component, so App.vue's own app-bar markup
 // never renders. These pass-through stubs open up just the chain down to the
 // palette buttons (v-app > v-app-bar > v-tooltip activator slot) so the
@@ -162,10 +202,66 @@ describe("App", () => {
     (filterStore as any).activeAnalysisGateCount = 0;
     (transcriptsStore as any).error = null;
     (transcriptsStore as any).loading = false;
+    (scalarMapsStore as any).hasMaps = false;
+    (scalarMapsStore as any).scalarMapsError = null;
+    (scalarMapsStore as any).loading = false;
+    (scalarMapsStore as any).scalarMapsListed = false;
     (axios.get as any) = vi
       .fn()
       .mockResolvedValue({ data: [{ name: "Tool1", type: "create" }] });
     mockRouter.push = vi.fn();
+  });
+
+  it("forces a fresh map lookup when the viewer reopens a dataset, never joining a request from before it left", async () => {
+    (store as any).dataset = { id: "ds1", name: "Dataset" };
+    const providedRoute = routeProvider({ ...mockRoute, name: "datasetview" });
+    const route = providedRoute[routeLocationKey as symbol];
+    const wrapper = mountComponent({}, renderAppBarStubs, providedRoute);
+    expect(scalarMapsStore.refreshScalarMaps).toHaveBeenCalledTimes(1);
+    expect(scalarMapsStore.refreshScalarMaps).toHaveBeenLastCalledWith(true);
+    // Leave the viewer while that list request is still in flight...
+    Object.assign(route, { name: "root" });
+    await nextTick();
+    expect(scalarMapsStore.refreshScalarMaps).toHaveBeenCalledTimes(1);
+    // ...and come back to the same dataset: a new request, not a join of
+    // the earlier one, whose answer may predate a map saved since.
+    Object.assign(route, { name: "datasetview" });
+    await nextTick();
+    expect(scalarMapsStore.refreshScalarMaps).toHaveBeenCalledTimes(2);
+    expect(scalarMapsStore.refreshScalarMaps).toHaveBeenLastCalledWith(true);
+    wrapper.unmount();
+  });
+
+  it("offers Map Layers only with saved maps, and keeps it reachable after a failed lookup", async () => {
+    const wrapper = mountWithAppBar();
+    expect(scalarMapsStore.refreshScalarMaps).toHaveBeenCalledTimes(1);
+    // Reopening the same dataset (a reload swaps the object) lists again: a
+    // worker may have saved a map since.
+    (store as any).dataset = { id: "ds1", name: "Dataset" };
+    await nextTick();
+    expect(scalarMapsStore.refreshScalarMaps).toHaveBeenCalledTimes(2);
+    expect(wrapper.find('[aria-label="Map Layers"]').exists()).toBe(false);
+    (scalarMapsStore as any).scalarMapsError =
+      "Could not read the dataset's saved maps.";
+    await nextTick();
+    await wrapper.get('[aria-label="Map Layers"]').trigger("click");
+    expect((wrapper.vm as any).scalarMapsPanel).toBe(true);
+    (scalarMapsStore as any).scalarMapsError = null;
+    (scalarMapsStore as any).hasMaps = true;
+    await nextTick();
+    expect(wrapper.find('[aria-label="Map Layers"]').exists()).toBe(true);
+    (scalarMapsStore as any).hasMaps = false;
+    await nextTick();
+    expect(wrapper.find('[aria-label="Map Layers"]').exists()).toBe(false);
+    // The first list for a dataset offers it while loading; a re-list of a
+    // dataset already known to have no maps does not flash it.
+    (scalarMapsStore as any).loading = true;
+    await nextTick();
+    expect(wrapper.find('[aria-label="Map Layers"]').exists()).toBe(true);
+    (scalarMapsStore as any).scalarMapsListed = true;
+    await nextTick();
+    expect(wrapper.find('[aria-label="Map Layers"]').exists()).toBe(false);
+    wrapper.unmount();
   });
 
   // -- Computed: routeName --
@@ -499,7 +595,7 @@ describe("App", () => {
     const badge = wrapper.find(".palette-ibtn-badge");
     expect(badge.exists()).toBe(true);
     expect(badge.text()).toBe("3");
-    // The badge belongs to the Filters button, not a neighbouring palette one,
+    // The badge belongs to the Filters button, not a neighboring palette one,
     // and the count is mirrored into the label so it is not hidden from
     // assistive tech (aria-label overrides the button's rendered content).
     expect(badge.element.closest("button")?.getAttribute("aria-label")).toBe(
@@ -731,6 +827,35 @@ describe("App", () => {
     vm.annotationPanel = true;
     await nextTick();
     expect(store.setIsAnnotationPanelOpen).toHaveBeenCalledWith(true);
+  });
+
+  it("a refused Object Browser request in embed mode does not leave the store open", async () => {
+    // e.g. the render-coverage HUD (shown in embeds) asks for the Connections
+    // tab. The embed refuses the palette; the store must agree, or the next
+    // request after leaving embed is no change and never opens it.
+    (store as any).isAnnotationPanelOpen = false;
+    (store as any).setIsAnnotationPanelOpen = vi.fn((value: boolean) => {
+      (store as any).isAnnotationPanelOpen = value;
+    });
+    const providedRoute = routeProvider();
+    const route = providedRoute[routeLocationKey as symbol];
+    Object.assign(route, { name: "datasetview", query: { embed: "1" } });
+    const wrapper = mountComponent({}, {}, providedRoute);
+    const vm = wrapper.vm as any;
+    await nextTick();
+
+    (store as any).isAnnotationPanelOpen = true;
+    await nextTick();
+    expect(vm.annotationPanel).toBe(false);
+    expect((store as any).isAnnotationPanelOpen).toBe(false);
+
+    Object.assign(route, { query: {} });
+    await nextTick();
+    (store as any).isAnnotationPanelOpen = true;
+    await nextTick();
+    expect(vm.annotationPanel).toBe(true);
+    wrapper.unmount();
+    (store as any).isAnnotationPanelOpen = false;
   });
 
   // -- Watcher: routeName --

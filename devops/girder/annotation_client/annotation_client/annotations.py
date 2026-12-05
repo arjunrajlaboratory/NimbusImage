@@ -1,5 +1,6 @@
-import girder_client
 import json
+
+from annotation_client.transport import createGirderClient
 
 PATHS = {
     "annotation": "/upenn_annotation/",
@@ -74,8 +75,7 @@ class UPennContrastAnnotationClient:
         :param str token: The girder token for authentication
         """
 
-        self.client = girder_client.GirderClient(apiUrl=apiUrl)
-        self.client.setToken(token)
+        self.client = createGirderClient(apiUrl, token)
 
     # Annotations
 
@@ -171,6 +171,19 @@ class UPennContrastAnnotationClient:
         """
         return self.client.post(
             PATHS["multiple_annotations"], json=annotations
+        )
+
+    def updateMultipleAnnotations(self, annotationUpdates):
+        """
+        Update multiple annotations in one request.
+        Each entry must carry the annotation's id as 'id' or '_id' plus the
+        fields to change (e.g. {"_id": ..., "tags": [...]}); fields not
+        listed are left as they are.
+
+        :param list annotationUpdates: The list of partial annotations
+        """
+        return self.client.put(
+            PATHS["multiple_annotations"], json=annotationUpdates
         )
 
     def deleteMultipleAnnotations(self, annotationIds):

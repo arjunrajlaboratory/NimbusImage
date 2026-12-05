@@ -7,7 +7,7 @@ import {
   VuexModule,
 } from "vuex-module-decorators";
 import store from "./root";
-import { markRaw } from "vue";
+import { markRaw, toRaw } from "vue";
 
 type TimeoutHandle = ReturnType<typeof setTimeout>;
 
@@ -29,10 +29,11 @@ import {
   MessageType,
   NotificationType,
   SPATIAL_PROPERTY_ID,
+  IComputeJob,
   IScales,
 } from "./model";
 
-import main, { adoptServerConfirmedPropertyId } from "./index";
+import main, { adoptServerConfirmedPropertyId, shownDatasetId } from "./index";
 
 import { canComputeAnnotationProperty } from "@/utils/annotation";
 import {
@@ -44,12 +45,17 @@ import {
 } from "@/utils/propertyValues";
 import { createSequenceGuard } from "@/utils/sequenceGuard";
 import annotations from "./annotation";
+import { sessionEndedSignal } from "./batchRuns";
 import jobs, {
   createProgressEventCallback,
   createErrorEventCallback,
 } from "./jobs";
 import { logError, logWarning } from "@/utils/log";
-import { findIndexOfPath, serializePropertyPath } from "@/utils/paths";
+import {
+  arePathEquals,
+  findIndexOfPath,
+  serializePropertyPath,
+} from "@/utils/paths";
 import type { TPropertyValueEntry } from "./PropertiesAPI";
 
 // Virtual property paths (server-side value providers, SPATIAL_PLUGIN.md
@@ -75,10 +81,9 @@ import {
   MAX_PROPERTY_COMPUTE_BATCH,
 } from "./constants";
 
-// In lazy (stub-only) mode, property structure is homogeneous across a dataset,
-// so this many value docs are enough to discover every property path without
-// loading the whole dataset's values.
-const PROPERTY_PATH_SAMPLE_SIZE = 512;
+// Lazy mode: the dataset and property ids the last path discovery asked for,
+// so fetchProperties re-runs it only when the property set changed.
+let propertyPathsRequestKey: string | null = null;
 let propertyValuesGeneration = 0;
 // Ordinary values are independent of the active expression table. A table
 // switch cancels virtual reads, but must not drop the initial ordinary load.
@@ -176,8 +181,36 @@ function addComputeError(
   }
 }
 
+// The refusal recorded when a run is asked for while the property already
+// runs (no toast: nothing failed, and the running run reports its own end).
+const ALREADY_COMPUTING_TITLE = "Property is already computing";
+
+function addAlreadyComputingError(
+  errorInfo: IErrorInfoList,
+  property: IAnnotationProperty,
+) {
+  addComputeError(
+    errorInfo,
+    ALREADY_COMPUTING_TITLE,
+    `${property.name} is already computing; wait for that run to finish.`,
+    false,
+  );
+}
+
+// A refusal belongs to the run it was refused for: once that run ends, it no
+// longer describes anything, so it is dropped rather than left on the row.
+function dropAlreadyComputingErrors(errorInfo: IErrorInfoList) {
+  errorInfo.errors = errorInfo.errors.filter(
+    ({ title }) => title !== ALREADY_COMPUTING_TITLE,
+  );
+}
+
 interface IPropertyRun {
   property: IAnnotationProperty;
+  // The dataset the run computes on
+  datasetId: string;
+  // True once a logout has ended the session the run started in
+  sessionEnded: () => boolean;
   status: IPropertyStatus;
   errorInfo: IErrorInfoList;
   progressId: string;
@@ -188,6 +221,16 @@ function finishPropertyRun(
   success: boolean,
   error?: { title: string; value: unknown; notify?: boolean },
 ) {
+  // Logout settles the tracked job as not successful (retireTrackedJobs),
+  // but the job did not fail: it is still running server-side. Release the
+  // run without reporting a failure to whoever logs in next.
+  if (run.sessionEnded()) {
+    progress.complete(run.progressId);
+    run.status.running = false;
+    run.status.progressInfo = {};
+    return;
+  }
+  dropAlreadyComputingErrors(run.errorInfo);
   if (error) {
     addComputeError(
       run.errorInfo,
@@ -204,9 +247,18 @@ function finishPropertyRun(
   }
   progress.complete(run.progressId);
   run.status.running = false;
-  run.status.previousRun = success && !error;
   run.status.progressInfo = {};
-  run.status.errorInfo = run.errorInfo;
+  // The status is kept across navigation while the run is in flight (see
+  // resetPropertyStateImpl), so the dataset on screen may be another one of
+  // the same collection. The lock is released there, but the outcome is not
+  // shown: it would read as that dataset's own failed or finished run.
+  if (shownDatasetId() === run.datasetId) {
+    run.status.previousRun = success && !error;
+    run.status.errorInfo = run.errorInfo;
+  } else {
+    run.status.previousRun = null;
+    run.status.errorInfo = { errors: [] };
+  }
 }
 
 async function finishPropertyRuns(
@@ -250,6 +302,15 @@ async function finishPropertyRuns(
       finishPropertyRun(run, success);
     }
   }
+}
+
+// Track a submitted job, unless the session it was submitted in has ended.
+// The submit request can still be unanswered when logout retires the tracked
+// jobs; tracked after that, the job would be the previous account's, held
+// "running" for the next account on a shared dataset (which cannot read it).
+// Resolves false, as a retired job does: the waiter releases its run.
+function trackJob(job: IComputeJob, sessionEnded: () => boolean) {
+  return sessionEnded() ? Promise.resolve(false) : jobs.addJob(job);
 }
 
 @Module({ dynamic: true, store, name: "properties" })
@@ -402,13 +463,31 @@ export class Properties extends VuexModule {
     }
   }
 
+  // The previous session's runs. Logout settles their tracked jobs, which
+  // releases most of them; one whose job was not tracked yet would stay
+  // "running" and block the property for good.
+  @Mutation
+  clearPropertyRunStatuses() {
+    this.propertyStatuses = {};
+  }
+
   @Mutation
   protected resetPropertyStateImpl() {
     propertyValuesGeneration++;
     propertyDatasetGeneration++;
     visiblePropertyValuesGuard.next();
     this.propertyValues = markRaw({});
-    this.propertyStatuses = {};
+    // A run still in flight keeps its status: it is the only "already
+    // computing" guard for UI runs, and a batch is meant to survive
+    // navigation. The run holds this same object and keeps writing to it.
+    // Settled entries belong to the previous dataset and are dropped.
+    const inFlightStatuses: { [propertyId: string]: IPropertyStatus } = {};
+    for (const [propertyId, status] of Object.entries(this.propertyStatuses)) {
+      if (status.running) {
+        inFlightStatuses[propertyId] = toRaw(status);
+      }
+    }
+    this.propertyStatuses = inFlightStatuses;
     this.workerPreviews = {};
     // Property paths reference the previous dataset's property IDs and are
     // not meaningful in the new dataset. updateDisplayedFromComputedProperties
@@ -418,8 +497,10 @@ export class Properties extends VuexModule {
     this.virtualPropertyPaths = [];
     // Sibling lazy-mode field: also references the previous dataset's property
     // ids and is meaningless in the new dataset, so reset it here too (it is
-    // otherwise only refreshed on the next fetchPropertyPathsSample).
+    // otherwise only refreshed on the next fetchPropertyPaths).
     this.discoveredPropertyPaths = markRaw([]);
+    propertyPathsRequestKey = null;
+    propertyPathsGuard.next();
     this.uncomputedCounts = {};
     // refreshDataset() resets this state while the dataset id stays the same,
     // then re-runs fetchPropertyValues; leaving the readiness id in place
@@ -790,7 +871,7 @@ export class Properties extends VuexModule {
 
   get computedPropertyPaths() {
     // In lazy mode `propertyValues` holds only the visible subset, so the full
-    // path set comes from the sampled `discoveredPropertyPaths` instead.
+    // path set comes from the server-discovered `discoveredPropertyPaths`.
     const leafPaths = annotations.stubOnlyMode
       ? this.discoveredPropertyPaths
       : collectLeafPaths(Object.values(this.propertyValues));
@@ -818,6 +899,18 @@ export class Properties extends VuexModule {
         `Displayed property columns clamped to ${MAX_DISPLAYED_PROPERTY_PATHS}; ` +
           "hide columns to make room for others.",
       );
+    }
+    // Keep the array when nothing changed. updateDisplayedFromComputedProperties
+    // runs on every propertyValues write, and the lazy-mode visible fetch
+    // watches this array: a fresh copy re-ran the fetch after each merge, which
+    // refetched forever for visible annotations the property has no value for.
+    if (
+      unique.length === this.displayedPropertyPaths.length &&
+      unique.every((path, index) =>
+        arePathEquals(path, this.displayedPropertyPaths[index]),
+      )
+    ) {
+      return;
     }
     this.displayedPropertyPaths = unique;
   }
@@ -855,10 +948,24 @@ export class Properties extends VuexModule {
     const propertyId = property.id;
     const datasetId = main.dataset.id;
     const scales = main.scales;
+    const sessionEnded = sessionEndedSignal();
 
-    const status =
-      this.propertyStatuses[propertyId] ??
-      (this.propertyStatuses[propertyId] = defaultStatus());
+    // One run of a property at a time: `running` is a flag, so a second run
+    // would let the first to finish clear it while the other still runs, and
+    // would replace the first's progress and errors.
+    if (this.propertyStatuses[propertyId]?.running) {
+      if (errorInfo) {
+        addAlreadyComputingError(errorInfo, property);
+      }
+      return null;
+    }
+
+    // Read back through the store: the assignment expression itself yields
+    // the raw object, and writes to that never reach the UI.
+    if (!this.propertyStatuses[propertyId]) {
+      this.propertyStatuses[propertyId] = defaultStatus();
+    }
+    const status = this.propertyStatuses[propertyId];
     status.running = true;
     status.previousRun = null;
     status.progressInfo = {};
@@ -884,6 +991,8 @@ export class Properties extends VuexModule {
     }
     const run: IPropertyRun = {
       property,
+      datasetId,
+      sessionEnded,
       status,
       errorInfo: activeErrorInfo,
       progressId,
@@ -933,7 +1042,7 @@ export class Properties extends VuexModule {
       errorCallback: createErrorEventCallback(activeErrorInfo),
     };
 
-    const completion = jobs.addJob(computeJob);
+    const completion = trackJob(computeJob, sessionEnded);
     void finishPropertyRuns([{ run, completion }], async () => {
       await this.fetchPropertyValues();
       await (await import("./filters")).default.updateHistograms();
@@ -952,6 +1061,7 @@ export class Properties extends VuexModule {
     // Read together, before the awaits below: scales are per dataset.
     const datasetId = main.dataset.id;
     const scales = main.scales;
+    const sessionEnded = sessionEndedSignal();
     const eligibleProperties = requestedProperties
       .filter((property) => !this.propertyStatuses[property.id]?.running)
       .slice(0, MAX_PROPERTY_COMPUTE_BATCH);
@@ -962,9 +1072,11 @@ export class Properties extends VuexModule {
     const runs: IPropertyRun[] = [];
     for (const property of eligibleProperties) {
       const errorInfo: IErrorInfoList = { errors: [] };
-      const status =
-        this.propertyStatuses[property.id] ??
-        (this.propertyStatuses[property.id] = defaultStatus());
+      // Read back through the store, as in computeProperty
+      if (!this.propertyStatuses[property.id]) {
+        this.propertyStatuses[property.id] = defaultStatus();
+      }
+      const status = this.propertyStatuses[property.id];
       status.running = true;
       status.previousRun = null;
       status.progressInfo = {};
@@ -974,7 +1086,14 @@ export class Properties extends VuexModule {
           type: ProgressType.PROPERTY_COMPUTE,
           title: `Computing ${property.name}`,
         });
-        runs.push({ property, status, errorInfo, progressId });
+        runs.push({
+          property,
+          datasetId,
+          sessionEnded,
+          status,
+          errorInfo,
+          progressId,
+        });
       } catch (error) {
         addComputeError(errorInfo, "Property progress tracking failed", error);
         status.running = false;
@@ -1039,7 +1158,11 @@ export class Properties extends VuexModule {
         },
         errorCallback: createErrorEventCallback(run.errorInfo),
       };
-      tracked.push({ run, job, completion: jobs.addJob(job) });
+      tracked.push({
+        run,
+        job,
+        completion: trackJob(job, sessionEnded),
+      });
     }
 
     void finishPropertyRuns(tracked, async () => {
@@ -1076,6 +1199,7 @@ export class Properties extends VuexModule {
     if (!main.isLoggedIn) {
       return null;
     }
+    const sessionEnded = sessionEndedSignal();
     const response = await this.propertiesAPI.computeProperty(
       property.id,
       datasetId,
@@ -1095,7 +1219,7 @@ export class Properties extends VuexModule {
     };
     // Capture the completion promise immediately (a fast job can be removed
     // from the job map before we could look it up later).
-    const completionPromise = jobs.addJob(computeJob);
+    const completionPromise = trackJob(computeJob, sessionEnded);
     return { job: computeJob, completionPromise };
   }
 
@@ -1113,7 +1237,7 @@ export class Properties extends VuexModule {
       total: number;
       completed: number;
       failed: number;
-      cancelled: number;
+      canceled: number;
       currentDatasetName: string;
     }) => void;
     // Called immediately with the cancel function so the caller can wire up
@@ -1123,203 +1247,233 @@ export class Properties extends VuexModule {
     onComplete: (results: {
       succeeded: number;
       failed: number;
-      cancelled: number;
+      canceled: number;
     }) => void;
-  }): Promise<void> {
+  }): Promise<boolean> {
     const propertyId = property.id;
     const submittedJobIds: string[] = [];
-    let isCancelled = false;
+    let isCanceled = false;
+    const sessionEnded = sessionEndedSignal();
+
+    // Refuse while the property runs anywhere (a single run or another
+    // batch), as computeProperty does; returns false without calling any
+    // callback. Checked and claimed before the first await. The refusal is
+    // recorded on the property's status, where its row shows errors, until
+    // the running run ends.
+    const runningStatus = this.propertyStatuses[propertyId];
+    if (runningStatus?.running) {
+      if (!runningStatus.errorInfo) {
+        runningStatus.errorInfo = { errors: [] };
+      }
+      // Read back through the store, as in computeProperty
+      addAlreadyComputingError(runningStatus.errorInfo, property);
+      return false;
+    }
 
     // Create the cancel function and notify the caller immediately
     const cancel = () => {
-      isCancelled = true;
+      isCanceled = true;
       for (const jobId of submittedJobIds) {
         main.api.cancelJob(jobId);
       }
     };
     onCancel(cancel);
 
-    // Get all dataset views for this configuration
-    const datasetViews: IDatasetView[] = await main.api.findDatasetViews({
-      configurationId,
-    });
-    const datasetIds = [...new Set(datasetViews.map((v) => v.datasetId))];
-    const total = datasetIds.length;
-
-    if (total === 0) {
-      onComplete({ succeeded: 0, failed: 0, cancelled: 0 });
-      return;
-    }
-
-    // Each dataset measured with its own pixel size: one collection holds
-    // datasets of different pixel sizes. When they cannot be read, no job
-    // runs with a size that was never checked.
-    let scalesByDataset: Map<string, IScales>;
-    try {
-      scalesByDataset = await main.resolveScalesForDatasets({
-        configurationId,
-        datasetIds,
-        datasetViews,
-      });
-    } catch (error) {
-      logError("Could not read the datasets' pixel sizes:", error);
-      onBatchProgress({
-        total,
-        completed: 0,
-        failed: total,
-        cancelled: 0,
-        currentDatasetName: "Could not read the datasets' pixel sizes",
-      });
-      onComplete({ succeeded: 0, failed: total, cancelled: 0 });
-      return;
-    }
-
-    // Get dataset names for progress display
-    const datasetInfo = await main.api.batchResources({
-      folder: datasetIds,
-    });
-    const datasetNames: { [id: string]: string } = {};
-    for (const id of datasetIds) {
-      datasetNames[id] = datasetInfo.folder?.[id]?.name || "Unknown dataset";
-    }
-
-    // Create overall batch progress entry
-    const batchProgressId = await progress.create({
-      type: ProgressType.BATCH_PROPERTY_COMPUTE,
-      title: `Batch: ${property.name}`,
-    });
-    progress.update({
-      id: batchProgressId,
-      progress: 0,
-      total,
-    });
-
-    // Set property status to running
+    // Set property status to running before anything is awaited, and release
+    // it in the finally: a rejection outside the per-dataset try (listing
+    // the datasets, a progress entry) used to leave it running for good.
     if (!this.propertyStatuses[propertyId]) {
       this.propertyStatuses[propertyId] = defaultStatus();
     }
     const status = this.propertyStatuses[propertyId];
     status.running = true;
     status.previousRun = null;
+    status.errorInfo = { errors: [] };
+    // What the run reports when it ends; stays false if anything throws.
+    let previousRun: boolean | null = false;
 
-    let completed = 0;
-    let failed = 0;
-    let cancelled = 0;
+    try {
+      // Get all dataset views for this configuration
+      const datasetViews: IDatasetView[] = await main.api.findDatasetViews({
+        configurationId,
+      });
+      const datasetIds = [...new Set(datasetViews.map((v) => v.datasetId))];
+      const total = datasetIds.length;
 
-    for (const datasetId of datasetIds) {
-      if (isCancelled) {
-        cancelled++;
+      if (total === 0) {
+        previousRun = null;
+        onComplete({ succeeded: 0, failed: 0, canceled: 0 });
+        return true;
+      }
+
+      // Each dataset measured with its own pixel size: one collection holds
+      // datasets of different pixel sizes. When they cannot be read, no job
+      // runs with a size that was never checked.
+      let scalesByDataset: Map<string, IScales>;
+      try {
+        scalesByDataset = await main.resolveScalesForDatasets({
+          configurationId,
+          datasetIds,
+          datasetViews,
+        });
+      } catch (error) {
+        logError("Could not read the datasets' pixel sizes:", error);
+        onBatchProgress({
+          total,
+          completed: 0,
+          failed: total,
+          canceled: 0,
+          currentDatasetName: "Could not read the datasets' pixel sizes",
+        });
+        onComplete({ succeeded: 0, failed: total, canceled: 0 });
+        return true;
+      }
+
+      // Get dataset names for progress display
+      const datasetInfo = await main.api.batchResources({
+        folder: datasetIds,
+      });
+      const datasetNames: { [id: string]: string } = {};
+      for (const id of datasetIds) {
+        datasetNames[id] = datasetInfo.folder?.[id]?.name || "Unknown dataset";
+      }
+
+      // Create overall batch progress entry
+      const batchProgressId = await progress.create({
+        type: ProgressType.BATCH_PROPERTY_COMPUTE,
+        title: `Batch: ${property.name}`,
+      });
+      progress.update({
+        id: batchProgressId,
+        progress: 0,
+        total,
+      });
+
+      let completed = 0;
+      let failed = 0;
+      let canceled = 0;
+
+      for (const datasetId of datasetIds) {
+        if (isCanceled || sessionEnded()) {
+          canceled++;
+          onBatchProgress({
+            total,
+            completed,
+            failed,
+            canceled,
+            currentDatasetName: datasetNames[datasetId],
+          });
+          continue;
+        }
+
+        const datasetName = datasetNames[datasetId];
         onBatchProgress({
           total,
           completed,
           failed,
-          cancelled,
-          currentDatasetName: datasetNames[datasetId],
+          canceled,
+          currentDatasetName: datasetName,
         });
-        continue;
-      }
 
-      const datasetName = datasetNames[datasetId];
-      onBatchProgress({
-        total,
-        completed,
-        failed,
-        cancelled,
-        currentDatasetName: datasetName,
-      });
+        let datasetProgressId: string | undefined;
+        try {
+          // Create per-dataset progress entry
+          datasetProgressId = await progress.create({
+            type: ProgressType.PROPERTY_COMPUTE,
+            title: `${property.name}: ${datasetName}`,
+          });
+          const jobProgressId = datasetProgressId;
 
-      // Create per-dataset progress entry
-      const datasetProgressId = await progress.create({
-        type: ProgressType.PROPERTY_COMPUTE,
-        title: `${property.name}: ${datasetName}`,
-      });
-
-      try {
-        const response = await this.propertiesAPI.computeProperty(
-          propertyId,
-          datasetId,
-          property,
-          requireDatasetScales(scalesByDataset, datasetId),
-        );
-
-        const jobId = response.data[0]?._id;
-        if (!jobId) {
-          failed++;
-          progress.complete(datasetProgressId);
-        } else {
-          submittedJobIds.push(jobId);
-
-          const computeJob: IPropertyComputeJob = {
+          const response = await this.propertiesAPI.computeProperty(
             propertyId,
-            jobId,
             datasetId,
-            eventCallback: (jobData: IJobEventData) => {
-              progress.handleJobProgress({
-                jobData,
-                progressId: datasetProgressId,
-                defaultTitle: `${property.name}: ${datasetName}`,
-              });
-            },
-          };
+            property,
+            // Throws for a dataset whose file could not be read: it fails
+            // alone, below.
+            requireDatasetScales(scalesByDataset, datasetId),
+          );
 
-          // Capture the completion promise immediately
-          const completionPromise = jobs.addJob(computeJob);
-
-          const success = await completionPromise;
-
-          if (isCancelled) {
-            cancelled++;
-          } else if (success) {
-            completed++;
-          } else {
+          const jobId = response.data[0]?._id;
+          if (!jobId) {
             failed++;
+          } else {
+            submittedJobIds.push(jobId);
+
+            const computeJob: IPropertyComputeJob = {
+              propertyId,
+              jobId,
+              datasetId,
+              eventCallback: (jobData: IJobEventData) => {
+                progress.handleJobProgress({
+                  jobData,
+                  progressId: jobProgressId,
+                  defaultTitle: `${property.name}: ${datasetName}`,
+                });
+              },
+            };
+
+            const success = await trackJob(computeJob, sessionEnded);
+
+            if (isCanceled || sessionEnded()) {
+              canceled++;
+            } else if (success) {
+              completed++;
+            } else {
+              failed++;
+            }
           }
-          progress.complete(datasetProgressId);
+        } catch (error) {
+          logError(`Failed to compute property for ${datasetName}: ${error}`);
+          failed++;
+        } finally {
+          if (datasetProgressId) {
+            progress.complete(datasetProgressId);
+          }
         }
-      } catch (error) {
-        logError(`Failed to compute property for ${datasetName}: ${error}`);
-        failed++;
-        progress.complete(datasetProgressId);
+
+        // Update batch progress
+        progress.update({
+          id: batchProgressId,
+          progress: completed + failed + canceled,
+          total,
+        });
+        onBatchProgress({
+          total,
+          completed,
+          failed,
+          canceled,
+          currentDatasetName: datasetName,
+        });
       }
 
-      // Update batch progress
-      progress.update({
-        id: batchProgressId,
-        progress: completed + failed + cancelled,
-        total,
-      });
-      onBatchProgress({
-        total,
-        completed,
-        failed,
-        cancelled,
-        currentDatasetName: datasetName,
-      });
+      // Complete batch progress
+      progress.complete(batchProgressId);
+
+      // Refresh property values for the current dataset. Job completion and
+      // client refresh are separate success conditions: a failed refresh must
+      // still release the running state and remain visible to the user.
+      let refreshSucceeded = true;
+      try {
+        await this.fetchPropertyValues();
+        await (await import("./filters")).default.updateHistograms();
+      } catch (error) {
+        refreshSucceeded = false;
+        const errorInfo = status.errorInfo ?? { errors: [] };
+        status.errorInfo = errorInfo;
+        addComputeError(errorInfo, "Property refresh failed", error);
+      }
+
+      previousRun = completed > 0 && failed === 0 && refreshSucceeded;
+      onComplete({ succeeded: completed, failed, canceled });
+      return true;
+    } finally {
+      if (status.errorInfo) {
+        dropAlreadyComputingErrors(status.errorInfo);
+      }
+      status.running = false;
+      status.previousRun = previousRun;
+      status.progressInfo = {};
     }
-
-    // Complete batch progress
-    progress.complete(batchProgressId);
-
-    // Refresh property values for the current dataset. Job completion and
-    // client refresh are separate success conditions: a failed refresh must
-    // still release the running state and remain visible to the user.
-    let refreshSucceeded = true;
-    try {
-      await this.fetchPropertyValues();
-      await (await import("./filters")).default.updateHistograms();
-    } catch (error) {
-      refreshSucceeded = false;
-      const errorInfo = status.errorInfo ?? { errors: [] };
-      status.errorInfo = errorInfo;
-      addComputeError(errorInfo, "Property refresh failed", error);
-    }
-
-    // Update property status
-    status.running = false;
-    status.previousRun = completed > 0 && failed === 0 && refreshSucceeded;
-    status.progressInfo = {};
-
-    onComplete({ succeeded: completed, failed, cancelled });
   }
 
   @Mutation
@@ -1482,12 +1636,26 @@ export class Properties extends VuexModule {
       // too; the guard in fetchUncomputedCounts dedupes (no-op in wholesale
       // mode or before stub-only mode is known).
       this.fetchUncomputedCounts();
+      // Path discovery asks about the loaded properties, so for the same
+      // reason it re-runs here, but only for a property set it has not
+      // asked about (fetchPropertyValues always runs it).
+      if (
+        annotations.stubOnlyMode &&
+        main.dataset?.id &&
+        propertyPathsKey(main.dataset.id, this.properties) !==
+          propertyPathsRequestKey
+      ) {
+        this.fetchPropertyPaths().catch((error: Error) =>
+          logError(`Property path discovery failed: ${error.message}`),
+        );
+      }
     }
   }
 
   // Smart entry used by callers (dataset mount, import, compute completion).
   // In lazy (stub-only) mode it avoids loading every value into memory: it
-  // discovers paths from a sample and loads values only for the visible set.
+  // asks the server for each property's paths and loads values only for the
+  // visible set.
   // Otherwise it loads everything as before. The property-filter case (which
   // still needs every value for client-side filtered drawing) is handled by
   // AnnotationViewer, which calls fetchAllPropertyValues while a filter is on.
@@ -1522,7 +1690,7 @@ export class Properties extends VuexModule {
     // consistent readiness change (see propertyValuesDatasetId).
     this.setPropertyValuesDatasetId(main.dataset.id);
     if (annotations.stubOnlyMode) {
-      await this.fetchPropertyPathsSample();
+      await this.fetchPropertyPaths();
       this.ensureVisiblePropertyValues();
       this.fetchUncomputedCounts();
       return;
@@ -1581,17 +1749,38 @@ export class Properties extends VuexModule {
     await this.fetchVirtualPropertyValues();
   }
 
+  // Lazy mode: discover the stored property paths (the columns) of the
+  // loaded properties. A property covers only the annotations matching its
+  // tags and shape, so the server returns documents per property rather
+  // than a dataset-wide sample, which missed any property not computed on
+  // the oldest annotations (issue #1463). No-op in wholesale mode, where
+  // the paths come from the resident values.
   @Action({ rawError: true })
-  async fetchPropertyPathsSample() {
-    if (!main.dataset?.id) {
+  async fetchPropertyPaths() {
+    // Claim before the early returns so a bail-out also supersedes an
+    // in-flight discovery for a previous dataset or property set.
+    const token = propertyPathsGuard.next();
+    if (!annotations.stubOnlyMode || !main.dataset?.id) {
       return;
     }
-    const sample = await this.propertiesAPI.getPropertyValuesSample(
-      main.dataset.id,
-      PROPERTY_PATH_SAMPLE_SIZE,
-    );
+    const datasetId = main.dataset.id;
+    const propertyIds = this.properties.map((property) => property.id);
+    propertyPathsRequestKey = propertyPathsKey(datasetId, this.properties);
+    const documents =
+      propertyIds.length > 0
+        ? await this.propertiesAPI.getPropertyValueSamples(
+            datasetId,
+            propertyIds,
+          )
+        : [];
+    if (
+      !propertyPathsGuard.isCurrent(token) ||
+      main.dataset?.id !== datasetId
+    ) {
+      return;
+    }
     this.setDiscoveredPropertyPaths(
-      collectLeafPaths(sample.map((entry) => entry.values)),
+      collectLeafPaths(documents.map((entry) => entry.values)),
     );
   }
 
@@ -1830,6 +2019,18 @@ const visiblePropertyValuesGuard = createSequenceGuard();
 // Stale-response guard for the wholesale load: overlapping loads (of one
 // dataset, or across a switch) commit only the latest.
 const allPropertyValuesGuard = createSequenceGuard();
+// fetchPropertyPaths: a discovery for an earlier dataset or property set must
+// not land after a later one.
+const propertyPathsGuard = createSequenceGuard();
+
+function propertyPathsKey(
+  datasetId: string,
+  properties: IAnnotationProperty[],
+): string {
+  return [datasetId, ...properties.map((property) => property.id).sort()].join(
+    ":",
+  );
+}
 
 /**
  * Fetch property values for the given ids (lazy mode) and merge them scoped to
