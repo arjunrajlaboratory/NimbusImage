@@ -60,18 +60,25 @@ from girder_jobs.models.job import Job
 from girder_large_image.models.image_item import ImageItem
 
 from ..helpers.default_configuration import build_default_configuration
+from ..helpers.pixel_calibration import (
+    UnreadableImageError, current_large_images, file_calibration,
+)
 from ..helpers.multi_source import (
     UP_DIMS, compositing_refusal, compute_configuration,
     slim_internal_metadata, validate_assignments, validate_source_dtypes,
 )
 from ..helpers.validation import (
-    optionalBoolean, requireCountWithin, requireObjectId,
+    optionalBoolean, requireCountWithin, requireList, requireObjectId,
 )
 from ..models.collection import Collection as CollectionModel
 from ..models.datasetView import DatasetView as DatasetViewModel
 from ..models.userColors import UserColors as UserColorsModel
 
 MULTI_SOURCE_ITEM_NAME = "multi-source2.json"
+
+# Datasets per pixel_calibrations request: each opens a tile source.
+# MAX_PIXEL_CALIBRATION_DATASETS in src/store/constants.ts pages by it.
+MAX_PIXEL_CALIBRATION_DATASETS = 100
 
 # Items per source_metadata request: each opens a tile source, so a folder
 # of thousands of tiles is fetched in pages rather than in one request.
@@ -111,6 +118,62 @@ class Dataset(Resource):
 
         self.route("POST", (":id", "multi_source"), self.createMultiSource)
         self.route("GET", (":id", "source_metadata"), self.getSourceMetadata)
+        self.route(
+            "POST", ("pixel_calibrations",), self.getPixelCalibrations,
+        )
+
+    @access.public(scope=TokenScope.DATA_READ)
+    @autoDescribeRoute(
+        Description(
+            "Each dataset's file calibration (READ OPERATION)."
+        )
+        .notes(
+            "POST only so the id list is not limited by URL length; nothing "
+            "is written. Body: {datasetIds: [...]}, at most %d ids. Returns "
+            "{datasetId: {value, unit} | null | {error}}: the pixel size of "
+            "the dataset's current large image from its tile metadata (mm_x "
+            "and mm_y), null when the file is uncalibrated or the dataset "
+            "has no large image, or {error} when its file cannot be read "
+            "(its pixel size is unknown, not absent). A dataset the caller "
+            "cannot read, or that does not exist, is left out. Jobs over "
+            "many datasets of a collection use it to measure each with its "
+            "own pixel size."
+            % MAX_PIXEL_CALIBRATION_DATASETS
+        )
+        .jsonParam(
+            "body", "JSON object: {datasetIds: [...]}", paramType="body",
+            requireObject=True,
+        )
+        .errorResponse("Invalid datasetIds.")
+    )
+    def getPixelCalibrations(self, body):
+        datasetIds = requireList(body.get("datasetIds"), "datasetIds")
+        requireCountWithin(
+            len(datasetIds), MAX_PIXEL_CALIBRATION_DATASETS, "datasetIds",
+        )
+        objectIds = [
+            requireObjectId(datasetId, "datasetIds")
+            for datasetId in datasetIds
+        ]
+        folders = list(Folder().findWithPermissions(
+            {"_id": {"$in": objectIds}},
+            user=self.getCurrentUser(),
+            level=AccessType.READ,
+        ))
+        images = current_large_images(folders)
+        calibrations = {}
+        for folder in folders:
+            image = images.get(folder["_id"])
+            try:
+                calibrations[str(folder["_id"])] = (
+                    file_calibration(self._imageItemModel, image)
+                    if image is not None else None
+                )
+            except UnreadableImageError:
+                calibrations[str(folder["_id"])] = {
+                    "error": "The dataset's image file could not be read."
+                }
+        return calibrations
 
     @access.user(scope=TokenScope.DATA_READ)
     @autoDescribeRoute(

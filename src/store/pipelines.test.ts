@@ -33,6 +33,8 @@ const h = vi.hoisted(() => ({
     scheduleMaxMergeCache: vi.fn(),
     scheduleHistogramCache: vi.fn(),
     updateConfigurationPipelines: vi.fn().mockResolvedValue(undefined),
+    // Each dataset's own scales; a pixel size per id tells them apart.
+    resolveScalesForDatasets: vi.fn(),
   } as any,
   annotations: {
     submitAnnotationWorkerJob: vi.fn(),
@@ -144,8 +146,16 @@ function submitResult(jobId: string, success: boolean) {
   return { job: { jobId }, completionPromise: Promise.resolve(success) };
 }
 
+function scalesOf(datasetId: string) {
+  return { pixelSize: { value: datasetId.length, unit: "µm" } };
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
+  h.main.resolveScalesForDatasets.mockImplementation(
+    async ({ datasetIds }: { datasetIds: string[] }) =>
+      new Map(datasetIds.map((id) => [id, scalesOf(id)])),
+  );
   h.main.api.findDatasetViews.mockResolvedValue([]);
   h.main.api.batchResources.mockResolvedValue({ folder: {} });
   h.main.updateConfigurationPipelines.mockResolvedValue(undefined);
@@ -621,16 +631,18 @@ describe("runPipelineBatch", () => {
   it("runs the pipeline once per dataset and tallies results", async () => {
     h.main.api.findDatasetViews.mockResolvedValue([
       { datasetId: "d1" },
-      { datasetId: "d2" },
-      { datasetId: "d2" }, // duplicate → deduped
+      { datasetId: "d22" },
+      { datasetId: "d22" }, // duplicate → deduped
     ]);
     h.main.api.batchResources.mockResolvedValue({
-      folder: { d1: { name: "Dataset 1" }, d2: { name: "Dataset 2" } },
+      folder: { d1: { name: "Dataset 1" }, d22: { name: "Dataset 2" } },
     });
     const datasetsRun: string[] = [];
     h.annotations.submitAnnotationWorkerJob.mockImplementation(
-      async ({ datasetId }: any) => {
+      async ({ datasetId, scales }: any) => {
         datasetsRun.push(datasetId);
+        // Each dataset with its own pixel size, not the open one's.
+        expect(scales).toEqual(scalesOf(datasetId));
         return submitResult("j", true);
       },
     );
@@ -640,10 +652,52 @@ describe("runPipelineBatch", () => {
       configurationId: "cfg1",
     });
 
-    expect(datasetsRun).toEqual(["d1", "d2"]);
+    expect(datasetsRun).toEqual(["d1", "d22"]);
+    // One request for every dataset's scales, not one per dataset.
+    expect(h.main.resolveScalesForDatasets).toHaveBeenCalledTimes(1);
     expect(summary).toEqual({ succeeded: 2, failed: 0, cancelled: 0 });
     // One end-of-batch refresh, not one per dataset.
     expect(h.annotations.fetchAnnotations).toHaveBeenCalledTimes(1);
+  });
+
+  it("fails a dataset whose image file could not be read without asking again", async () => {
+    h.main.api.findDatasetViews.mockResolvedValue([
+      { datasetId: "d1" },
+      { datasetId: "broken" },
+    ]);
+    // The batch answer leaves the unreadable dataset out.
+    h.main.resolveScalesForDatasets.mockResolvedValue(
+      new Map([["d1", scalesOf("d1")]]),
+    );
+    const datasetsRun: string[] = [];
+    h.annotations.submitAnnotationWorkerJob.mockImplementation(
+      async ({ datasetId }: any) => {
+        datasetsRun.push(datasetId);
+        return submitResult("j", true);
+      },
+    );
+    const summary = await pipelinesStore.runPipelineBatch({
+      pipeline: pipeline([annotationStep("a")]),
+      configurationId: "cfg1",
+    });
+    expect(datasetsRun).toEqual(["d1"]);
+    expect(summary).toEqual({ succeeded: 1, failed: 1, cancelled: 0 });
+    // One request for the batch, none again for the failed dataset.
+    expect(h.main.resolveScalesForDatasets).toHaveBeenCalledTimes(1);
+  });
+
+  it("runs no dataset when the datasets' pixel sizes cannot be read", async () => {
+    h.main.api.findDatasetViews.mockResolvedValue([
+      { datasetId: "d1" },
+      { datasetId: "d2" },
+    ]);
+    h.main.resolveScalesForDatasets.mockRejectedValue(new Error("offline"));
+    const summary = await pipelinesStore.runPipelineBatch({
+      pipeline: pipeline([annotationStep("a")]),
+      configurationId: "cfg1",
+    });
+    expect(summary).toEqual({ succeeded: 0, failed: 2, cancelled: 0 });
+    expect(h.annotations.submitAnnotationWorkerJob).not.toHaveBeenCalled();
   });
 
   it("runs every dataset with the linked settings resolved when the batch started", async () => {

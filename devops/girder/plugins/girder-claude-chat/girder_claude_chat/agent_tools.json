@@ -356,7 +356,7 @@
   },
   {
     "name": "set_scale",
-    "description": "Set the dataset's physical scale in the collection so measurements use real units. Provide any of pixelSize / zStep (length units: nm, \u00b5m, mm, m) and tStep (time units: ms, s, m, h, d). Applies to the shared collection.",
+    "description": "Set the dataset's physical scale in the collection so measurements use real units. Provide any of pixelSize / zStep (length units: nm, \u00b5m, mm, m) and tStep (time units: ms, s, m, h, d). Applies to the shared collection. Each image normally uses its own file calibration, so a pixelSize that differs from the open image's calibration also makes the collection's pixel size override every image's calibration (the result's pixelSizePolicy says which applies).",
     "input_schema": {
       "type": "object",
       "properties": {

@@ -64,6 +64,7 @@ import {
   IJobEventData,
   IScales,
   TUnitLength,
+  TPixelSizePolicy,
   TUnitTime,
   IScaleInformation,
   exampleConfigurationBase,
@@ -114,7 +115,16 @@ import {
   IPendingCameraDeepLink,
   parseCameraDeepLink,
 } from "@/utils/cameraDeepLink";
-import { normalizeScales } from "@/utils/scales";
+import {
+  isKnownPixelSize,
+  isSamePixelSize,
+  knownPixelSize,
+  normalizeScales,
+  pixelSizeFromTileInfo,
+  resolveCalibratedScales,
+  resolveDatasetScales,
+  type IPixelSizeResolution,
+} from "@/utils/scales";
 import { memDiag } from "@/utils/memoryDiagnostics";
 import { TCompositionMode } from "@/utils/compositionModes";
 import {
@@ -1083,8 +1093,57 @@ export class Main extends VuexModule {
     return this.datasetView?.scales || {};
   }
 
-  get scales() {
-    return normalizeScales({ ...this.configurationScales, ...this.viewScales });
+  // The open dataset's own calibration from its tile metadata, when known.
+  get datasetCalibratedPixelSize(): IScaleInformation<TUnitLength> | null {
+    const tileInfo = this.dataset?.anyImage()?.tileinfo;
+    const pixelSize = pixelSizeFromTileInfo(tileInfo?.mm_x, tileInfo?.mm_y);
+    return isKnownPixelSize(pixelSize) ? pixelSize : null;
+  }
+
+  // Which pixel size the open dataset uses and whether it disagrees with the
+  // file's calibration (see resolvePixelSize). A collection can hold
+  // datasets with different pixel sizes, so its single value is only a
+  // fallback for uncalibrated files unless the collection says otherwise.
+  private get resolvedDatasetScales() {
+    return resolveDatasetScales({
+      configurationScales: this.configurationScales,
+      viewScales: this.viewScales,
+      calibration: this.datasetCalibratedPixelSize,
+      policy: this.configuration?.pixelSizePolicy,
+    });
+  }
+
+  get pixelSizeResolution(): IPixelSizeResolution {
+    return this.resolvedDatasetScales.resolution;
+  }
+
+  get scales(): IScales {
+    return this.resolvedDatasetScales.scales;
+  }
+
+  // The open view, when the store's scales are right for it in the given
+  // configuration. Mid-navigation the new view loads before its dataset, and
+  // the store's scales then mix two datasets: no view counts as open.
+  get openScalesView(): (configurationId: string) => IDatasetView | null {
+    return (configurationId: string) =>
+      this.datasetView != null &&
+      this.dataset != null &&
+      this.configuration?.id === configurationId &&
+      this.datasetView.datasetId === this.dataset.id &&
+      this.datasetView.configurationId === configurationId
+        ? this.datasetView
+        : null;
+  }
+
+  // Whether the user may change the open configuration (collection): its
+  // scales and pixel-size policy are shared by everyone who opens it. The
+  // backend enforces this; the UI only avoids offering a save that fails.
+  get canEditConfiguration() {
+    return (
+      this.isLoggedIn &&
+      this.configuration != null &&
+      (this.configuration._accessLevel ?? 0) >= 1
+    );
   }
 
   // Upload workflow getters
@@ -3118,7 +3177,13 @@ export class Main extends VuexModule {
   async syncConfiguration(
     payload:
       | keyof IDatasetConfigurationBase
-      | { key: keyof IDatasetConfigurationBase; throwOnError?: boolean },
+      | {
+          // Several keys are written in one request.
+          key:
+            | keyof IDatasetConfigurationBase
+            | (keyof IDatasetConfigurationBase)[];
+          throwOnError?: boolean;
+        },
   ) {
     const key = typeof payload === "string" ? payload : payload.key;
     const throwOnError =
@@ -3145,7 +3210,9 @@ export class Main extends VuexModule {
     // key). Also keeps a mid-PUT dataset close from dereferencing null.
     const configurationId = this.configuration.id;
     try {
-      await this.api.updateConfigurationKey(this.configuration, key);
+      await (Array.isArray(key)
+        ? this.api.updateConfigurationKeys(this.configuration, key)
+        : this.api.updateConfigurationKey(this.configuration, key));
       this.context.dispatch("ressourceChanged", configurationId);
       sync.setSaving(false);
     } catch (error) {
@@ -3799,6 +3866,211 @@ export class Main extends VuexModule {
       (this.configuration.scales as any)[itemId] = scale;
     }
     await this.syncConfiguration({ key: "scales", throwOnError });
+  }
+
+  // On a failed save the policy goes back to what it was, so the viewer does
+  // not draw with a choice the collection does not hold.
+  @Action({ rawError: true })
+  async savePixelSizePolicy(
+    payload:
+      | TPixelSizePolicy
+      | { policy: TPixelSizePolicy; throwOnError?: boolean },
+  ) {
+    const { policy, throwOnError = false } =
+      typeof payload === "string" ? { policy: payload } : payload;
+    const configuration = this.configuration;
+    if (!configuration) {
+      return;
+    }
+    const previous = configuration.pixelSizePolicy;
+    configuration.pixelSizePolicy = policy;
+    try {
+      await this.syncConfiguration({
+        key: "pixelSizePolicy",
+        throwOnError: true,
+      });
+    } catch (error) {
+      if (configuration.pixelSizePolicy === policy) {
+        configuration.pixelSizePolicy = previous;
+      }
+      if (throwOnError) {
+        throw error;
+      }
+    }
+  }
+
+  /**
+   * Save a pixel size in the collection so that it takes effect here. On a
+   * calibrated file the collection value only applies when the collection
+   * overrides calibration, so saving one that differs from the file's also
+   * sets that policy (it then applies to every image of the collection).
+   * Both are written in one request, so a failure or a collection switch
+   * cannot leave the size saved without the policy that makes it apply. On
+   * failure the policy goes back to what it was.
+   */
+  @Action({ rawError: true })
+  async saveCollectionPixelSize({
+    pixelSize,
+    otherScales = {},
+    throwOnError = false,
+  }: {
+    pixelSize: IScaleInformation<TUnitLength>;
+    otherScales?: Partial<
+      Record<keyof IScales, IScaleInformation<TUnitLength | TUnitTime>>
+    >;
+    throwOnError?: boolean;
+  }) {
+    const configuration = this.configuration;
+    if (!configuration) {
+      return;
+    }
+    const calibration = this.datasetCalibratedPixelSize;
+    const known = knownPixelSize(pixelSize);
+    const needsOverride =
+      !!calibration &&
+      !!known &&
+      !isSamePixelSize(known, calibration) &&
+      configuration.pixelSizePolicy !== "collection";
+    const previousPolicy = configuration.pixelSizePolicy;
+    for (const [itemId, scale] of Object.entries({
+      ...otherScales,
+      pixelSize,
+    })) {
+      (configuration.scales as any)[itemId] = scale;
+    }
+    if (needsOverride) {
+      configuration.pixelSizePolicy = "collection";
+    }
+    try {
+      await this.syncConfiguration({
+        key: needsOverride ? ["scales", "pixelSizePolicy"] : "scales",
+        throwOnError: true,
+      });
+    } catch (error) {
+      if (needsOverride && configuration.pixelSizePolicy === "collection") {
+        configuration.pixelSizePolicy = previousPolicy;
+      }
+      if (throwOnError) {
+        throw error;
+      }
+    }
+  }
+
+  /**
+   * The scales each dataset's jobs measure with, in the given configuration:
+   * its own file calibration, its view's override and the
+   * collection's (see resolveDatasetScales). One configuration holds
+   * datasets of different pixel sizes, so the open dataset's scales are
+   * right for it alone. The open dataset keeps the store's scales; the
+   * others' calibrations come from one request. A dataset the server does
+   * not report (one the user cannot read) gets no calibration: its job is
+   * refused by the server anyway. Throws when a request fails, so no job
+   * runs with a pixel size that was never checked.
+   */
+  @Action({ rawError: true })
+  async resolveScalesForDatasets({
+    configurationId,
+    datasetIds,
+    datasetViews,
+  }: {
+    configurationId: string;
+    datasetIds: string[];
+    // The configuration's views when the caller already has them.
+    datasetViews?: IDatasetView[];
+  }): Promise<Map<string, IScales>> {
+    const result = new Map<string, IScales>();
+    const openDatasetId = this.openScalesView(configurationId)?.datasetId;
+    const others = datasetIds.filter((id) => id !== openDatasetId);
+    if (openDatasetId && datasetIds.includes(openDatasetId)) {
+      result.set(openDatasetId, this.scales);
+    }
+    if (others.length === 0) {
+      return result;
+    }
+    const [configuration, calibrations, views] = await Promise.all([
+      this.configurationForScales(configurationId),
+      this.api.getPixelCalibrations(others),
+      datasetViews ?? this.api.findDatasetViews({ configurationId }),
+    ]);
+    for (const datasetId of others) {
+      // The dataset's view in this configuration, as the collection's
+      // dataset list opens it. Views are shared: creating one reuses any
+      // view of the pair the caller can write, so a pair normally has one.
+      // With several, prefer one the user can write.
+      const pairViews = views.filter(
+        (candidate: IDatasetView) =>
+          candidate.datasetId === datasetId &&
+          candidate.configurationId === configurationId,
+      );
+      const scales = resolveCalibratedScales({
+        configuration,
+        calibration: calibrations[datasetId],
+        view:
+          pairViews.find(
+            (candidate: IDatasetView) => (candidate._accessLevel ?? 0) >= 1,
+          ) ?? pairViews[0],
+      });
+      if (scales) {
+        result.set(datasetId, scales);
+      }
+    }
+    return result;
+  }
+
+  /**
+   * Each view's scales, keyed by view id, for a caller that knows the exact
+   * views (a snapshot records the view it was taken in), so a dataset with
+   * several views in the configuration is measured with the right one. A
+   * view whose dataset's file could not be read is left out. Throws when a
+   * request fails, like resolveScalesForDatasets.
+   */
+  @Action({ rawError: true })
+  async resolveScalesForViews({
+    configurationId,
+    datasetViews,
+  }: {
+    configurationId: string;
+    datasetViews: IDatasetView[];
+  }): Promise<Map<string, IScales>> {
+    const result = new Map<string, IScales>();
+    const openViewId = this.openScalesView(configurationId)?.id;
+    const others = datasetViews.filter((view) => view.id !== openViewId);
+    if (openViewId && others.length < datasetViews.length) {
+      result.set(openViewId, this.scales);
+    }
+    if (others.length === 0) {
+      return result;
+    }
+    const [configuration, calibrations] = await Promise.all([
+      this.configurationForScales(configurationId),
+      this.api.getPixelCalibrations([
+        ...new Set(others.map((view) => view.datasetId)),
+      ]),
+    ]);
+    for (const view of others) {
+      const scales = resolveCalibratedScales({
+        configuration,
+        calibration: calibrations[view.datasetId],
+        view,
+      });
+      if (scales) {
+        result.set(view.id, scales);
+      }
+    }
+    return result;
+  }
+
+  // The configuration whose scales a batch resolves against.
+  @Action({ rawError: true })
+  async configurationForScales(configurationId: string) {
+    const configuration =
+      this.configuration?.id === configurationId
+        ? this.configuration
+        : await girderResources.getConfiguration(configurationId);
+    if (!configuration) {
+      throw new Error("The collection's pixel size could not be read.");
+    }
+    return configuration;
   }
 
   @Action

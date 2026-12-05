@@ -1,3 +1,4 @@
+import { requireDatasetScales } from "@/utils/scales";
 import {
   getModule,
   Action,
@@ -37,6 +38,7 @@ import {
   resolveVisibilityConfig,
   resolveAnnotationOverviewConfig,
   ANNOTATION_LIST_SERVER_THRESHOLD,
+  IScales,
 } from "./model";
 import type AnnotationsAPI from "./AnnotationsAPI";
 
@@ -2435,11 +2437,15 @@ export class Annotations extends VuexModule {
   public async submitAnnotationWorkerJob({
     tool,
     datasetId,
+    scales,
     eventCallback,
     errorCallback,
   }: {
     tool: IToolConfiguration;
     datasetId: string;
+    // The target dataset's own scales (see main.resolveScalesForDatasets):
+    // the open dataset's are wrong for another dataset of the collection.
+    scales: IScales;
     eventCallback?: (data: IJobEventData) => void;
     errorCallback?: (data: IJobEventData) => void;
   }): Promise<{
@@ -2460,7 +2466,7 @@ export class Annotations extends VuexModule {
       { location, channel, tile },
       workerInterface,
       main.layers,
-      main.scales,
+      scales,
     );
     const jobId = response.data[0]?._id;
     if (!jobId) {
@@ -2542,6 +2548,29 @@ export class Annotations extends VuexModule {
       return { cancel, jobs: [] };
     }
 
+    // Each dataset measured with its own pixel size: one collection holds
+    // datasets of different pixel sizes. When they cannot be read, no job
+    // runs with a size that was never checked.
+    let scalesByDataset: Map<string, IScales>;
+    try {
+      scalesByDataset = await main.resolveScalesForDatasets({
+        configurationId,
+        datasetIds,
+        datasetViews,
+      });
+    } catch (error) {
+      logError("Could not read the datasets' pixel sizes:", error);
+      onBatchProgress({
+        total,
+        completed: 0,
+        failed: total,
+        cancelled: 0,
+        currentDatasetName: "Could not read the datasets' pixel sizes",
+      });
+      onComplete({ succeeded: 0, failed: total, cancelled: 0 });
+      return { cancel, jobs: [] };
+    }
+
     // Get dataset names for progress display
     const datasetInfo = await main.api.batchResources({ folder: datasetIds });
     const datasetNames: { [id: string]: string } = {};
@@ -2604,6 +2633,7 @@ export class Annotations extends VuexModule {
           tool,
           workerInterface,
           datasetId,
+          scales: requireDatasetScales(scalesByDataset, datasetId),
           progressInfo: datasetProgressInfo,
           errorInfo: datasetErrorInfo,
           onProgress: (info) => onJobProgress(datasetId, info),
@@ -2677,6 +2707,7 @@ export class Annotations extends VuexModule {
     tool,
     workerInterface,
     datasetId,
+    scales,
     progressInfo,
     errorInfo,
     onProgress,
@@ -2686,6 +2717,7 @@ export class Annotations extends VuexModule {
     tool: IToolConfiguration;
     workerInterface: IWorkerInterfaceValues;
     datasetId: string;
+    scales: IScales;
     progressInfo: IProgressInfo;
     errorInfo: IErrorInfoList;
     onProgress: (info: IProgressInfo) => void;
@@ -2717,7 +2749,7 @@ export class Annotations extends VuexModule {
       },
       workerInterface,
       main.layers,
-      main.scales,
+      scales,
     );
 
     const jobId = response.data[0]?._id;

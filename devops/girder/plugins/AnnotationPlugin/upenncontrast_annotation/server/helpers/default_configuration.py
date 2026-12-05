@@ -212,7 +212,7 @@ def build_compatibility(channel_names, xy_count, z_count, t_count):
     }
 
 
-def _pixel_size_from_tile_info(mm_x, mm_y):
+def pixel_size_from_tile_info(mm_x, mm_y):
     """Port of ``pixelSizeFromTileInfo``: the mean of the calibrated axes
     (finite and positive), or the unknown marker when there are none. A
     missing axis is skipped rather than averaged in as 0, which halved the
@@ -236,7 +236,7 @@ def build_scales(mm_x, mm_y, dimension_labels):
     bar from and workers skip physical units for.
     """
     scales = {key: value.copy() for key, value in _DEFAULT_SCALES.items()}
-    scales["pixelSize"] = _pixel_size_from_tile_info(mm_x, mm_y)
+    scales["pixelSize"] = pixel_size_from_tile_info(mm_x, mm_y)
     z_step_um = infer_z_step_um(dimension_labels)
     if z_step_um is not None and z_step_um > 0:
         scales["zStep"] = {"value": z_step_um, "unit": "\u00b5m"}
@@ -264,4 +264,7 @@ def build_default_configuration(channel_names, *, xy_count, z_count,
         "snapshots": [],
         "pipelines": [],
         "scales": build_scales(mm_x, mm_y, dimension_labels),
+        # Each file's own calibration wins over the collection's pixel
+        # size (TPixelSizePolicy in src/store/model.ts).
+        "pixelSizePolicy": "calibration",
     }

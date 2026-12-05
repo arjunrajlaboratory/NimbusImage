@@ -250,7 +250,7 @@ def ni_property_compute(dataset_id: str, property_id: str) -> dict:
             "use ni_properties_list to find its id."
         )
     prop = ds.properties.get(property_id)
-    scales = ds.collections.scales
+    scales = ds.scales
     # Listed here, outside submitting_job, so a failed listing is not
     # mistaken for a lost job; compute's role check then skips its own.
     # An image missing from the listing has no known role: {} lets it

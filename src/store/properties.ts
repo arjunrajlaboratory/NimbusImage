@@ -1,3 +1,4 @@
+import { requireDatasetScales } from "@/utils/scales";
 import {
   getModule,
   Action,
@@ -28,6 +29,7 @@ import {
   MessageType,
   NotificationType,
   SPATIAL_PROPERTY_ID,
+  IScales,
 } from "./model";
 
 import main, { adoptServerConfirmedPropertyId } from "./index";
@@ -947,7 +949,9 @@ export class Properties extends VuexModule {
     if (!main.dataset || requestedProperties.length === 0) {
       return [];
     }
+    // Read together, before the awaits below: scales are per dataset.
     const datasetId = main.dataset.id;
+    const scales = main.scales;
     const eligibleProperties = requestedProperties
       .filter((property) => !this.propertyStatuses[property.id]?.running)
       .slice(0, MAX_PROPERTY_COMPUTE_BATCH);
@@ -988,7 +992,7 @@ export class Properties extends VuexModule {
       submissions = await this.propertiesAPI.computeProperties(
         datasetId,
         properties,
-        main.scales,
+        scales,
       );
     } catch (error) {
       for (const [index, run] of runs.entries()) {
@@ -1054,11 +1058,15 @@ export class Properties extends VuexModule {
   async submitPropertyJob({
     property,
     datasetId,
+    scales,
     eventCallback,
     errorCallback,
   }: {
     property: IAnnotationProperty;
     datasetId: string;
+    // The target dataset's own scales (see main.resolveScalesForDatasets):
+    // the open dataset's are wrong for another dataset of the collection.
+    scales: IScales;
     eventCallback?: (data: IJobEventData) => void;
     errorCallback?: (data: IJobEventData) => void;
   }): Promise<{
@@ -1072,7 +1080,7 @@ export class Properties extends VuexModule {
       property.id,
       datasetId,
       property,
-      main.scales,
+      scales,
     );
     const jobId = response.data[0]?._id;
     if (!jobId) {
@@ -1119,7 +1127,6 @@ export class Properties extends VuexModule {
     }) => void;
   }): Promise<void> {
     const propertyId = property.id;
-    const scales = main.scales;
     const submittedJobIds: string[] = [];
     let isCancelled = false;
 
@@ -1141,6 +1148,29 @@ export class Properties extends VuexModule {
 
     if (total === 0) {
       onComplete({ succeeded: 0, failed: 0, cancelled: 0 });
+      return;
+    }
+
+    // Each dataset measured with its own pixel size: one collection holds
+    // datasets of different pixel sizes. When they cannot be read, no job
+    // runs with a size that was never checked.
+    let scalesByDataset: Map<string, IScales>;
+    try {
+      scalesByDataset = await main.resolveScalesForDatasets({
+        configurationId,
+        datasetIds,
+        datasetViews,
+      });
+    } catch (error) {
+      logError("Could not read the datasets' pixel sizes:", error);
+      onBatchProgress({
+        total,
+        completed: 0,
+        failed: total,
+        cancelled: 0,
+        currentDatasetName: "Could not read the datasets' pixel sizes",
+      });
+      onComplete({ succeeded: 0, failed: total, cancelled: 0 });
       return;
     }
 
@@ -1209,7 +1239,7 @@ export class Properties extends VuexModule {
           propertyId,
           datasetId,
           property,
-          scales,
+          requireDatasetScales(scalesByDataset, datasetId),
         );
 
         const jobId = response.data[0]?._id;

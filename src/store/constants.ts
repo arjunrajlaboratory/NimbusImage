@@ -5,6 +5,11 @@ export const MAX_NUMBER_OF_RECENT_DATASET_VIEWS = 20;
 // authoritative batch actions enforce the same limit.
 export const BATCH_DATASET_LIMIT = 50;
 
+// Datasets per POST /dataset/pixel_calibrations request. Mirrors the
+// server's MAX_PIXEL_CALIBRATION_DATASETS (each opens a tile source), which
+// rejects a larger request; GirderAPI.getPixelCalibrations pages by it.
+export const MAX_PIXEL_CALIBRATION_DATASETS = 100;
+
 // Ids sent per POST /resource/batch request. The server rejects a request
 // over MAX_BATCH_RESOURCE_IDS (10,000; server/helpers/validation.py), so
 // GirderAPI.batchResources splits larger lookups into requests of this size.

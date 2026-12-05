@@ -115,8 +115,8 @@ export class Spatial extends VuexModule {
    * user to retype a number the table already carries.
    *
    * Only ever fills a blank: a pixel size someone set by hand is the
-   * authority, and a read-only viewer (a share link included, which
-   * `canEditDatasetView` excludes) must not try to write at all.
+   * authority, and a viewer who cannot edit the collection (a share link
+   * included, which `canEditConfiguration` excludes) must not try to write.
    */
   @Action
   async adoptRegistryPixelSize(datasetId: string): Promise<void> {
@@ -128,11 +128,16 @@ export class Spatial extends VuexModule {
     ) {
       return;
     }
-    if (!main.canEditDatasetView || !main.configuration) {
+    if (!main.canEditConfiguration || !main.configuration) {
       return;
     }
-    // Already set (including by a previous call) — never overwrite.
-    if (isKnownPixelSize(main.configuration.scales?.pixelSize)) {
+    // Already set (including by a previous call) — never overwrite. A file
+    // calibration is a size too: the dataset already measures with it, and a
+    // different collection value would only be flagged as a conflict.
+    if (
+      isKnownPixelSize(main.configuration.scales?.pixelSize) ||
+      main.datasetCalibratedPixelSize
+    ) {
       return;
     }
     // The write targets whatever configuration is open now, so a dataset

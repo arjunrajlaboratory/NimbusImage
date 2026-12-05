@@ -1939,10 +1939,26 @@ const registry: { [name: string]: IAgentToolEntry } = {
           "Provide at least one of pixelSize, zStep, tStep",
         );
       }
+      // A pixel size goes through saveCollectionPixelSize: on a calibrated
+      // file the collection's pixel size is otherwise unused, so one that
+      // differs from the file's also makes the collection override every
+      // image's calibration, in the same write as the scales.
+      const { pixelSize, ...otherScales } = scales;
       await persistOrThrow("scales", () =>
-        main.saveScalesInConfiguration({ scales, throwOnError: true }),
+        pixelSize
+          ? main.saveCollectionPixelSize({
+              pixelSize: pixelSize as IScaleInformation<TUnitLength>,
+              otherScales,
+              throwOnError: true,
+            })
+          : main.saveScalesInConfiguration({ scales, throwOnError: true }),
       );
-      return { result: { scales: main.scales } };
+      return {
+        result: {
+          scales: main.scales,
+          pixelSizePolicy: main.configuration?.pixelSizePolicy ?? null,
+        },
+      };
     },
   },
 
