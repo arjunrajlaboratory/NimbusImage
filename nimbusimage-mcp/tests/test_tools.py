@@ -968,12 +968,12 @@ def test_worker_run_reads_the_dataset_off_the_event_loop(nc):
     ds.channels, ds.num_channels = ["DAPI", "GFP"], 2
     ds.num_xy, ds.num_z, ds.num_time = 1, 1, 1
     seen = []
-    type(ds.collections).scales = property(
+    type(ds).scales = property(
         lambda _: seen.append(threading.current_thread()) or {})
     ds.annotations.compute.return_value = SimpleNamespace(
         id="j1", status_name="queued", title="Seg")
     run_tool(workers.ni_worker_run, dataset_id="d", image=SEG)
-    # ds.collections.scales can fetch; it must not run on the loop.
+    # ds.scales can fetch; it must not run on the loop.
     assert seen and threading.main_thread() not in seen
 
 

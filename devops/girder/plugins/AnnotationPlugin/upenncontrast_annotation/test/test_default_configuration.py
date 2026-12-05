@@ -225,9 +225,12 @@ class TestDefaultConfiguration:
         )
         assert config["subtype"] == "contrastConfiguration"
         assert sorted(config) == [
-            "compatibility", "layers", "pipelines", "propertyIds",
-            "scales", "snapshots", "subtype", "tools",
+            "compatibility", "layers", "pipelines", "pixelSizePolicy",
+            "propertyIds", "scales", "snapshots", "subtype", "tools",
         ]
+        # Each file's own calibration wins over the collection's pixel
+        # size, as for configurations the app creates.
+        assert config["pixelSizePolicy"] == "calibration"
         assert config["tools"] == []
         assert config["propertyIds"] == []
         assert config["snapshots"] == []

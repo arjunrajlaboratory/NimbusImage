@@ -35,7 +35,8 @@ vi.mock("@/store/GirderAPI", () => ({
   }),
 }));
 
-vi.mock("@/utils/conversion", () => ({
+vi.mock("@/utils/conversion", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/utils/conversion")>()),
   convertLength: vi.fn().mockReturnValue(1000),
   convertTime: vi.fn().mockReturnValue(60),
 }));
@@ -83,7 +84,16 @@ describe("ScaleSettings", () => {
           ...(store as any).viewScales,
         }),
     });
+    // Tests that compare sizes swap in the real conversion; put the
+    // constant back (clearAllMocks keeps implementations).
+    (convertLength as any).mockReturnValue(1000);
     (store as any).scalebarColor = "#ffffff";
+    (store as any).pixelSizeResolution = undefined;
+    (store as any).canEditDatasetView = true;
+    (store as any).canEditConfiguration = true;
+    (store as any).savePixelSizePolicy = vi.fn();
+    (store as any).saveCollectionPixelSize = vi.fn();
+    (store as any).configuration = { scales: {} };
     (getDatasetScales as any).mockReturnValue({
       pixelSize: { value: 0.5, unit: "mm" },
       zStep: { value: 2, unit: "um" },
@@ -111,9 +121,10 @@ describe("ScaleSettings", () => {
     const wrapper = mountComponent({ configurationOnly: false });
     const vm = wrapper.vm as any;
     const scales = vm.scales;
-    // viewScales should override configurationScales for pixelSize
+    // viewScales should override configurationScales for pixelSize, in
+    // the app's own spelling of the unit ("um" reads as µm).
     expect(scales.pixelSize.value).toBe(99);
-    expect(scales.pixelSize.unit).toBe("um");
+    expect(scales.pixelSize.unit).toBe("µm");
     // zStep should come from configurationScales
     expect(scales.zStep.value).toBe(1);
   });
@@ -213,5 +224,256 @@ describe("ScaleSettings", () => {
     // (convertLength is mocked, so assert its input, not its output.)
     vm.setUnitValueForItem(vm.scaleItems[0], "µm");
     expect(convertLength).toHaveBeenCalledWith(0, "mm", "µm");
+  });
+
+  describe("pixel size conflicts", () => {
+    // Cat's case: a 0.65 µm file in a collection seeded at 0.325 µm.
+    const legacyConflict = {
+      pixelSize: { value: 0.00065, unit: "mm" },
+      source: "calibration",
+      calibration: { value: 0.00065, unit: "mm" },
+      collection: { value: 0.325, unit: "µm" },
+      conflict: "collectionIgnored",
+    };
+
+    function optionIds(vm: any) {
+      return vm.conflictOptions.map((option: any) => option.id);
+    }
+
+    // The file mocks convertLength to a constant, which makes every size
+    // "the same" to isSamePixelSize; tests that compare sizes need the real
+    // one.
+    async function useRealConversion() {
+      const actual =
+        await vi.importActual<typeof import("@/utils/conversion")>(
+          "@/utils/conversion",
+        );
+      (convertLength as any).mockImplementation(actual.convertLength);
+    }
+
+    it("explains a collection pixel size that disagrees with the file and offers every choice", () => {
+      (store as any).pixelSizeResolution = legacyConflict;
+      const wrapper = mountComponent();
+      const vm = wrapper.vm as any;
+      expect(wrapper.find(".pixel-size-conflict-alert").exists()).toBe(true);
+      // (convertLength is mocked here; scales.test.ts checks the sizes.)
+      expect(vm.pixelSizeConflictMessage).toContain("file is calibrated at");
+      expect(optionIds(vm)).toEqual([
+        "use-calibration",
+        "collection-for-all",
+        "collection-for-me",
+      ]);
+    });
+
+    it("applies each choice through the store", () => {
+      (store as any).pixelSizeResolution = legacyConflict;
+      const vm = mountComponent().vm as any;
+      const byId = (id: string) =>
+        vm.conflictOptions.find((option: any) => option.id === id);
+
+      byId("use-calibration").apply();
+      expect(store.savePixelSizePolicy).toHaveBeenLastCalledWith("calibration");
+      byId("collection-for-all").apply();
+      expect(store.savePixelSizePolicy).toHaveBeenLastCalledWith("collection");
+      byId("collection-for-me").apply();
+      expect(store.saveScalesInView).toHaveBeenCalledWith({
+        itemId: "pixelSize",
+        scale: { value: 0.325, unit: "µm" },
+      });
+    });
+
+    it("offers to drop a personal override that disagrees with the file", () => {
+      (store as any).pixelSizeResolution = {
+        ...legacyConflict,
+        source: "view",
+        pixelSize: { value: 0.325, unit: "µm" },
+        conflict: "viewOverridesCalibration",
+      };
+      const vm = mountComponent().vm as any;
+      expect(optionIds(vm)).toEqual(["remove-override"]);
+      vm.conflictOptions[0].apply();
+      expect(store.resetScalesInView).toHaveBeenCalledWith("pixelSize");
+    });
+
+    it("tells a viewer who cannot edit the view that their pixel size is not saved", () => {
+      (store as any).pixelSizeResolution = {
+        ...legacyConflict,
+        source: "view",
+        pixelSize: { value: 0.325, unit: "µm" },
+        conflict: "viewOverridesCalibration",
+      };
+      expect((mountComponent().vm as any).pixelSizeSourceText).toContain(
+        "Anyone who opens it",
+      );
+      (store as any).canEditDatasetView = false;
+      const text = (mountComponent().vm as any).pixelSizeSourceText;
+      expect(text).toContain("not saved");
+      expect(text).not.toContain("Anyone who opens it");
+    });
+
+    it("shows no notice without a conflict, but says where the pixel size comes from", () => {
+      (store as any).pixelSizeResolution = {
+        ...legacyConflict,
+        conflict: null,
+      };
+      const wrapper = mountComponent();
+      expect(wrapper.find(".pixel-size-conflict-alert").exists()).toBe(false);
+      expect((wrapper.vm as any).pixelSizeSourceText).toContain(
+        "file calibration",
+      );
+    });
+
+    it("shows no notice in the collection-only editor, which has no dataset", () => {
+      (store as any).pixelSizeResolution = legacyConflict;
+      const wrapper = mountComponent({ configurationOnly: true });
+      expect(wrapper.find(".pixel-size-conflict-alert").exists()).toBe(false);
+    });
+
+    it("tells the collection editor which images its pixel size reaches", () => {
+      (store as any).canEditConfiguration = true;
+      (store as any).configuration = { scales: {}, pixelSizePolicy: undefined };
+      const wrapper = mountComponent({ configurationOnly: true });
+      expect((wrapper.vm as any).pixelSizeSourceText).toContain(
+        "Calibrated images use their own pixel size",
+      );
+      (store as any).configuration = {
+        scales: {},
+        pixelSizePolicy: "collection",
+      };
+      expect(
+        (mountComponent({ configurationOnly: true }).vm as any)
+          .pixelSizeSourceText,
+      ).toContain("every image");
+    });
+
+    it("uses the file's size under a collection override by setting it for this user", () => {
+      // Dropping the personal setting would give the collection's value.
+      (store as any).configuration = {
+        scales: {},
+        pixelSizePolicy: "collection",
+      };
+      (store as any).pixelSizeResolution = {
+        ...legacyConflict,
+        source: "view",
+        pixelSize: { value: 0.5, unit: "µm" },
+        conflict: "viewOverridesCalibration",
+      };
+      const vm = mountComponent().vm as any;
+      vm.conflictOptions[0].apply();
+      expect(store.saveScalesInView).toHaveBeenCalledWith({
+        itemId: "pixelSize",
+        scale: legacyConflict.calibration,
+      });
+      expect(store.resetScalesInView).not.toHaveBeenCalled();
+    });
+
+    it("resets the pixel size to what each button names", async () => {
+      await useRealConversion();
+      // Each image's calibration wins: dropping the personal setting gives
+      // the file's size, so Reset from collection must set the collection's.
+      (store as any).configuration = {
+        scales: {},
+        pixelSizePolicy: "calibration",
+      };
+      (store as any).dataset = { anyImage: () => null };
+      (store as any).pixelSizeResolution = {
+        ...legacyConflict,
+        conflict: null,
+      };
+      const vm = mountComponent().vm as any;
+      expect(vm.canResetFromCollection("pixelSize")).toBe(true);
+      vm.resetFromCollection("pixelSize");
+      expect(store.saveScalesInView).toHaveBeenCalledWith({
+        itemId: "pixelSize",
+        scale: legacyConflict.collection,
+      });
+      vm.resetFromDataset("pixelSize");
+      expect(store.resetScalesInView).toHaveBeenCalledWith("pixelSize");
+    });
+
+    it("saves a pixel size for every image and keeps the personal one if that fails", async () => {
+      await useRealConversion();
+      (store as any).viewScales = { pixelSize: { value: 0.5, unit: "µm" } };
+      (store as any).configuration = {
+        scales: {},
+        pixelSizePolicy: "calibration",
+      };
+      (store as any).pixelSizeResolution = {
+        ...legacyConflict,
+        source: "view",
+        pixelSize: { value: 0.5, unit: "µm" },
+        conflict: "viewOverridesCalibration",
+      };
+      const vm = mountComponent().vm as any;
+      expect(vm.saveInCollectionLabel("pixelSize")).toBe(
+        "Save for every image",
+      );
+      await vm.saveInCollection("pixelSize");
+      expect(store.saveCollectionPixelSize).toHaveBeenCalledWith({
+        pixelSize: { value: 0.5, unit: "µm" },
+        throwOnError: true,
+      });
+      expect(store.resetScalesInView).toHaveBeenCalledWith("pixelSize");
+
+      (store.resetScalesInView as any).mockClear();
+      (store as any).saveCollectionPixelSize = vi.fn(async () => {
+        throw new Error("Write access denied");
+      });
+      await vm.saveInCollection("pixelSize");
+      expect(store.resetScalesInView).not.toHaveBeenCalled();
+    });
+
+    it("keeps an override set or opened while the collection save was pending", async () => {
+      (store as any).datasetView = {
+        id: "v",
+        scales: { pixelSize: { value: 0.5, unit: "µm" } },
+      };
+      const vm = mountComponent().vm as any;
+      // A newer edit lands before the save finishes: it is not the one saved.
+      (store as any).saveCollectionPixelSize = vi.fn(async () => {
+        (store as any).datasetView.scales.pixelSize = {
+          value: 0.7,
+          unit: "µm",
+        };
+      });
+      await vm.saveInCollection("pixelSize");
+      expect(store.resetScalesInView).not.toHaveBeenCalled();
+      // Another dataset opened meanwhile: its override is not touched.
+      (store as any).saveCollectionPixelSize = vi.fn(async () => {
+        (store as any).datasetView = {
+          id: "other",
+          scales: { pixelSize: { value: 0.7, unit: "µm" } },
+        };
+      });
+      await vm.saveInCollection("pixelSize");
+      expect(store.resetScalesInView).not.toHaveBeenCalled();
+      // Unchanged: the saved override is dropped.
+      (store as any).saveCollectionPixelSize = vi.fn(async () => undefined);
+      await vm.saveInCollection("pixelSize");
+      expect(store.resetScalesInView).toHaveBeenCalledWith("pixelSize");
+      (store as any).datasetView = undefined;
+    });
+
+    it("does not offer collection changes to a user who cannot edit the collection", () => {
+      (store as any).canEditConfiguration = false;
+      (store as any).pixelSizeResolution = legacyConflict;
+      const wrapper = mountComponent();
+      expect(
+        wrapper.find(".pixel-size-option-use-calibration").attributes(),
+      ).toHaveProperty("disabled");
+      // A personal choice needs no collection access.
+      expect(
+        wrapper.find(".pixel-size-option-collection-for-me").attributes(),
+      ).not.toHaveProperty("disabled");
+    });
+
+    it("reads a configuration without a policy as using each file's calibration", () => {
+      expect((mountComponent().vm as any).pixelSizePolicy).toBe("calibration");
+      (store as any).configuration = {
+        scales: {},
+        pixelSizePolicy: "collection",
+      };
+      expect((mountComponent().vm as any).pixelSizePolicy).toBe("collection");
+    });
   });
 });

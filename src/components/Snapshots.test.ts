@@ -7,11 +7,28 @@ vi.mock("@/store", () => ({
   default: {
     isLoggedIn: true,
     configuration: {
+      id: "config1",
       name: "Test Config",
       snapshots: [],
       layers: [],
       scales: { pixelSize: { value: 0.5, unit: "µm" } },
     },
+    // The store resolves the dataset's pixel size; these tests only vary the
+    // collection value, so mirror it here.
+    get scales() {
+      return this.configuration?.scales ?? {};
+    },
+    // Each saved snapshot's view at its own pixel size: 0.1 µm per
+    // character of its id, so tests can tell views apart.
+    resolveScalesForViews: vi.fn(
+      async ({ datasetViews }: { datasetViews: { id: string }[] }) =>
+        new Map(
+          datasetViews.map(({ id }) => [
+            id,
+            { pixelSize: { value: id.length / 10, unit: "µm" } },
+          ]),
+        ),
+    ),
     dataset: {
       id: "dataset1",
       name: "Test Dataset",
@@ -535,17 +552,17 @@ describe("Snapshots.vue", () => {
       expect(items[3]).toEqual({ text: "RFP", value: 2 });
     });
 
-    it("computes configurationPixelSize from store", () => {
-      const ps = (wrapper.vm as any).configurationPixelSize;
+    it("computes datasetPixelSize from store", () => {
+      const ps = (wrapper.vm as any).datasetPixelSize;
       expect(ps.length).toBe(0.5);
       expect(ps.unit).toBe("µm");
     });
 
-    it("configurationPixelSize defaults to 1px when no scale", () => {
+    it("datasetPixelSize defaults to 1px when no scale", () => {
       (store as any).configuration = { scales: {}, snapshots: [], layers: [] };
       // Force recompute
       const w = mountComponent();
-      const ps = (w.vm as any).configurationPixelSize;
+      const ps = (w.vm as any).datasetPixelSize;
       expect(ps.length).toBe(1.0);
       expect(ps.unit).toBe(TScalebarUnit.PX);
 
@@ -558,7 +575,7 @@ describe("Snapshots.vue", () => {
       };
     });
 
-    it("configurationPixelSize defaults to 1px for a stored null or 1 m placeholder", () => {
+    it("datasetPixelSize defaults to 1px for a stored null or 1 m placeholder", () => {
       for (const pixelSize of [
         { value: null, unit: "mm" },
         { value: 1, unit: "m" },
@@ -568,7 +585,7 @@ describe("Snapshots.vue", () => {
           snapshots: [],
           layers: [],
         };
-        const ps = (mountComponent().vm as any).configurationPixelSize;
+        const ps = (mountComponent().vm as any).datasetPixelSize;
         expect(ps).toEqual({ length: 1.0, unit: TScalebarUnit.PX });
       }
       (store as any).configuration = {
@@ -579,14 +596,14 @@ describe("Snapshots.vue", () => {
       };
     });
 
-    it("configurationPixelSize defaults to 1px when scale value is 0", () => {
+    it("datasetPixelSize defaults to 1px when scale value is 0", () => {
       (store as any).configuration = {
         scales: { pixelSize: { value: 0, unit: "µm" } },
         snapshots: [],
         layers: [],
       };
       const w = mountComponent();
-      const ps = (w.vm as any).configurationPixelSize;
+      const ps = (w.vm as any).datasetPixelSize;
       expect(ps.length).toBe(1.0);
       expect(ps.unit).toBe(TScalebarUnit.PX);
 
@@ -598,7 +615,7 @@ describe("Snapshots.vue", () => {
       };
     });
 
-    it("computes pixelSize using configurationPixelSize by default", () => {
+    it("computes pixelSize using datasetPixelSize by default", () => {
       const ps = (wrapper.vm as any).pixelSize;
       expect(ps.length).toBe(0.5);
       expect(ps.unit).toBe("µm");
@@ -742,7 +759,7 @@ describe("Snapshots.vue", () => {
       expect(items).toHaveLength(5);
     });
 
-    it("handlePixelSizeModeChange copies configurationPixelSize to manualPixelSize", () => {
+    it("handlePixelSizeModeChange copies datasetPixelSize to manualPixelSize", () => {
       (wrapper.vm as any).pixelSizeMode = "manual";
       (wrapper.vm as any).handlePixelSizeModeChange();
       expect((wrapper.vm as any).manualPixelSize).toEqual({
@@ -868,6 +885,7 @@ describe("Snapshots.vue", () => {
 
     afterEach(() => {
       (store as any).configuration = {
+        id: "config1",
         name: "Test Config",
         snapshots: [],
         layers: [],
@@ -1829,6 +1847,55 @@ describe("Snapshots.vue", () => {
       canvasSpy.mockRestore();
     });
 
+    it("sizes each saved snapshot's scale bar with its own view's pixel size", async () => {
+      // Snapshots of two datasets of one collection, calibrated differently,
+      // and a second view of the first dataset with its own override.
+      const views: Record<string, { id: string; datasetId: string }> = {
+        view1: { id: "view1", datasetId: "dataset1" },
+        view22: { id: "view22", datasetId: "dataset22" },
+        view333: { id: "view333", datasetId: "dataset1" },
+      };
+      (store.api.getDatasetView as any).mockImplementation(
+        async (viewId: string) => views[viewId],
+      );
+      const saved = (name: string, datasetViewId: string) => ({
+        name,
+        datasetViewId,
+        xy: 0,
+        z: 0,
+        time: 0,
+        layers: store.layers,
+        screenshot: { bbox: { left: 0, top: 0, right: 100, bottom: 100 } },
+      });
+      const vm = wrapper.vm as any;
+      vm.addScalebar = true;
+      // Stop at the first image fetch: the scale bars are sized by then.
+      (store.api.getSnapshotImage as any).mockRejectedValueOnce(
+        new Error("stop"),
+      );
+      await vm.downloadImagesForSetOfSnapshots([
+        saved("a", "view1"),
+        saved("b", "view22"),
+        saved("c", "view333"),
+        saved("d", "view1"),
+      ]);
+      // The exact view each snapshot was taken in, each once: not the
+      // dataset, whose other view may have another pixel size.
+      expect(store.resolveScalesForViews).toHaveBeenCalledWith({
+        configurationId: "config1",
+        datasetViews: [views.view1, views.view22, views.view333],
+      });
+      // A bar sized from each dataset's pixel size, not the open one's.
+      const bbox = { left: 0, top: 0, right: 1000, bottom: 100 };
+      const fine = vm.buildScalebarSpec(bbox, { length: 0.325, unit: "µm" });
+      const coarse = vm.buildScalebarSpec(bbox, { length: 0.65, unit: "µm" });
+      // The bar keeps its on-image length and labels the physical one.
+      expect(fine.label).not.toBe(coarse.label);
+      (store.api.getDatasetView as any).mockResolvedValue({
+        datasetId: "dataset1",
+      });
+    });
+
     it("does not download a partial saved-snapshot batch when a crop is invalid", async () => {
       const saved = {
         name: "crop",
@@ -2375,6 +2442,7 @@ describe("Snapshots.vue", () => {
       const current = makeDownloadSnapshot("Current", "view1");
       const stale = makeDownloadSnapshot("Stale", "staleView");
       (store as any).configuration = {
+        id: "config1",
         name: "Test Config",
         snapshots: [current],
         layers: [],
@@ -2842,7 +2910,7 @@ describe("Snapshots.vue", () => {
         // Emit update:modelValue as Vuetify 3 does when radio selection changes
         radioGroups[0].vm.$emit("update:modelValue", "manual");
         // If @update:model-value is wired, handlePixelSizeModeChange should fire
-        // which copies configurationPixelSize to manualPixelSize when switching to manual
+        // which copies datasetPixelSize to manualPixelSize when switching to manual
         // The key test is that the event was received (no error, handler was called)
         expect(vm.pixelSizeMode).toBe("manual");
       }
@@ -3038,6 +3106,26 @@ describe("Snapshots.vue", () => {
       // ...but different denominators, so the drawn pixel length differs.
       expect(a.datasetPixelWidth).toBe(1000);
       expect(b.datasetPixelWidth).toBe(2000);
+    });
+
+    it("does not label a px bar in µm on an image of unknown pixel size", () => {
+      const vm = wrapper.vm as any;
+      vm.scalebarMode = "manual";
+      vm.manualScalebarSettings = { length: 10, unit: TScalebarUnit.UM };
+      const bbox = { left: 0, top: 0, right: 1000, bottom: 1000 };
+      // A calibrated snapshot keeps the manual 10 µm bar...
+      const calibrated = vm.buildScalebarSpec(bbox, {
+        length: 0.5,
+        unit: TScalebarUnit.UM,
+      });
+      expect(calibrated.label).toBe("10µm");
+      expect(calibrated.lengthInDatasetPixels).toBeCloseTo(20);
+      // ...an uncalibrated one in the same download falls back to px.
+      const uncalibrated = vm.buildScalebarSpec(bbox, {
+        length: 1,
+        unit: TScalebarUnit.PX,
+      });
+      expect(uncalibrated.label).toMatch(/px$/);
     });
   });
   // =========================================================================

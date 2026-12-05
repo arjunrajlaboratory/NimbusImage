@@ -58,6 +58,7 @@ vi.mock("@/store", () => ({
     saveContrastInConfiguration: vi.fn(),
     saveScaleInConfiguration: vi.fn(),
     saveScalesInConfiguration: vi.fn(),
+    saveCollectionPixelSize: vi.fn(),
     scales: {
       pixelSize: { value: 1, unit: "µm" },
       zStep: { value: 1, unit: "µm" },
@@ -1776,6 +1777,7 @@ describe("surfaces backend sync failures (#1239)", () => {
     mockMain.setLayerMode = vi.fn(async () => undefined);
     mockMain.saveScaleInConfiguration = vi.fn(async () => undefined);
     mockMain.saveScalesInConfiguration = vi.fn(async () => undefined);
+    mockMain.saveCollectionPixelSize = vi.fn(async () => undefined);
     mockMain.addToolToConfiguration = vi.fn(async () => undefined);
     mockMain.configuration = { id: "conf1", name: "Collection", layers: [] };
     mockProperties.workerImageList = {
@@ -1859,7 +1861,7 @@ describe("surfaces backend sync failures (#1239)", () => {
   });
 
   it("set_scale reports a failed sync instead of success", async () => {
-    mockMain.saveScalesInConfiguration = vi.fn(async () => {
+    mockMain.saveCollectionPixelSize = vi.fn(async () => {
       throw new Error("Write access denied");
     });
     await expect(
@@ -1962,16 +1964,29 @@ describe("set_scale", () => {
       },
       context,
     );
-    // One backend write for all requested fields, not one per field
-    // (Codex P2 on PR #1262).
-    expect(mockMain.saveScalesInConfiguration).toHaveBeenCalledTimes(1);
-    expect(mockMain.saveScalesInConfiguration).toHaveBeenCalledWith({
-      scales: {
-        pixelSize: { value: 0.65, unit: "µm" },
-        zStep: { value: 2, unit: "µm" },
-      },
+    // One call for all requested fields, not one per field (Codex P2 on PR
+    // #1262), through the action that makes a pixel size take effect on a
+    // calibrated file.
+    expect(mockMain.saveCollectionPixelSize).toHaveBeenCalledTimes(1);
+    expect(mockMain.saveCollectionPixelSize).toHaveBeenCalledWith({
+      pixelSize: { value: 0.65, unit: "µm" },
+      otherScales: { zStep: { value: 2, unit: "µm" } },
       throwOnError: true,
     });
+    expect(mockMain.saveScalesInConfiguration).not.toHaveBeenCalled();
+  });
+
+  it("sets a z-step alone without touching the pixel size", async () => {
+    await executeAgentTool(
+      "set_scale",
+      { zStep: { value: 2, unit: "µm" } },
+      context,
+    );
+    expect(mockMain.saveScalesInConfiguration).toHaveBeenCalledWith({
+      scales: { zStep: { value: 2, unit: "µm" } },
+      throwOnError: true,
+    });
+    expect(mockMain.saveCollectionPixelSize).not.toHaveBeenCalled();
   });
 
   it("rejects a non-positive value", async () => {
@@ -2017,6 +2032,7 @@ describe("set_scale", () => {
       ),
     ).rejects.toBeInstanceOf(ToolExecutionError);
     expect(mockMain.saveScalesInConfiguration).not.toHaveBeenCalled();
+    expect(mockMain.saveCollectionPixelSize).not.toHaveBeenCalled();
     expect(mockMain.saveScaleInConfiguration).not.toHaveBeenCalled();
   });
 

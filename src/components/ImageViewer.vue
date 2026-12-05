@@ -4,6 +4,25 @@
     v-mousetrap="mousetrapAnnotations"
     :style="{ '--scale-bar-color': scalebarColor }"
   >
+    <!-- The pixel-size warning beside the scale bar. Its element is a GeoJS
+         DOM widget on the first map's UI layer (where the scale bar lives),
+         so it follows the bar in every layout; Vue fills it here. -->
+    <teleport v-if="scaleWarningElement" :to="scaleWarningElement">
+      <v-tooltip location="top" max-width="360">
+        <template #activator="{ props: tooltipProps }">
+          <v-icon
+            v-bind="tooltipProps"
+            class="scale-bar-warning-icon"
+            color="warning"
+            size="20"
+            aria-label="Pixel size warning; open scale settings"
+            >mdi-alert</v-icon
+          >
+        </template>
+        <div>{{ pixelSizeWarning }}</div>
+        <div class="mt-1 font-weight-bold">Click to open scale settings.</div>
+      </v-tooltip>
+    </teleport>
     <render-coverage-indicator />
     <v-dialog v-model="scaleDialog">
       <v-card>
@@ -302,6 +321,10 @@ import RenderCoverageIndicator from "@/components/RenderCoverageIndicator.vue";
 import LayerInfoGrid from "./LayerInfoGrid.vue";
 import { ITileHistogram } from "@/store/images";
 import { convertLength } from "@/utils/conversion";
+import {
+  describePixelSizeConflict,
+  isUnresolvedPixelSizeConflict,
+} from "@/utils/scales";
 import { IHotkey } from "@/utils/v-mousetrap";
 import { useCommand } from "@/commands/registry";
 import { deleteSelectedObjects } from "@/utils/deleteSelectedObjects";
@@ -434,6 +457,13 @@ const selectedAnnotationCount = computed(
 const unrollH = ref(1);
 const mapSynchronizationCallbacks = ref(new Map<IGeoJSMap, () => void>());
 let scaleWidget: IGeoJSScaleWidget | null = null;
+let scaleWarningWidget: IGeoJSDomWidget | null = null;
+// The warning widget's element, for the template's teleport.
+const scaleWarningElement = shallowRef<HTMLElement | null>(null);
+// Room the warning icon takes to the right of the scale bar.
+const SCALE_BAR_RIGHT = 10;
+const SCALE_BAR_RIGHT_WITH_WARNING = 38;
+let scaleWidgetRight = SCALE_BAR_RIGHT;
 let scalePixelWidget: IGeoJSScaleWidget | null = null;
 const showSamToolHelpAlert = ref(false);
 const samToolActive = computed(
@@ -846,6 +876,16 @@ const height = computed(() => (store.dataset ? store.dataset.height : 1));
 const compositionMode = computed(() => store.compositionMode);
 const backgroundColor = computed(() => store.backgroundColor);
 const pixelSize = computed(() => store.scales.pixelSize);
+// Why the scale bar's pixel size may be wrong for this image, or null: a
+// collection pixel size from before the choice existed that disagrees with
+// the file. A collection set to override every image, or a personal
+// override, was chosen on purpose, so it gets no warning (Scale settings
+// still explain it).
+const pixelSizeWarning = computed(() =>
+  isUnresolvedPixelSizeConflict(store.pixelSizeResolution)
+    ? describePixelSizeConflict(store.pixelSizeResolution)
+    : null,
+);
 const showScalebar = computed(() => store.showScalebar);
 const showPixelScalebar = computed(() => store.showPixelScalebar);
 const scalebarColor = computed(() => store.scalebarColor);
@@ -1363,22 +1403,29 @@ function updateScaleWidget() {
     pixelSizeScale.unit,
     "m",
   );
+  const showWarning =
+    showScalebar.value && pixelSizeM > 0 && !!pixelSizeWarning.value;
+  const right = showWarning ? SCALE_BAR_RIGHT_WITH_WARNING : SCALE_BAR_RIGHT;
   const oldWidgetLayer = scaleWidget?.layer();
   if (
     scaleWidget &&
-    (scaleWidget.options("scale") !== pixelSizeM || !showScalebar.value)
+    (scaleWidget.options("scale") !== pixelSizeM ||
+      scaleWidgetRight !== right ||
+      !showScalebar.value)
   ) {
     if (oldWidgetLayer && oldWidgetLayer === uiLayer) {
       oldWidgetLayer.deleteWidget(scaleWidget);
     }
     scaleWidget = null;
   }
+  updateScaleWarningWidget(uiLayer, showWarning);
   if (!scaleWidget && showScalebar.value && pixelSizeM > 0) {
+    scaleWidgetRight = right;
     scaleWidget = uiLayer.createWidget("scale", {
       scale: pixelSizeM,
       strokeWidth: 5,
       tickLength: 2.5,
-      position: { bottom: 20, right: 10 },
+      position: { bottom: 20, right },
     });
     const svgElement = scaleWidget.canvas();
     svgElement.classList.add("scale-widget");
@@ -1387,6 +1434,34 @@ function updateScaleWidget() {
       event.stopPropagation();
       scaleDialog.value = true;
     };
+  }
+}
+
+function updateScaleWarningWidget(uiLayer: IGeoJSUiLayer, show: boolean) {
+  if (scaleWarningWidget && (!show || scaleWarningWidget.layer() !== uiLayer)) {
+    // A widget on another layer belongs to a map that was reset: its layer's
+    // exit already deleted it, and deleting it again throws (its canvas is
+    // gone). Only delete one that is still on the live layer.
+    if (scaleWarningWidget.layer() === uiLayer) {
+      uiLayer.deleteWidget(scaleWarningWidget);
+    }
+    scaleWarningWidget = null;
+    scaleWarningElement.value = null;
+  }
+  if (!scaleWarningWidget && show) {
+    scaleWarningWidget = uiLayer.createWidget("dom", {
+      el: "button",
+      position: { bottom: 18, right: SCALE_BAR_RIGHT },
+    });
+    const element = scaleWarningWidget.canvas() as HTMLButtonElement;
+    element.type = "button";
+    element.classList.add("scale-bar-warning");
+    element.onclick = (event: MouseEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+      scaleDialog.value = true;
+    };
+    scaleWarningElement.value = element;
   }
 }
 
@@ -2413,7 +2488,7 @@ watch(mapLayerList, () => {
   });
 });
 
-watch([showScalebar, pixelSize], updateScaleWidget);
+watch([showScalebar, pixelSize, pixelSizeWarning], updateScaleWidget);
 
 watch([showPixelScalebar, pixelSize], updateScalePixelWidget);
 
@@ -2650,6 +2725,8 @@ defineExpose({
   resetMapsOnDraw,
   isViewLocked,
   scaleDialog,
+  pixelSizeWarning,
+  scaleWarningElement,
   defaultActions,
   tileWidth,
   tileHeight,
@@ -2722,6 +2799,15 @@ defineExpose({
 
 .scale-widget:hover {
   cursor: pointer;
+}
+
+.scale-bar-warning {
+  appearance: none;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  cursor: pointer;
+  line-height: 0;
 }
 
 /* Frame labels on the unrolled grid. GeoJS positions the element at its cell's

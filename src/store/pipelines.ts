@@ -1,3 +1,4 @@
+import { requireDatasetScales } from "@/utils/scales";
 import {
   getModule,
   Action,
@@ -40,6 +41,7 @@ import {
   MessageType,
   ProgressType,
   TPipelineStep,
+  IScales,
 } from "./model";
 
 // Minimal template used for the transient tools the runner builds. The compute
@@ -473,6 +475,7 @@ export class Pipelines extends VuexModule {
     linkedPropertiesChecked,
     resolvedSteps,
     configurationId,
+    scales,
   }: {
     pipeline: IPipeline;
     datasetId?: string;
@@ -505,6 +508,9 @@ export class Pipelines extends VuexModule {
     // Set by runPipelineBatch: the configuration the batch started on, so a
     // child that starts after a switch fails instead of running against it.
     configurationId?: string;
+    // Set by runPipelineBatch, which resolves every dataset's scales in one
+    // request; otherwise resolved here for the target dataset.
+    scales?: IScales;
   }): Promise<IPipelineRunResult> {
     const emptyResult: IPipelineRunResult = {
       succeeded: 0,
@@ -577,8 +583,20 @@ export class Pipelines extends VuexModule {
     // all its datasets. Stored data this can't make sense of fails the run
     // here rather than leaving the lock held.
     let runSteps: TPipelineStep[];
+    // The target dataset's own scales: one collection holds datasets of
+    // different pixel sizes, so the open dataset's are right for it alone.
+    let runScales: IScales;
     try {
       runSteps = resolvedSteps ?? this.stepsAsRun(pipeline);
+      runScales =
+        scales ??
+        requireDatasetScales(
+          await main.resolveScalesForDatasets({
+            configurationId: runConfigurationId,
+            datasetIds: [targetDatasetId],
+          }),
+          targetDatasetId,
+        );
     } catch (error) {
       logError(`Pipeline "${pipeline.name}" could not be prepared:`, error);
       if (!skipRunningState) {
@@ -684,6 +702,7 @@ export class Pipelines extends VuexModule {
             submitted = await annotations.submitAnnotationWorkerJob({
               tool: buildTransientTool(runValues),
               datasetId: targetDatasetId,
+              scales: runScales,
               eventCallback,
               errorCallback,
             });
@@ -702,6 +721,7 @@ export class Pipelines extends VuexModule {
             submitted = await properties.submitPropertyJob({
               property: linkedProperty,
               datasetId: targetDatasetId,
+              scales: runScales,
               eventCallback,
               errorCallback,
             });
@@ -740,6 +760,7 @@ export class Pipelines extends VuexModule {
               submitted = await properties.submitPropertyJob({
                 property,
                 datasetId: targetDatasetId,
+                scales: runScales,
                 eventCallback,
                 errorCallback,
               });
@@ -1073,6 +1094,32 @@ export class Pipelines extends VuexModule {
       // linked tool changes mid-batch (and auto-wired property steps don't
       // drift from their materialized property part-way through).
       const resolvedSteps = this.stepsAsRun(pipeline);
+      // Every dataset's own scales, in one request (see runPipeline). When
+      // they cannot be read, no dataset runs with a size never checked.
+      let scalesByDataset: Map<string, IScales>;
+      try {
+        scalesByDataset = await main.resolveScalesForDatasets({
+          configurationId,
+          datasetIds,
+          datasetViews,
+        });
+      } catch (error) {
+        logError(
+          `Batch pipeline "${pipeline.name}" could not read the datasets' ` +
+            "pixel sizes:",
+          error,
+        );
+        const summary = { succeeded: 0, failed: total, canceled: 0 };
+        onBatchProgress?.({
+          total,
+          completed: 0,
+          failed: total,
+          canceled: 0,
+          currentDatasetName: "Could not read the datasets' pixel sizes",
+        });
+        onComplete?.(summary);
+        return summary;
+      }
       for (const datasetId of datasetIds) {
         if (isCanceled) {
           canceled++;
@@ -1120,6 +1167,26 @@ export class Pipelines extends VuexModule {
           currentDatasetName: datasetNames[datasetId],
         });
 
+        // Its image file could not be read: the batch answer already says
+        // so, and running would only ask the server again.
+        let datasetScales: IScales;
+        try {
+          datasetScales = requireDatasetScales(scalesByDataset, datasetId);
+        } catch (error) {
+          logError(
+            `Batch pipeline "${pipeline.name}" skipped ` +
+              `${datasetNames[datasetId] ?? datasetId}:`,
+            error,
+          );
+          failed++;
+          progress.update({
+            id: batchProgressId,
+            progress: completed + failed + canceled,
+            total,
+          });
+          continue;
+        }
+
         const result = await this.runPipeline({
           pipeline,
           datasetId,
@@ -1129,6 +1196,7 @@ export class Pipelines extends VuexModule {
           linkedPropertiesChecked,
           resolvedSteps,
           configurationId: batchConfigurationId,
+          scales: datasetScales,
           onCancel: (c) => {
             innerCancel = c;
           },

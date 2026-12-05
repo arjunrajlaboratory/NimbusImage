@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   createNotification: vi.fn(),
   updateHistograms: vi.fn(),
   findDatasetViews: vi.fn(),
+  resolveScalesForDatasets: vi.fn(),
   batchResources: vi.fn(),
   updateProgress: vi.fn(),
   // The dataset the viewer shows or is loading (see shownDatasetId)
@@ -35,6 +36,8 @@ vi.mock("@/store/index", () => ({
       batchResources: (...args: any[]) => mocks.batchResources(...args),
       cancelJob: vi.fn(),
     },
+    resolveScalesForDatasets: (...args: any[]) =>
+      mocks.resolveScalesForDatasets(...args),
   },
 }));
 
@@ -78,6 +81,7 @@ vi.mock("@/utils/log", () => ({
 vi.mock("geojs", () => ({ default: { util: {} } }));
 
 import properties from "@/store/properties";
+import main from "@/store/index";
 import { resetBatchRuns } from "@/store/batchRuns";
 import type { IAnnotationProperty, IErrorInfoList } from "@/store/model";
 
@@ -365,6 +369,29 @@ describe("property compute lifecycle", () => {
     expect(mocks.computeProperties).not.toHaveBeenCalled();
   });
 
+  it("submits with the pixel size of the dataset it was started on", async () => {
+    const store = main as any;
+    const scalesA = { pixelSize: { value: 0.00065, unit: "mm" } };
+    store.scales = scalesA;
+    // The user switches datasets while the run is being set up.
+    mocks.createProgress.mockImplementation(async () => {
+      store.dataset = { id: "dataset-2" };
+      store.scales = { pixelSize: { value: 0.000325, unit: "mm" } };
+      return "progress-1";
+    });
+    try {
+      await properties.computeProperties([property]);
+      expect(mocks.computeProperties).toHaveBeenCalledWith(
+        "dataset-1",
+        [property],
+        scalesA,
+      );
+    } finally {
+      store.dataset = { id: "dataset-1" };
+      store.scales = {};
+    }
+  });
+
   it("submits at most 100 properties so the client matches the server limit", async () => {
     const requested = Array.from({ length: 101 }, (_, index) => ({
       ...property,
@@ -383,6 +410,82 @@ describe("property compute lifecycle", () => {
   });
 });
 
+describe("computePropertyBatch", () => {
+  // Two datasets of one collection at different pixel sizes.
+  const views = [
+    { datasetId: "coarse", configurationId: "c" },
+    { datasetId: "fine", configurationId: "c" },
+  ];
+  const scalesOf = (datasetId: string) => ({
+    pixelSize: { value: datasetId === "coarse" ? 0.65 : 0.325, unit: "µm" },
+  });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    properties.resetPropertyState();
+    mocks.createProgress.mockResolvedValue("progress");
+    mocks.batchResources.mockResolvedValue({ folder: {} });
+    mocks.findDatasetViews.mockResolvedValue(views);
+    mocks.resolveScalesForDatasets.mockImplementation(
+      async ({ datasetIds }: { datasetIds: string[] }) =>
+        new Map(datasetIds.map((id) => [id, scalesOf(id)])),
+    );
+    mocks.computeProperty.mockResolvedValue({ data: [{ _id: "job" }] });
+    mocks.addJob.mockResolvedValue(true);
+  });
+
+  function runBatch() {
+    const onComplete = vi.fn();
+    return properties
+      .computePropertyBatch({
+        property,
+        configurationId: "c",
+        onBatchProgress: vi.fn(),
+        onCancel: vi.fn(),
+        onComplete,
+      })
+      .then(() => onComplete);
+  }
+
+  it("computes each dataset with its own pixel size", async () => {
+    await runBatch();
+    expect(mocks.resolveScalesForDatasets).toHaveBeenCalledTimes(1);
+    expect(
+      mocks.computeProperty.mock.calls.map((call) => [call[1], call[3]]),
+    ).toEqual([
+      ["coarse", scalesOf("coarse")],
+      ["fine", scalesOf("fine")],
+    ]);
+  });
+
+  it("fails only the dataset whose image file could not be read", async () => {
+    // resolveScalesForDatasets leaves an unreadable dataset out.
+    mocks.resolveScalesForDatasets.mockResolvedValue(
+      new Map([["fine", scalesOf("fine")]]),
+    );
+    const onComplete = await runBatch();
+    expect(mocks.computeProperty.mock.calls.map((call) => call[1])).toEqual([
+      "fine",
+    ]);
+    expect(onComplete).toHaveBeenCalledWith({
+      succeeded: 1,
+      failed: 1,
+      canceled: 0,
+    });
+  });
+
+  it("submits nothing when the datasets' pixel sizes cannot be read", async () => {
+    mocks.resolveScalesForDatasets.mockRejectedValue(new Error("offline"));
+    const onComplete = await runBatch();
+    expect(mocks.computeProperty).not.toHaveBeenCalled();
+    expect(onComplete).toHaveBeenCalledWith({
+      succeeded: 0,
+      failed: 2,
+      canceled: 0,
+    });
+  });
+});
+
 describe("property batch compute lifecycle", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -397,6 +500,10 @@ describe("property batch compute lifecycle", () => {
       { datasetId: "ds-b" },
     ]);
     mocks.batchResources.mockResolvedValue({ folder: {} });
+    mocks.resolveScalesForDatasets.mockImplementation(
+      async ({ datasetIds }: { datasetIds: string[] }) =>
+        new Map(datasetIds.map((id) => [id, {}])),
+    );
   });
 
   function runBatch(onComplete = vi.fn()) {

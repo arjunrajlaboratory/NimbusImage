@@ -100,7 +100,7 @@ Following numpy convention: `ds.shape` returns `(rows, cols)` = `(height, width)
 
 ## Pixel size can be None
 
-`ds.pixel_size` is what the app uses (view scales over configuration scales, then the file's calibration). It is `None` when the size is unknown, so check before converting: `ps = ds.pixel_size; um = ps.to('um').value if ps else None`.
+`ds.pixel_size` is what the app uses: the caller's view override, else the file's own calibration, else the configuration's pixel size (which wins over the file only when the configuration's `pixelSizePolicy` is `"collection"`). One collection can hold images with different pixel sizes, so never take a dataset's size from `ds.collections.scales`; pass `ds.scales` to workers. It is `None` when the size is unknown, so check before converting: `ps = ds.pixel_size; um = ps.to('um').value if ps else None`.
 
 ## Job status 3 is SUCCESS
 

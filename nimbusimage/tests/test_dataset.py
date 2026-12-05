@@ -51,7 +51,7 @@ class TestDatasetMetadata:
         """Xenium-style: the calibration lives only in the configuration,
         which wins over the file, as in the app."""
         mock_gc.get.side_effect = _fake_server(
-            {**sample_tiles_metadata, "mm_x": None},
+            {**sample_tiles_metadata, "mm_x": None, "mm_y": None},
             own_views=[{"_id": "v1", "configurationId": "c1"}],
             configuration_scales={
                 "pixelSize": {"value": 0.2125, "unit": "µm"},
@@ -59,6 +59,92 @@ class TestDatasetMetadata:
         )
         ps = Dataset(mock_gc, "folder_123").pixel_size
         assert (ps.value, ps.unit) == (0.2125, "um")
+
+    @pytest.mark.parametrize("policy", [None, "calibration"])
+    def test_file_calibration_wins_over_a_different_collection_size(
+        self, mock_gc, sample_tiles_metadata, policy,
+    ):
+        """A collection can hold images of different pixel sizes (Cat's
+        0.325 and 0.65 µm ND2s): its one value must not replace a
+        calibrated file's own."""
+        mock_gc.get.side_effect = _fake_server(
+            {**sample_tiles_metadata, "mm_x": 0.00065, "mm_y": 0.00065},
+            own_views=[{"_id": "v1", "configurationId": "c1"}],
+            configuration_scales={
+                "pixelSize": {"value": 0.325, "unit": "µm"},
+            },
+            pixel_size_policy=policy,
+        )
+        ds = Dataset(mock_gc, "folder_123")
+        assert ds.pixel_size.to("um").value == pytest.approx(0.65)
+        assert ds.scales["pixelSize"] == {
+            "value": pytest.approx(0.00065), "unit": "mm",
+        }
+
+    def test_collection_policy_overrides_file_calibration(
+        self, mock_gc, sample_tiles_metadata,
+    ):
+        mock_gc.get.side_effect = _fake_server(
+            {**sample_tiles_metadata, "mm_x": 0.00065, "mm_y": 0.00065},
+            own_views=[{"_id": "v1", "configurationId": "c1"}],
+            configuration_scales={
+                "pixelSize": {"value": 0.325, "unit": "µm"},
+            },
+            pixel_size_policy="collection",
+        )
+        ds = Dataset(mock_gc, "folder_123")
+        assert ds.pixel_size.to("um").value == pytest.approx(0.325)
+        assert ds.scales["pixelSize"] == {"value": 0.325, "unit": "µm"}
+
+    @pytest.mark.parametrize("override", ["view", "collection"])
+    def test_pixel_size_does_not_open_the_image_when_a_setting_wins(
+        self, mock_gc, sample_tiles_metadata, override,
+    ):
+        """A view override, or a collection set to override every image,
+        decides the size whatever the file says: a missing image must not
+        make pixel_size fail."""
+        import girder_client
+
+        server = _fake_server(
+            sample_tiles_metadata,
+            own_views=[{
+                "_id": "v1", "configurationId": "c1",
+                "scales": (
+                    {"pixelSize": {"value": 0.5, "unit": "µm"}}
+                    if override == "view" else {}
+                ),
+            }],
+            configuration_scales={
+                "pixelSize": {"value": 0.5, "unit": "µm"},
+            },
+            pixel_size_policy=(
+                "collection" if override == "collection" else None
+            ),
+        )
+
+        def get(path, parameters=None, **kwargs):
+            if path == "item" or path.endswith("/tiles"):
+                raise girder_client.HttpError(404, "gone", path, "GET")
+            return server(path, parameters, **kwargs)
+
+        mock_gc.get.side_effect = get
+        ps = Dataset(mock_gc, "folder_123").pixel_size
+        assert (ps.value, ps.unit) == (0.5, "um")
+
+    def test_scales_report_unknown_pixel_size_as_the_app_does(
+        self, mock_gc, sample_tiles_metadata,
+    ):
+        mock_gc.get.side_effect = _fake_server(
+            {**sample_tiles_metadata, "mm_x": None, "mm_y": None},
+            own_views=[{"_id": "v1", "configurationId": "c1"}],
+            configuration_scales={
+                "pixelSize": {"value": 1, "unit": "m"},
+                "zStep": {"value": 2, "unit": "µm"},
+            },
+        )
+        scales = Dataset(mock_gc, "folder_123").scales
+        assert scales["pixelSize"] == {"value": 0, "unit": "mm"}
+        assert scales["zStep"] == {"value": 2, "unit": "µm"}
 
     def test_pixel_size_view_scales_override_configuration(
         self, mock_gc, sample_tiles_metadata,
@@ -81,7 +167,7 @@ class TestDatasetMetadata:
         """Not a made-up 1 µm: the app's 1 m placeholder and a missing
         mm_x both mean the size is unknown."""
         mock_gc.get.side_effect = _fake_server(
-            {**sample_tiles_metadata, "mm_x": None},
+            {**sample_tiles_metadata, "mm_x": None, "mm_y": None},
             own_views=[{"_id": "v1", "configurationId": "c1"}],
             configuration_scales={"pixelSize": {"value": 1, "unit": "m"}},
         )
@@ -479,6 +565,38 @@ class TestDatasetScalesAndCaches:
         ps = Dataset(mock_gc, "folder_123").pixel_size
         assert ps.unit == "mm"
 
+    def test_unreadable_configuration_keeps_the_view_override(
+        self, mock_gc, sample_tiles_metadata,
+    ):
+        """The caller's own view is readable even when its configuration
+        is not: its override still wins, and Dataset.scales falls back to
+        the view's scales instead of raising."""
+        import girder_client
+
+        server = _fake_server(
+            sample_tiles_metadata,
+            own_views=[{
+                "_id": "v1", "configurationId": "c1",
+                "scales": {
+                    "pixelSize": {"value": 0.5, "unit": "µm"},
+                    "zStep": {"value": 3, "unit": "µm"},
+                },
+            }],
+        )
+
+        def get(path, parameters=None, **kwargs):
+            if path.startswith("upenn_collection/"):
+                raise girder_client.HttpError(404, "gone", path, "GET")
+            return server(path, parameters, **kwargs)
+
+        mock_gc.get.side_effect = get
+        ds = Dataset(mock_gc, "folder_123")
+        assert ds.pixel_size.to("um").value == pytest.approx(0.5)
+        assert ds.scales == {
+            "pixelSize": {"value": 0.5, "unit": "µm"},
+            "zStep": {"value": 3, "unit": "µm"},
+        }
+
     def test_server_errors_reading_scales_propagate(
         self, mock_gc, sample_tiles_metadata,
     ):
@@ -537,6 +655,7 @@ class TestDatasetViewUrls:
 
 def _fake_server(
     tiles, own_views=(), other_views=(), configuration_scales=None,
+    pixel_size_policy=None,
 ):
     """A mock_gc.get side effect that answers by path, for tests that read
     both the image metadata and the caller's view/configuration."""
@@ -546,10 +665,10 @@ def _fake_server(
                 return list(own_views)
             return list(own_views) + list(other_views)
         if path.startswith("upenn_collection/"):
-            return {
-                "_id": path.split("/", 1)[1],
-                "meta": {"scales": configuration_scales or {}},
-            }
+            meta = {"scales": configuration_scales or {}}
+            if pixel_size_policy is not None:
+                meta["pixelSizePolicy"] = pixel_size_policy
+            return {"_id": path.split("/", 1)[1], "meta": meta}
         if path.startswith("folder/"):
             return {"_id": "folder_123", "name": "Test", "meta": {}}
         if path == "item":
