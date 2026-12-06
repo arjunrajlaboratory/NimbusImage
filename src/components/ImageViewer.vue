@@ -290,7 +290,10 @@ import {
   IGeoJSActionRecord,
   TToolState,
 } from "../store/model";
-import setFrameQuad, { ISetQuadStatus } from "@/utils/setFrameQuad";
+import setFrameQuad, {
+  cancelFrameQuad,
+  ISetQuadStatus,
+} from "@/utils/setFrameQuad";
 
 import AnnotationViewer from "@/components/AnnotationViewer.vue";
 import ConnectionActionPanel from "@/components/ConnectionActionPanel.vue";
@@ -1572,6 +1575,10 @@ function updateUnrollLabels() {
   });
 }
 
+function cancelMapImageLayerQuads(mapentry: IMapEntry | undefined) {
+  mapentry?.imageLayers?.forEach((layer) => cancelFrameQuad(layer));
+}
+
 function _setupMap(
   mllidx: number,
   someImage: IImage,
@@ -1613,6 +1620,7 @@ function _setupMap(
   const needReset =
     forceReset || (maps.value[mllidx] && !mapElement.firstChild);
   if (needReset) {
+    cancelMapImageLayerQuads(maps.value[mllidx]);
     maps.value[mllidx]?.map.exit();
   }
 
@@ -1891,7 +1899,9 @@ function _setupTileLayers(
     mapentry.imageLayers.length > mll.length * 2 ||
     (mapentry.baseLayerIndex !== baseLayerIndex && mapentry.imageLayers.length)
   ) {
-    map.deleteLayer(mapentry.imageLayers.pop()!);
+    const removedLayer = mapentry.imageLayers.pop()!;
+    cancelFrameQuad(removedLayer);
+    map.deleteLayer(removedLayer);
   }
   mapentry.baseLayerIndex = baseLayerIndex;
   while (mapentry.imageLayers.length < mll.length * 2) {
@@ -2169,7 +2179,9 @@ function draw() {
 
   const currentMapLayerList = mapLayerList.value;
   while (maps.value.length > currentMapLayerList.length) {
-    maps.value.at(-1)?.map.exit();
+    const removedMap = maps.value.at(-1);
+    cancelMapImageLayerQuads(removedMap);
+    removedMap?.map.exit();
     store.popMap();
   }
   let baseLayerIndex = 0;
@@ -2605,7 +2617,10 @@ onBeforeUnmount(() => {
     resizeObserver = null;
   }
   if (maps.value) {
-    maps.value.forEach((mapentry) => mapentry.map.exit());
+    maps.value.forEach((mapentry) => {
+      cancelMapImageLayerQuads(mapentry);
+      mapentry.map.exit();
+    });
     store.clearMaps();
   }
 });

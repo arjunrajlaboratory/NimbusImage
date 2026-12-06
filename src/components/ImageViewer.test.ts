@@ -249,6 +249,7 @@ vi.mock("geojs", () => ({
 
 vi.mock("@/utils/setFrameQuad", () => ({
   default: vi.fn(),
+  cancelFrameQuad: vi.fn(),
 }));
 
 vi.mock("@/utils/conversion", () => ({
