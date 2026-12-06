@@ -36,64 +36,116 @@ vi.mock("@/pipelines/computePipeline", () => ({
   NoOutput: Symbol("NoOutput"),
 }));
 
-vi.mock("@/utils/annotation", () => ({
-  pointDistance: vi.fn(),
-  getAnnotationStyleFromBaseStyle: vi.fn().mockReturnValue({
-    fillColor: "red",
-    fillOpacity: 0.5,
-    strokeColor: "red",
-    strokeWidth: 2,
-    radius: 5,
-  }),
-  unrollIndexFromImages: vi.fn().mockReturnValue(0),
-  geojsAnnotationFactory: vi.fn(),
-  tagFilterFunction: vi.fn().mockReturnValue(true),
-  ellipseToPolygonCoordinates: vi.fn((coords) => coords),
-  // Faithful copy of the real keep-decision (unit-tested in
-  // annotationStubUtils.test.ts). Importing the real module here pulls in its
-  // heavy transitive graph and OOMs this large test file, so mirror the small
-  // pure logic instead — stub ⇔ no `coordinates` field.
-  drawnFeatureUnchanged: (
-    layerExists: boolean,
-    layerData: any,
-    drawnColor: string | null,
-    drawnIsStub: boolean,
-    drawnGeometryKey: number,
-  ) =>
-    !!layerExists &&
-    !!layerData &&
-    layerData.color === drawnColor &&
-    !("coordinates" in layerData) === drawnIsStub &&
-    // Mirror geometryKeyForRender: hydrated keys off coordinates length, stub
-    // off centroid — enough fidelity for the viewer test's keep-decision.
-    (drawnGeometryKey === undefined ||
-      drawnGeometryKey === (layerData.coordinates?.length ?? -1)),
-  geometryKeyForRender: (data: any) =>
-    "coordinates" in data ? data.coordinates?.length ?? -1 : -1,
-  // Faithful copy of the real predicate (unit-tested in Task 1). Point stubs
-  // use the regular point style (false); polygon/line/rectangle stubs use the
-  // dot style (true).
-  drawnFeatureUsesDotStyle: vi.fn(
-    (isStub: boolean, shape: string) => isStub && shape !== "point",
-  ),
-  getStubStyleFromBaseStyle: vi.fn().mockReturnValue({
-    fillColor: "blue",
-    fillOpacity: 0.3,
-    strokeColor: "blue",
-    strokeWidth: 1,
-    radius: 5,
-  }),
-  // Faithful copy of the real retained-feature skip predicate (unit-tested in
-  // annotationStubUtils.test.ts). Retainable only with a stable (layer,
-  // annotation) identity and not a connection / special feature.
-  shouldRetainFeature: (options: any) =>
-    !!(
-      options.girderId &&
-      options.layerId &&
-      !options.isConnection &&
-      !options.specialAnnotation
+vi.mock("@/utils/annotation", () => {
+  // Faithful copy of the real style-diff helpers (unit-tested in
+  // annotationStubUtils.test.ts).
+  const styleValuesEqual = (a: unknown, b: unknown): boolean => {
+    if (a === b) return true;
+    if (
+      a === null ||
+      b === null ||
+      typeof a !== "object" ||
+      typeof b !== "object"
+    ) {
+      return false;
+    }
+    if (Array.isArray(a) || Array.isArray(b)) {
+      return (
+        Array.isArray(a) &&
+        Array.isArray(b) &&
+        a.length === b.length &&
+        a.every((v, i) => v === b[i])
+      );
+    }
+    const objA = a as Record<string, unknown>;
+    const objB = b as Record<string, unknown>;
+    return (
+      "r" in objA &&
+      "g" in objA &&
+      "b" in objA &&
+      "r" in objB &&
+      "g" in objB &&
+      "b" in objB &&
+      objA.r === objB.r &&
+      objA.g === objB.g &&
+      objA.b === objB.b &&
+      objA.a === objB.a
+    );
+  };
+
+  return {
+    pointDistance: vi.fn(),
+    getAnnotationStyleFromBaseStyle: vi.fn().mockReturnValue({
+      fillColor: "red",
+      fillOpacity: 0.5,
+      strokeColor: "red",
+      strokeWidth: 2,
+      radius: 5,
+    }),
+    unrollIndexFromImages: vi.fn().mockReturnValue(0),
+    geojsAnnotationFactory: vi.fn(),
+    tagFilterFunction: vi.fn().mockReturnValue(true),
+    ellipseToPolygonCoordinates: vi.fn((coords) => coords),
+    // Faithful copy of the real keep-decision (unit-tested in
+    // annotationStubUtils.test.ts). Importing the real module here pulls in its
+    // heavy transitive graph and OOMs this large test file, so mirror the small
+    // pure logic instead — stub ⇔ no `coordinates` field.
+    drawnFeatureUnchanged: (
+      layerExists: boolean,
+      layerData: any,
+      drawnColor: string | null,
+      drawnIsStub: boolean,
+      drawnGeometryKey: number,
+    ) =>
+      !!layerExists &&
+      !!layerData &&
+      layerData.color === drawnColor &&
+      !("coordinates" in layerData) === drawnIsStub &&
+      // Mirror geometryKeyForRender: hydrated keys off coordinates length, stub
+      // off centroid — enough fidelity for the viewer test's keep-decision.
+      (drawnGeometryKey === undefined ||
+        drawnGeometryKey === (layerData.coordinates?.length ?? -1)),
+    geometryKeyForRender: (data: any) =>
+      "coordinates" in data ? data.coordinates?.length ?? -1 : -1,
+    // Faithful copy of the real predicate (unit-tested in Task 1). Point stubs
+    // use the regular point style (false); polygon/line/rectangle stubs use the
+    // dot style (true).
+    drawnFeatureUsesDotStyle: vi.fn(
+      (isStub: boolean, shape: string) => isStub && shape !== "point",
     ),
-}));
+    getStubStyleFromBaseStyle: vi.fn().mockReturnValue({
+      fillColor: "blue",
+      fillOpacity: 0.3,
+      strokeColor: "blue",
+      strokeWidth: 1,
+      radius: 5,
+    }),
+    // Faithful copy of the real retained-feature skip predicate (unit-tested in
+    // annotationStubUtils.test.ts). Retainable only with a stable (layer,
+    // annotation) identity and not a connection / special feature.
+    shouldRetainFeature: (options: any) =>
+      !!(
+        options.girderId &&
+        options.layerId &&
+        !options.isConnection &&
+        !options.specialAnnotation
+      ),
+    styleValuesEqual,
+    styleMatches: (
+      currentStyle: object | undefined | null,
+      nextStyle: object,
+    ) => {
+      if (!currentStyle) return false;
+      const current = currentStyle as Record<string, unknown>;
+      const next = nextStyle as Record<string, unknown>;
+      for (const key in next) {
+        if (!Object.prototype.hasOwnProperty.call(next, key)) continue;
+        if (!styleValuesEqual(current[key], next[key])) return false;
+      }
+      return true;
+    },
+  };
+});
 
 // Real geometry throughout — only `unrollLayoutFor` is wrapped, so a test can
 // count how many layouts a draw builds. It must be ONE per draw: building one
@@ -2443,6 +2495,42 @@ describe("AnnotationViewer", () => {
 
         // Should update the style since isHovered changed
         expect(geoAnn.options).toHaveBeenCalledWith("isHovered", true);
+      });
+
+      it("skips options writes when hover masks a selection change and rendered style is unchanged", () => {
+        const hoverStyle = {
+          fillColor: "red",
+          fillOpacity: 0.5,
+          strokeColor: "red",
+          strokeWidth: 2,
+          radius: 5,
+        };
+        const geoAnn = mockGeoJSAnnotation("point");
+        geoAnn.options({
+          girderId: "a1",
+          layerId: "l1",
+          isHovered: true,
+          isSelected: false,
+          style: { ...hoverStyle },
+          customColor: null,
+          isStub: false,
+          annotationShape: "point",
+        });
+
+        mockedAnnotationStore.hoveredAnnotationId = "a1";
+        (mockedAnnotationStore.isAnnotationSelected as any).mockReturnValue(
+          true,
+        );
+        wrapper = mountComponent();
+        geoAnn.options.mockClear();
+
+        const drawnMap = new Map([["a1", [geoAnn]]]);
+        (wrapper.vm as any).drawNewAnnotations(drawnMap);
+
+        const writes = geoAnn.options.mock.calls.filter(
+          (call: any[]) => call.length > 1,
+        );
+        expect(writes).toHaveLength(0);
       });
     });
 
@@ -7534,12 +7622,296 @@ describe("AnnotationViewer", () => {
     describe("onRestyleNeeded", () => {
       it("calls restyleAnnotations", () => {
         wrapper = mountComponent();
+        const aLayer = (wrapper.vm as any).annotationLayer;
+        const feature = mockGeoJSAnnotation("point");
+        feature.options({
+          girderId: "a1",
+          layerId: "l1",
+          style: { fillColor: "stale" },
+          customColor: null,
+          isStub: false,
+          annotationShape: "point",
+        });
+        aLayer.addAnnotation(feature);
         // In Vue 3 <script setup>, can't spy on closure functions.
         // Verify restyleAnnotations runs by checking annotationLayer.draw was called.
-        const drawSpy = (wrapper.vm as any).annotationLayer.draw;
+        const drawSpy = aLayer.draw;
         drawSpy.mockClear();
         (wrapper.vm as any).onRestyleNeeded();
         expect(drawSpy).toHaveBeenCalled();
+      });
+    });
+
+    describe("restyleAnnotations diffing", () => {
+      it("skips options('style', ...) and draw() when all features already match their style (including RGB objects)", () => {
+        const layer = makeLayer({ id: "l1", channel: 0, color: "#ff0000" });
+        mockedStore.layers = [layer];
+        (getAnnotationStyleFromBaseStyle as any).mockImplementation(
+          (
+            _base: any,
+            color: string,
+            isHovered: boolean,
+            isSelected: boolean,
+          ) => ({
+            stroke: true,
+            strokeColor: isHovered
+              ? { r: 1, g: 0.9, b: 0.9 }
+              : { r: 0.75, g: 0, b: 0 },
+            strokeWidth: isHovered ? 5 : isSelected ? 6 : 4,
+            fillColor: color ?? "white",
+            fillOpacity: isHovered ? 0 : 0.5,
+          }),
+        );
+
+        wrapper = mountComponent({ lowestLayer: 0, layerCount: 1 });
+        const aLayer = (wrapper.vm as any).annotationLayer;
+        aLayer.removeAllAnnotations();
+
+        const f1 = mockGeoJSAnnotation("polygon");
+        f1.options({
+          girderId: "a1",
+          layerId: "l1",
+          customColor: null,
+          isStub: false,
+          annotationShape: "polygon",
+          isHovered: false,
+          isSelected: false,
+          // Fresh RGB object reference with equal field values
+          style: {
+            stroke: true,
+            strokeColor: { r: 0.75, g: 0, b: 0 },
+            strokeWidth: 4,
+            fillColor: "#ff0000",
+            fillOpacity: 0.5,
+          },
+        });
+        aLayer.addAnnotation(f1);
+
+        f1.options.mockClear();
+        aLayer.draw.mockClear();
+
+        (wrapper.vm as any).restyleAnnotations();
+
+        // Read calls (0 args) happen, but zero write calls for "style"
+        const styleWrites = f1.options.mock.calls.filter(
+          (call: any[]) => call[0] === "style" && call.length > 1,
+        );
+        expect(styleWrites).toHaveLength(0);
+        expect(aLayer.draw).not.toHaveBeenCalled();
+      });
+
+      it("only restyles affected features on hover/selection and keeps isHovered/isSelected in sync", () => {
+        const layer = makeLayer({ id: "l1", channel: 0, color: "#ff0000" });
+        mockedStore.layers = [layer];
+        (getAnnotationStyleFromBaseStyle as any).mockImplementation(
+          (
+            _base: any,
+            color: string,
+            isHovered: boolean,
+            isSelected: boolean,
+          ) => ({
+            stroke: true,
+            strokeColor: isHovered
+              ? { r: 1, g: 0.9, b: 0.9 }
+              : { r: 0.75, g: 0, b: 0 },
+            strokeWidth: isHovered ? 5 : isSelected ? 6 : 4,
+            fillColor: color ?? "white",
+            fillOpacity: isHovered ? 0 : 0.5,
+          }),
+        );
+
+        wrapper = mountComponent({ lowestLayer: 0, layerCount: 1 });
+        const aLayer = (wrapper.vm as any).annotationLayer;
+        aLayer.removeAllAnnotations();
+
+        const baseFeatureStyle = () => ({
+          stroke: true,
+          strokeColor: { r: 0.75, g: 0, b: 0 },
+          strokeWidth: 4,
+          fillColor: "#ff0000",
+          fillOpacity: 0.5,
+        });
+
+        const f1 = mockGeoJSAnnotation("polygon");
+        f1.options({
+          girderId: "a1",
+          layerId: "l1",
+          customColor: null,
+          isStub: false,
+          annotationShape: "polygon",
+          isHovered: false,
+          isSelected: false,
+          style: baseFeatureStyle(),
+        });
+        const f2 = mockGeoJSAnnotation("polygon");
+        f2.options({
+          girderId: "a2",
+          layerId: "l1",
+          customColor: null,
+          isStub: false,
+          annotationShape: "polygon",
+          isHovered: false,
+          isSelected: false,
+          style: baseFeatureStyle(),
+        });
+        aLayer.addAnnotation(f1);
+        aLayer.addAnnotation(f2);
+
+        // Hover a1 only
+        mockedAnnotationStore.hoveredAnnotationId = "a1";
+        f1.options.mockClear();
+        f2.options.mockClear();
+        aLayer.draw.mockClear();
+
+        (wrapper.vm as any).restyleAnnotations();
+
+        expect(
+          f1.options.mock.calls.filter(
+            (c: any[]) => c[0] === "style" && c.length > 1,
+          ),
+        ).toHaveLength(1);
+        expect(f1.options("isHovered")).toBe(true);
+        expect(
+          f2.options.mock.calls.filter(
+            (c: any[]) => c[0] === "style" && c.length > 1,
+          ),
+        ).toHaveLength(0);
+        expect(aLayer.draw).toHaveBeenCalledTimes(1);
+      });
+
+      it("repaints affected features when opacity or layer color changes", () => {
+        const layer1 = makeLayer({ id: "l1", channel: 0, color: "#00ff00" });
+        const layer2 = makeLayer({ id: "l2", channel: 1, color: "#0000ff" });
+        mockedStore.layers = [layer1, layer2];
+        mockedStore.annotationOpacity = 0.8;
+        (getAnnotationStyleFromBaseStyle as any).mockImplementation(
+          (base: any, color: string) => ({
+            stroke: true,
+            strokeColor: color,
+            strokeWidth: 4,
+            fillColor: color,
+            fillOpacity: base.fillOpacity,
+          }),
+        );
+
+        wrapper = mountComponent({ lowestLayer: 0, layerCount: 2 });
+        const aLayer = (wrapper.vm as any).annotationLayer;
+        aLayer.removeAllAnnotations();
+
+        // f1 still has old layer1 color (#ff0000) and old opacity (0.5)
+        const f1 = mockGeoJSAnnotation("polygon");
+        f1.options({
+          girderId: "a1",
+          layerId: "l1",
+          customColor: null,
+          isStub: false,
+          annotationShape: "polygon",
+          isHovered: false,
+          isSelected: false,
+          style: {
+            stroke: true,
+            strokeColor: "#ff0000",
+            strokeWidth: 4,
+            fillColor: "#ff0000",
+            fillOpacity: 0.5,
+          },
+        });
+        // f2 already matches layer2 color and current opacity
+        const f2 = mockGeoJSAnnotation("polygon");
+        f2.options({
+          girderId: "a2",
+          layerId: "l2",
+          customColor: null,
+          isStub: false,
+          annotationShape: "polygon",
+          isHovered: false,
+          isSelected: false,
+          style: {
+            stroke: true,
+            strokeColor: "#0000ff",
+            strokeWidth: 4,
+            fillColor: "#0000ff",
+            fillOpacity: 0.8,
+          },
+        });
+        aLayer.addAnnotation(f1);
+        aLayer.addAnnotation(f2);
+
+        f1.options.mockClear();
+        f2.options.mockClear();
+        aLayer.draw.mockClear();
+
+        (wrapper.vm as any).restyleAnnotations();
+
+        expect(
+          f1.options.mock.calls.filter(
+            (c: any[]) => c[0] === "style" && c.length > 1,
+          ),
+        ).toHaveLength(1);
+        expect(f1.options("style").fillColor).toBe("#00ff00");
+        expect(f1.options("style").fillOpacity).toBe(0.8);
+        expect(
+          f2.options.mock.calls.filter(
+            (c: any[]) => c[0] === "style" && c.length > 1,
+          ),
+        ).toHaveLength(0);
+        expect(aLayer.draw).toHaveBeenCalledTimes(1);
+      });
+
+      it("skips draw() on an empty layer and only restyles changed connections", () => {
+        wrapper = mountComponent({ lowestLayer: 0, layerCount: 1 });
+        const aLayer = (wrapper.vm as any).annotationLayer;
+        aLayer.removeAllAnnotations();
+        aLayer.draw.mockClear();
+
+        (wrapper.vm as any).restyleAnnotations();
+        expect(aLayer.draw).not.toHaveBeenCalled();
+
+        // Add two connections: c1 already styled unhovered/unselected, c2 becomes hovered
+        const c1 = mockGeoJSAnnotation("line");
+        c1.options({
+          girderId: "c1",
+          isConnection: true,
+          style: {
+            stroke: true,
+            strokeColor: "#0000ff",
+            strokeWidth: 3,
+            strokeOpacity: 1,
+          },
+        });
+        const c2 = mockGeoJSAnnotation("line");
+        c2.options({
+          girderId: "c2",
+          isConnection: true,
+          style: {
+            stroke: true,
+            strokeColor: "#0000ff",
+            strokeWidth: 3,
+            strokeOpacity: 1,
+          },
+        });
+        aLayer.addAnnotation(c1);
+        aLayer.addAnnotation(c2);
+
+        connectionListStore.setHoveredConnectionId("c2");
+        c1.options.mockClear();
+        c2.options.mockClear();
+        aLayer.draw.mockClear();
+
+        (wrapper.vm as any).restyleAnnotations();
+        connectionListStore.setHoveredConnectionId(null);
+
+        expect(
+          c1.options.mock.calls.filter(
+            (c: any[]) => c[0] === "style" && c.length > 1,
+          ),
+        ).toHaveLength(0);
+        expect(
+          c2.options.mock.calls.filter(
+            (c: any[]) => c[0] === "style" && c.length > 1,
+          ),
+        ).toHaveLength(1);
+        expect(aLayer.draw).toHaveBeenCalledTimes(1);
       });
     });
 
