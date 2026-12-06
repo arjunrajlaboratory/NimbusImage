@@ -3,7 +3,7 @@
     v-if="coverage.show"
     class="render-coverage"
     aria-live="polite"
-    :title="`Annotation rendering coverage for the current view. When large, only a subset is drawn at a time for performance — zoom in or filter to see more. ${coverage.totalLabel} in this dataset.`"
+    :title="coverageTooltip"
   >
     <span class="render-coverage__label">
       {{ coverage.shownLabel }}
@@ -96,6 +96,13 @@ const stubMode = computed(
 // (utils/activeConstraints.ts), so the three surfaces cannot disagree.
 const constraints = computed(() => filterStore.activeConstraints);
 
+// Vector visibility is suppressed only while the annotation overview raster is
+// active across all viewers. Gate on store.drawAnnotations too so hiding
+// annotations never claims the raster overview is being shown.
+const rasterOverview = computed(
+  () => annotationStore.visibilitySuppressed && store.drawAnnotations,
+);
+
 const coverage = computed(() =>
   computeRenderCoverage({
     stubMode: stubMode.value,
@@ -108,7 +115,14 @@ const coverage = computed(() =>
     // length would claim they all "pass filters" while they are hidden. A
     // plain cached length read while the lens is off.
     passingCount: connectionListStore.displayedPassingCount,
+    rasterOverview: rasterOverview.value,
   }),
+);
+
+const coverageTooltip = computed(() =>
+  rasterOverview.value
+    ? `Annotations in the current view are drawn as a raster overview for performance — zoom in to switch to individual vector annotations. ${coverage.value.totalLabel} in this dataset.`
+    : `Annotation rendering coverage for the current view. When large, only a subset is drawn at a time for performance — zoom in or filter to see more. ${coverage.value.totalLabel} in this dataset.`,
 );
 
 // The palettes that hold a constraint's controls.

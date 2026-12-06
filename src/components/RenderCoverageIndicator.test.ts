@@ -12,11 +12,13 @@ import { IActiveConstraint } from "@/utils/activeConstraints";
 const mocks = vi.hoisted(() => ({
   requestPaletteOpen: vi.fn(),
   openAnnotationBrowserTab: vi.fn(),
+  drawAnnotations: true,
   constraints: [] as IActiveConstraint[],
   stubs: new Map<string, unknown>(),
   viewportRenderedCount: 826,
   viewportAnnotationCount: 826,
   stubOnlyMode: true,
+  visibilitySuppressed: false,
   // The lens-aware count the HUD prints (connectionList.displayedPassingCount)
   // — NOT filteredAnnotations.length, which ignores the track-object lens.
   displayedPassingCount: 289469,
@@ -26,6 +28,9 @@ vi.mock("@/store", () => ({
   default: {
     requestPaletteOpen: mocks.requestPaletteOpen,
     openAnnotationBrowserTab: mocks.openAnnotationBrowserTab,
+    get drawAnnotations() {
+      return mocks.drawAnnotations;
+    },
   },
 }));
 
@@ -42,6 +47,9 @@ vi.mock("@/store/annotation", () => ({
     },
     get viewportAnnotationCount() {
       return mocks.viewportAnnotationCount;
+    },
+    get visibilitySuppressed() {
+      return mocks.visibilitySuppressed;
     },
     visibilityConfig: { stubThreshold: 50000 },
   },
@@ -107,8 +115,10 @@ describe("RenderCoverageIndicator", () => {
     // so a fresh vi.fn() here would leave the component calling the old one.
     mocks.requestPaletteOpen.mockClear();
     mocks.openAnnotationBrowserTab.mockClear();
+    mocks.drawAnnotations = true;
     mocks.constraints = [];
     mocks.stubOnlyMode = true;
+    mocks.visibilitySuppressed = false;
     mocks.viewportRenderedCount = 826;
     mocks.viewportAnnotationCount = 826;
   });
@@ -243,6 +253,53 @@ describe("RenderCoverageIndicator", () => {
     expect(wrapper.find(".render-coverage").exists()).toBe(true);
     expect(wrapper.find(".render-coverage__constraints").text()).toBe(
       "(1 filter applied)",
+    );
+  });
+
+  it("displays Raster overview with a full bar when visibility is suppressed", () => {
+    mocks.visibilitySuppressed = true;
+    mocks.viewportRenderedCount = 0;
+    mocks.viewportAnnotationCount = 0;
+    const wrapper = mountIndicator();
+    expect(wrapper.find(".render-coverage__label").text()).toBe(
+      "Raster overview",
+    );
+    expect(wrapper.find(".render-coverage__fill").attributes("style")).toBe(
+      "width: 100.0%;",
+    );
+    const title = wrapper.find(".render-coverage").attributes("title");
+    expect(title).toContain("raster overview");
+    expect(title).not.toContain("only a subset is drawn");
+  });
+
+  it("keeps constraint and passing labels alongside Raster overview", () => {
+    mocks.visibilitySuppressed = true;
+    mocks.viewportRenderedCount = 0;
+    mocks.viewportAnnotationCount = 0;
+    mocks.constraints = [GATE_CONSTRAINT];
+    const wrapper = mountIndicator();
+    expect(wrapper.find(".render-coverage__label").text()).toBe(
+      "Raster overview (1 filter applied)",
+    );
+    expect(wrapper.find(".render-coverage__suffix").text()).toBe(
+      `0 total annotations (${(289469).toLocaleString()} passing filters)`,
+    );
+  });
+
+  it("does not display Raster overview when drawAnnotations is false", () => {
+    mocks.visibilitySuppressed = true;
+    mocks.drawAnnotations = false;
+    mocks.viewportRenderedCount = 0;
+    mocks.viewportAnnotationCount = 0;
+    const wrapper = mountIndicator();
+    expect(wrapper.find(".render-coverage__label").text()).toBe(
+      "No annotations in view",
+    );
+    expect(wrapper.find(".render-coverage__fill").attributes("style")).toBe(
+      "width: 0.0%;",
+    );
+    expect(wrapper.find(".render-coverage").attributes("title")).toContain(
+      "only a subset is drawn",
     );
   });
 });

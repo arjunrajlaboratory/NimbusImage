@@ -180,4 +180,68 @@ describe("computeRenderCoverage", () => {
     });
     expect(over.fraction).toBe(1);
   });
+
+  it("reports raster overview with a full bar when vector visibility is suppressed", () => {
+    // Zoomed out with Annotation Overview Raster active: vector visibility is
+    // suppressed so viewport counts are 0/0, yet all objects in view are drawn
+    // via the raster tiles.
+    const c = computeRenderCoverage({
+      stubMode: true,
+      viewportShown: 0,
+      viewportTotal: 0,
+      loaded: 708983,
+      rasterOverview: true,
+    });
+    expect(c.show).toBe(true);
+    expect(c.fraction).toBe(1);
+    expect(c.shownLabel).toBe("Raster overview");
+    expect(c.totalLabel).toBe(`${(708983).toLocaleString()} total annotations`);
+    expect(c.constraintLabel).toBeNull();
+    expect(c.passingLabel).toBeNull();
+  });
+
+  it("shows the indicator in raster overview mode even outside stub mode", () => {
+    const c = computeRenderCoverage({
+      stubMode: false,
+      viewportShown: 0,
+      viewportTotal: 0,
+      loaded: 25000,
+      rasterOverview: true,
+    });
+    expect(c.show).toBe(true);
+    expect(c.fraction).toBe(1);
+    expect(c.shownLabel).toBe("Raster overview");
+  });
+
+  it("preserves active constraint and passing labels in raster overview mode", () => {
+    const c = computeRenderCoverage({
+      stubMode: true,
+      viewportShown: 0,
+      viewportTotal: 0,
+      loaded: 708983,
+      constraintCount: 1,
+      passingCount: 289469,
+      rasterOverview: true,
+    });
+    expect(c.show).toBe(true);
+    expect(c.fraction).toBe(1);
+    expect(c.shownLabel).toBe("Raster overview");
+    expect(c.constraintLabel).toBe("(1 filter applied)");
+    expect(c.passingLabel).toBe(
+      `(${(289469).toLocaleString()} passing filters)`,
+    );
+  });
+
+  it("keeps empty-viewport behavior when rasterOverview is explicitly false", () => {
+    const c = computeRenderCoverage({
+      stubMode: true,
+      viewportShown: 0,
+      viewportTotal: 0,
+      loaded: 708983,
+      rasterOverview: false,
+    });
+    expect(c.show).toBe(true);
+    expect(c.fraction).toBe(0);
+    expect(c.shownLabel).toBe("No annotations in view");
+  });
 });

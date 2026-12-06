@@ -14,9 +14,10 @@ import { clamp } from "@/utils/math";
 export interface IRenderCoverage {
   // Whether the indicator should be shown at all.
   show: boolean;
-  // viewportShown / viewportTotal, clamped to [0, 1].
+  // viewportShown / viewportTotal, clamped to [0, 1] (1 in raster overview mode).
   fraction: number;
-  // "Showing 12,000 of 45,000 in view" (or "No annotations in view")
+  // "Showing 12,000 of 45,000 in view", "No annotations in view", or
+  // "Raster overview"
   shownLabel: string;
   // "708,983 total annotations"
   totalLabel: string;
@@ -47,6 +48,9 @@ export function computeRenderCoverage(input: {
   // Shown next to the total so the narrowed population is readable without
   // opening a panel.
   passingCount?: number;
+  // Whether the server-rendered annotation overview raster is currently active
+  // (suppressing vector visibility and zeroing viewport counts).
+  rasterOverview?: boolean;
 }): IRenderCoverage {
   const {
     stubMode,
@@ -55,29 +59,39 @@ export function computeRenderCoverage(input: {
     loaded,
     constraintCount = 0,
     passingCount,
+    rasterOverview = false,
   } = input;
   const hasAnnotations = viewportTotal > 0;
-  // Show whenever the dataset is in stub mode, OR the render is actively
-  // downsampling (not everything in the current view is drawn):
+  // Show whenever the dataset is in stub mode, the raster overview is active,
+  // OR the render is actively downsampling (not everything in the current view
+  // is drawn):
   //   - Stub mode: a stable, persistent readout (and the home for the settings
   //     gear) so the user knows a large dataset is being handled specially —
   //     even when fully zoomed in and the bar reads full ("Showing X of X").
+  //   - Raster overview: vectors are suppressed while the server-rendered
+  //     overview tiles display all objects in view, so show "Raster overview"
+  //     with a full bar instead of "No annotations in view" from the zeroed
+  //     vector counts.
   //   - Downsampling outside stub mode (e.g. maxVisible tightened below the
   //     dataset size so the budget clips the view): surfaces it rather than
   //     letting it happen silently.
   // An empty region (no annotations in view) reads "No annotations in view".
-  const show = stubMode || viewportShown < viewportTotal;
-  const fraction = hasAnnotations
-    ? clamp(viewportShown / viewportTotal, 0, 1)
-    : 0;
+  const show = stubMode || rasterOverview || viewportShown < viewportTotal;
+  const fraction = rasterOverview
+    ? 1
+    : hasAnnotations
+      ? clamp(viewportShown / viewportTotal, 0, 1)
+      : 0;
   return {
     show,
     fraction,
     // Self-contained phrase (the verb lives here, not in the template) so the
-    // empty case reads as a clean sentence rather than "Showing No annotations".
-    shownLabel: hasAnnotations
-      ? `Showing ${viewportShown.toLocaleString()} of ${viewportTotal.toLocaleString()} in view`
-      : "No annotations in view",
+    // empty and raster cases read as clean phrases rather than "Showing …".
+    shownLabel: rasterOverview
+      ? "Raster overview"
+      : hasAnnotations
+        ? `Showing ${viewportShown.toLocaleString()} of ${viewportTotal.toLocaleString()} in view`
+        : "No annotations in view",
     totalLabel: `${loaded.toLocaleString()} total annotations`,
     // Deliberately NOT gated on stubMode: the counts are filtered in both
     // stub and client modes, so the cue has to appear wherever the HUD does.
