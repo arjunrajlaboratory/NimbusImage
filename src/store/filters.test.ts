@@ -522,6 +522,38 @@ describe("hasActiveAnnotationFilters and hasActiveNonGateFilters", () => {
     filters.setAnalysisPlotGate({ id: "p1", gate: GATE });
     expect(filters.hasActiveNonGateFilters).toBe(false);
     expect(filters.hasActiveAnnotationFilters).toBe(false);
+
+    // An enabled values-mode property filter with empty values is a no-op
+    // pass-all (matching collectActiveConstraints / dropNoOpPropertyFilters)
+    // and must stay on the no-filter fast path.
+    filters.updatePropertyFilter({
+      id: "pf-empty-values",
+      propertyPath: ["p", "kind"],
+      range: { min: 0, max: 0 },
+      exclusive: false,
+      enabled: true,
+      valuesOrRange: PropertyFilterMode.Values,
+      values: [],
+    });
+    expect(filters.hasActiveNonGateFilters).toBe(false);
+    expect(filters.hasActiveAnnotationFilters).toBe(false);
+    const annotation = (await import("./annotation")).default as any;
+    expect(filters.filteredAnnotations).toBe(
+      annotation.annotationsForIteration,
+    );
+
+    // Adding a value narrows the population and flips both flags true.
+    filters.updatePropertyFilter({
+      id: "pf-empty-values",
+      propertyPath: ["p", "kind"],
+      range: { min: 0, max: 0 },
+      exclusive: false,
+      enabled: true,
+      valuesOrRange: PropertyFilterMode.Values,
+      values: ["A"],
+    });
+    expect(filters.hasActiveNonGateFilters).toBe(true);
+    expect(filters.hasActiveAnnotationFilters).toBe(true);
   });
 
   it("turns true for each non-gate filter kind and false again when disabled", () => {

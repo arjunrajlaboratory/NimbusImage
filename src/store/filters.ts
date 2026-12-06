@@ -28,6 +28,7 @@ import {
   IActiveConstraint,
   collectActiveConstraints,
   countActiveConstraints,
+  propertyFilterNarrowsAnything,
 } from "@/utils/activeConstraints";
 import { encodeAxis, findUmapAxes } from "@/utils/analysisAxes";
 import { createSequenceGuard } from "@/utils/sequenceGuard";
@@ -1392,14 +1393,17 @@ export class Filters extends VuexModule {
   }
 
   // True when any filter applied by collectAnnotationsPassingNonGateFilters is
-  // enabled. Exact match for its predicates so callers can take no-filter fast
-  // paths without duplicating every filter check.
+  // enabled and narrows the population. Exact match for its predicates so
+  // callers can take no-filter fast paths without duplicating every filter check.
   get hasActiveNonGateFilters(): boolean {
     return (
       this.onlyCurrentFrame ||
       this.selectionFilter.enabled ||
       this.tagFilter.enabled ||
-      this.hasActivePropertyFilter ||
+      this.propertyFilters.some(
+        (filter: IPropertyAnnotationFilter) =>
+          filter.enabled && propertyFilterNarrowsAnything(filter),
+      ) ||
       this.roiFilters.some((filter: IROIAnnotationFilter) => filter.enabled) ||
       this.annotationIdFilters.some(
         (filter: IIdAnnotationFilter) => filter.enabled,
@@ -1631,28 +1635,7 @@ function collectAnnotationsPassingNonGateFilters(
   filters: Filters,
   limit = Number.POSITIVE_INFINITY,
 ): TAnnotationOrStub[] {
-  const selectionFilter = filters.selectionFilter;
-  const tagFilter = filters.tagFilter;
-  const enabledPropertyFilters = filters.propertyFilters.filter(
-    (filter: IPropertyAnnotationFilter) => filter.enabled,
-  );
-  const enabledRoiFilters = filters.roiFilters.filter(
-    (filter: IROIAnnotationFilter) => filter.enabled,
-  );
-  const onlyCurrentFrame = filters.onlyCurrentFrame;
-  const enabledAnnotationIdFilters = filters.annotationIdFilters.filter(
-    (filter: IIdAnnotationFilter) => filter.enabled,
-  );
-
-  const hasAnyFilter =
-    onlyCurrentFrame ||
-    selectionFilter.enabled ||
-    tagFilter.enabled ||
-    enabledPropertyFilters.length > 0 ||
-    enabledRoiFilters.length > 0 ||
-    enabledAnnotationIdFilters.length > 0;
-
-  if (!hasAnyFilter) {
+  if (!filters.hasActiveNonGateFilters) {
     if (limit === Number.POSITIVE_INFINITY) {
       return annotation.annotationsForIteration;
     }
@@ -1671,6 +1654,20 @@ function collectAnnotationsPassingNonGateFilters(
     const base = annotation.annotationsForIteration;
     return base.length <= limit ? base : base.slice(0, limit);
   }
+
+  const selectionFilter = filters.selectionFilter;
+  const tagFilter = filters.tagFilter;
+  const enabledPropertyFilters = filters.propertyFilters.filter(
+    (filter: IPropertyAnnotationFilter) =>
+      filter.enabled && propertyFilterNarrowsAnything(filter),
+  );
+  const enabledRoiFilters = filters.roiFilters.filter(
+    (filter: IROIAnnotationFilter) => filter.enabled,
+  );
+  const onlyCurrentFrame = filters.onlyCurrentFrame;
+  const enabledAnnotationIdFilters = filters.annotationIdFilters.filter(
+    (filter: IIdAnnotationFilter) => filter.enabled,
+  );
 
   // Read frame state only when the filter uses it. Previously these
   // unconditional reads made every frame scrub rebuild a whole-dataset

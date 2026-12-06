@@ -833,11 +833,9 @@ const layerAnnotations = computed(() => {
     const frameAnnotations = layerFrameAnnotations.get(layer.id);
     if (!frameAnnotations) continue;
     const annotationIdsSet = layerIdToAnnotationIds.get(layer.id)!;
-    const needsStubSystem =
-      annotationStore.stubOnlyMode ||
-      (globalThreshold
-        ? globalNeedsStubSystem
-        : stubsSize > 0 && frameAnnotations.length > maxVisible);
+    const needsStubSystem = globalThreshold
+      ? globalNeedsStubSystem
+      : stubsSize > 0 && frameAnnotations.length > maxVisible;
     for (const annotation of frameAnnotations) {
       if (needsStubSystem && !visibleAnnotationIds.has(annotation.id)) {
         continue;
@@ -1602,8 +1600,10 @@ const timelapseRebuildCount = ref(0);
 // added here AND to timelapsePassInputsEqual, or a stale skip silently freezes
 // the overlay. Same discipline as the timelapse watch list — see the
 // regression checklist's "identical-pass skip" row. Comparisons are by
-// identity/value only (all these are replaced on change, and mutationCounter
-// covers in-place annotation edits); displayedIds is compared by content
+// identity/value only (all these are replaced on change; mutationCounter and
+// contentRevision cover in-place annotation/centroid edits, rollbacks, and
+// server readbacks where unrolledCentroidCoordinates returns the store's
+// annotationCentroids object by reference); displayedIds is compared by content
 // because the second wave replaces the array identity without changing it.
 interface ITimelapsePassInputs {
   // The OUTPUT layers, not just inputs: recreating a GeoJS map at an existing
@@ -1615,6 +1615,7 @@ interface ITimelapsePassInputs {
   displayedIds: Set<string>;
   connections: IAnnotationConnection[];
   mutationCounter: number;
+  contentRevision: number;
   currentTime: number;
   modeWindow: number;
   tags: string[];
@@ -1647,6 +1648,7 @@ function timelapsePassInputsEqual(
     a.textLayer !== b.textLayer ||
     a.connections !== b.connections ||
     a.mutationCounter !== b.mutationCounter ||
+    a.contentRevision !== b.contentRevision ||
     a.currentTime !== b.currentTime ||
     a.modeWindow !== b.modeWindow ||
     a.tags !== b.tags ||
@@ -1810,6 +1812,7 @@ function drawTimelapseConnectionsAndCentroids() {
     displayedIds: getDisplayedAnnotationIdsAcrossTime(),
     connections: annotationConnections.value,
     mutationCounter: annotationStore.mutationCounter,
+    contentRevision: annotationStore.contentRevision,
     currentTime: time.value,
     modeWindow: timelapseModeWindow.value,
     tags: timelapseStore.tags,
@@ -5239,7 +5242,9 @@ watch(
   [
     showTooltips,
     filteredAnnotationTooltips,
-    filteredAnnotations,
+    // Gate filteredAnnotations behind showTooltips so stub loads/edits do not
+    // materialize Array.from(annotationStubs.values()) while tooltips are off.
+    () => (showTooltips.value ? filteredAnnotations.value : null),
     properties,
     propertyValues,
     displayedPropertyPaths,
@@ -5395,7 +5400,18 @@ watch(
 // constant while the opt-in is off, so no extra firing in the common case.
 watch(
   [
-    filteredAnnotations,
+    // Watch the raw population directly for loads/edits without evaluating
+    // filteredAnnotations (which materializes Array.from(annotationStubs.values())
+    // in stub-only mode). Only read filteredAnnotations when filteredDraw and an
+    // active filter actually narrow the visibility set.
+    () =>
+      annotationStore.stubOnlyMode
+        ? annotationStore.annotationStubs
+        : annotationStore.annotations,
+    () =>
+      store.filteredDraw && filterStore.hasActiveAnnotationFilters
+        ? filteredAnnotations.value
+        : null,
     () => store.filteredDraw,
     () => filterStore.hasActiveAnnotationFilters,
     xy,

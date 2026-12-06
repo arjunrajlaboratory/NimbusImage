@@ -373,6 +373,8 @@ vi.mock("@/store/annotation", () => {
     hoveredAnnotationId: null as string | null,
     pendingAnnotation: null as any,
     stubOnlyMode: false,
+    mutationCounter: 0,
+    contentRevision: 0,
     overviewConfig: {
       enabled: false,
       mode: "shapes",
@@ -669,6 +671,8 @@ describe("AnnotationViewer", () => {
     mockedAnnotationStore.pendingAnnotation = null;
     mockedAnnotationStore.annotationIdToIdx = {};
     mockedAnnotationStore.stubOnlyMode = false;
+    mockedAnnotationStore.mutationCounter = 0;
+    mockedAnnotationStore.contentRevision = 0;
     mockedAnnotationStore.overviewConfig = {
       enabled: false,
       mode: "shapes",
@@ -1865,6 +1869,74 @@ describe("AnnotationViewer", () => {
           .calls;
         expect(calls.length).toBeGreaterThan(0);
         expect(calls[calls.length - 1][0]).not.toHaveProperty("filteredIds");
+      });
+
+      it("does not evaluate filteredAnnotations on stub updates when unfiltered and tooltips are off, while still triggering updateVisibility", async () => {
+        mockedStore.layers = [makeLayer({ id: "l1", channel: 0 })];
+        mockedStore.filteredDraw = true;
+        mockedStore.showTooltips = false;
+        mockedAnnotationStore.stubOnlyMode = true;
+        mockedAnnotationStore.annotationStubs = new Map() as any;
+        mockedFilterStore.hasActiveAnnotationFilters = false;
+
+        let filteredReads = 0;
+        const originalDescriptor = Object.getOwnPropertyDescriptor(
+          mockedFilterStore,
+          "filteredAnnotations",
+        );
+        Object.defineProperty(mockedFilterStore, "filteredAnnotations", {
+          configurable: true,
+          get() {
+            filteredReads++;
+            return [];
+          },
+        });
+        try {
+          wrapper = mountComponent({ lowestLayer: 0, layerCount: 1 });
+          await wrapper.vm.$nextTick();
+          expect(filteredReads).toBe(0);
+
+          (
+            mockedAnnotationStore.updateVisibilityAndHydration as any
+          ).mockClear();
+          mockedAnnotationStore.annotationStubs = new Map([
+            [
+              "s1",
+              {
+                id: "s1",
+                centroid: { x: 10, y: 20 },
+                location: { XY: 0, Z: 0, Time: 0 },
+                shape: "polygon",
+                channel: 0,
+                tags: [],
+                color: null,
+                estimatedRadius: 5,
+              },
+            ],
+          ]) as any;
+          await wrapper.vm.$nextTick();
+
+          expect(filteredReads).toBe(0);
+          const calls = (
+            mockedAnnotationStore.updateVisibilityAndHydration as any
+          ).mock.calls;
+          expect(calls.length).toBeGreaterThan(0);
+          expect(calls[calls.length - 1][0]).not.toHaveProperty("filteredIds");
+        } finally {
+          if (originalDescriptor) {
+            Object.defineProperty(
+              mockedFilterStore,
+              "filteredAnnotations",
+              originalDescriptor,
+            );
+          } else {
+            Object.defineProperty(mockedFilterStore, "filteredAnnotations", {
+              configurable: true,
+              writable: true,
+              value: [],
+            });
+          }
+        }
       });
 
       it("returns early from drawNewConnections without reading centroids when there are no connections", () => {
@@ -5632,6 +5704,12 @@ describe("AnnotationViewer", () => {
               (mockedAnnotationStore.mutationCounter ?? 0) + 1),
         ],
         [
+          "contentRevision",
+          () =>
+            (mockedAnnotationStore.contentRevision =
+              (mockedAnnotationStore.contentRevision ?? 0) + 1),
+        ],
+        [
           "connection selection",
           () => connectionListStore.setSelectedConnectionIds(["c1"]),
         ],
@@ -5691,6 +5769,27 @@ describe("AnnotationViewer", () => {
         (wrapper.vm as any).drawTimelapseConnectionsAndCentroids();
 
         expect((wrapper.vm as any).timelapseRebuildCount).toBe(afterFirst + 1);
+      });
+
+      it("rebuilds timelapse features when annotationCentroids is mutated in place with contentRevision++", () => {
+        setupTwoTimepointTrack();
+        mockedStore.time = 0;
+        wrapper = mountComponent({ lowestLayer: 0, layerCount: 1 });
+        (wrapper.vm as any).drawTimelapseConnectionsAndCentroids();
+        const afterFirst = (wrapper.vm as any).timelapseRebuildCount;
+
+        // Mutate the centroid entry in place (same annotationCentroids object
+        // identity, unchanged mutationCounter) and bump contentRevision,
+        // matching setAnnotationsAtIndices / rollback / server readback.
+        mockedAnnotationStore.annotationCentroids.a1 = { x: 99, y: 88 };
+        mockedAnnotationStore.contentRevision += 1;
+        (wrapper.vm as any).drawTimelapseConnectionsAndCentroids();
+
+        expect((wrapper.vm as any).timelapseRebuildCount).toBe(afterFirst + 1);
+        const segment = (wrapper.vm as any).timelapseLayer
+          .annotations()
+          .find((f: any) => f.options().isConnection);
+        expect(segment?.options().tlGeom).toEqual([30, 40, 99, 88]);
       });
 
       // --- hover highlighting on the timelapse layer ---
