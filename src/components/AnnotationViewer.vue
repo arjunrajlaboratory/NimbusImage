@@ -132,6 +132,7 @@ import type { TAnnotationOrStub, IAnnotationStub } from "@/store/model";
 import { isHydratedAnnotation } from "@/store/model";
 
 import { logError, logWarning } from "@/utils/log";
+import { createSequenceGuard } from "@/utils/sequenceGuard";
 
 import {
   pointDistance,
@@ -4584,7 +4585,11 @@ function unbindTimelapseEvents(layer: IGeoJSAnnotationLayer | undefined) {
   layer.geoOff(geojs.event.mouseclick, handleTimelapseAnnotationClick);
 }
 
+const hoverValueGuard = createSequenceGuard();
+
 function updateValueOnHover() {
+  handleValueOnMouseMoveDebounce.cancel();
+  hoverValueGuard.next();
   store.setHoverValue(null);
   if (valueOnHover.value) {
     props.annotationLayer.geoOn(geojs.event.mousemove, handleValueOnMouseMove);
@@ -4598,7 +4603,7 @@ function handleValueOnMouseMove(e: any) {
 }
 
 async function handleValueOnMouseMoveNoDebounce(e: any) {
-  if (!dataset.value) {
+  if (!dataset.value || !valueOnHover.value) {
     return;
   }
 
@@ -4623,6 +4628,7 @@ async function handleValueOnMouseMoveNoDebounce(e: any) {
   }
 
   const itemId = firstImage.item._id;
+  const token = hoverValueGuard.next();
 
   try {
     const pixelData = await store.api.getPixelValuesForAllLayers(
@@ -4631,6 +4637,10 @@ async function handleValueOnMouseMoveNoDebounce(e: any) {
       e.geo.y,
       frameIndices,
     );
+
+    if (!hoverValueGuard.isCurrent(token) || !valueOnHover.value) {
+      return;
+    }
 
     const values: { [layerId: string]: number[] } = {};
     for (const pixel of pixelData) {
@@ -4646,13 +4656,15 @@ async function handleValueOnMouseMoveNoDebounce(e: any) {
       store.setHoverValue(values);
     }
   } catch (error) {
-    logError("Error fetching pixel values:", error);
+    if (hoverValueGuard.isCurrent(token)) {
+      logError("Error fetching pixel values:", error);
+    }
   }
 }
 
 const handleValueOnMouseMoveDebounce = debounce(
   handleValueOnMouseMoveNoDebounce,
-  15,
+  THROTTLE,
 );
 
 function addHoverCallback() {
@@ -5555,6 +5567,7 @@ onBeforeUnmount(() => {
   drawAnnotations.cancel();
   drawTooltips.cancel();
   handleValueOnMouseMoveDebounce.cancel();
+  hoverValueGuard.next();
   handleLineScanMouseMove.cancel();
   // Other viewers may still be showing the linescan tool and this line
   lineScanStore.viewerUnmounted(lineScanViewerId);

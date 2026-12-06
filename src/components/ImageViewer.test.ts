@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { shallowMount } from "@vue/test-utils";
-import { markRaw, nextTick } from "vue";
+import { markRaw, nextTick, reactive } from "vue";
 
 // ---- Hoisted mocks ----
 
@@ -280,7 +280,11 @@ import scalarMapsStore from "@/store/scalarMaps";
 import transcriptsStore from "@/store/transcripts";
 import annotationListServer from "@/store/annotationListServer";
 import progressStore from "@/store/progress";
-import { ProgressType } from "@/store/model";
+import {
+  ObjectSegmentationToolStateSymbol,
+  ProgressType,
+  SamAnnotationToolStateSymbol,
+} from "@/store/model";
 import { logWarning } from "@/utils/log";
 import geojs from "geojs";
 import ImageViewer from "./ImageViewer.vue";
@@ -776,16 +780,174 @@ describe("ImageViewer", () => {
       );
     });
 
-    it("mouseMove creates preview state when no active drag", () => {
+    it("mouseMove skips preview state and DOM reads when no tool is selected", () => {
       const target = document.createElement("div");
-      target.getBoundingClientRect = vi.fn().mockReturnValue({ x: 0, y: 0 });
+      const getRect = vi.fn().mockReturnValue({ x: 0, y: 0 });
+      target.getBoundingClientRect = getRect;
       const evt = new MouseEvent("mousemove", {});
       Object.defineProperty(evt, "target", { value: target });
       Object.defineProperty(evt, "x", { value: 50 });
       Object.defineProperty(evt, "y", { value: 50 });
+
       (wrapper.vm as any).mouseMove(evt, 0);
+
+      expect((wrapper.vm as any).mouseState).toBeNull();
+      expect(getRect).not.toHaveBeenCalled();
+      expect(mockedStore.maps[0].map.displayToGcs).not.toHaveBeenCalled();
+    });
+
+    it("mouseMove skips preview state for non-SAM tools (e.g. create)", () => {
+      mockedStore.selectedTool = {
+        configuration: { id: "t1", type: "create", values: {} },
+        state: { type: Symbol("CreateTool") },
+      } as any;
+      const target = document.createElement("div");
+      const getRect = vi.fn().mockReturnValue({ x: 0, y: 0 });
+      target.getBoundingClientRect = getRect;
+      const evt = new MouseEvent("mousemove", {});
+      Object.defineProperty(evt, "target", { value: target });
+      Object.defineProperty(evt, "x", { value: 50 });
+      Object.defineProperty(evt, "y", { value: 50 });
+
+      (wrapper.vm as any).mouseMove(evt, 0);
+
+      expect((wrapper.vm as any).mouseState).toBeNull();
+      expect(getRect).not.toHaveBeenCalled();
+    });
+
+    it("mouseMove creates preview state when SAM tool is active", async () => {
+      mockedStore.selectedTool = {
+        configuration: { id: "sam1", type: "samAnnotation", values: {} },
+        state: {
+          type: SamAnnotationToolStateSymbol,
+          loadingMessages: [],
+          nodes: { input: { geoJSMap: { setValue: vi.fn() } } },
+        },
+      } as any;
+      await nextTick();
+      const target = document.createElement("div");
+      const getRect = vi.fn().mockReturnValue({ x: 0, y: 0 });
+      target.getBoundingClientRect = getRect;
+      const evt = new MouseEvent("mousemove", {});
+      Object.defineProperty(evt, "target", { value: target });
+      Object.defineProperty(evt, "x", { value: 50 });
+      Object.defineProperty(evt, "y", { value: 50 });
+
+      (wrapper.vm as any).mouseMove(evt, 0);
+
       expect((wrapper.vm as any).mouseState).not.toBeNull();
       expect((wrapper.vm as any).mouseState.isMouseMovePreviewState).toBe(true);
+      expect(getRect).toHaveBeenCalledTimes(1);
+    });
+
+    it("mouseMove creates preview state for objectSegmentation click/box modes but skips circle mode", async () => {
+      const map2 = mockMap();
+      mockedStore.maps = [
+        mockedStore.maps[0],
+        { map: map2, imageLayers: [], params: {} } as any,
+      ];
+      const segState = reactive({
+        type: ObjectSegmentationToolStateSymbol,
+        selectionMode: "samClick" as "samClick" | "samBox" | "circle",
+        loadingMessages: [],
+        nodes: { input: { geoJSMap: { setValue: vi.fn() } } },
+      });
+      mockedStore.selectedTool = {
+        configuration: { id: "seg1", type: "objectSegmentation", values: {} },
+        state: segState,
+      } as any;
+
+      const makeMoveEvent = () => {
+        const target = document.createElement("div");
+        const getRect = vi.fn().mockReturnValue({ x: 0, y: 0 });
+        target.getBoundingClientRect = getRect;
+        const evt = new MouseEvent("mousemove", {});
+        Object.defineProperty(evt, "target", { value: target });
+        Object.defineProperty(evt, "x", { value: 40 });
+        Object.defineProperty(evt, "y", { value: 60 });
+        return { evt, getRect };
+      };
+
+      // samClick creates preview
+      const move1 = makeMoveEvent();
+      (wrapper.vm as any).mouseMove(move1.evt, 0);
+      expect((wrapper.vm as any).mouseState?.isMouseMovePreviewState).toBe(
+        true,
+      );
+      expect(move1.getRect).toHaveBeenCalledTimes(1);
+
+      // samBox creates preview
+      segState.selectionMode = "samBox";
+      await nextTick();
+      const move2 = makeMoveEvent();
+      (wrapper.vm as any).mouseMove(move2.evt, 0);
+      expect((wrapper.vm as any).mouseState?.isMouseMovePreviewState).toBe(
+        true,
+      );
+      expect(move2.getRect).toHaveBeenCalledTimes(1);
+
+      // Switching to circle clears the lingering preview immediately
+      segState.selectionMode = "circle";
+      await nextTick();
+      expect((wrapper.vm as any).mouseState).toBeNull();
+
+      // Hovering map 1 in circle mode skips preview/DOM reads but updates samMapEntry
+      const move3 = makeMoveEvent();
+      (wrapper.vm as any).mouseMove(move3.evt, 1);
+      expect((wrapper.vm as any).mouseState).toBeNull();
+      expect(move3.getRect).not.toHaveBeenCalled();
+      expect((wrapper.vm as any).samMapEntry).toStrictEqual(
+        mockedStore.maps[1],
+      );
+    });
+
+    it("clears lingering preview mouseState when switching away from SAM tool without disturbing active capture", async () => {
+      mockedStore.selectedTool = {
+        configuration: { id: "sam1", type: "samAnnotation", values: {} },
+        state: {
+          type: SamAnnotationToolStateSymbol,
+          loadingMessages: [],
+          nodes: { input: { geoJSMap: { setValue: vi.fn() } } },
+        },
+      } as any;
+      await nextTick();
+      const target = document.createElement("div");
+      target.getBoundingClientRect = vi.fn().mockReturnValue({ x: 0, y: 0 });
+      const moveEvt = new MouseEvent("mousemove", {});
+      Object.defineProperty(moveEvt, "target", { value: target });
+      Object.defineProperty(moveEvt, "x", { value: 10 });
+      Object.defineProperty(moveEvt, "y", { value: 20 });
+
+      (wrapper.vm as any).mouseMove(moveEvt, 0);
+      expect((wrapper.vm as any).mouseState?.isMouseMovePreviewState).toBe(
+        true,
+      );
+
+      // Switching to no tool clears preview state
+      mockedStore.selectedTool = null;
+      await nextTick();
+      expect((wrapper.vm as any).mouseState).toBeNull();
+
+      // Active shift-drag capture works with no tool selected (Quick Lasso)
+      const downEvt = new MouseEvent("mousedown", {
+        shiftKey: true,
+        buttons: 1,
+      });
+      Object.defineProperty(downEvt, "target", { value: target });
+      Object.defineProperty(downEvt, "x", { value: 10 });
+      Object.defineProperty(downEvt, "y", { value: 20 });
+      (wrapper.vm as any).mouseDown(downEvt, 0);
+      expect((wrapper.vm as any).mouseState?.isMouseMovePreviewState).toBe(
+        false,
+      );
+      expect((wrapper.vm as any).mouseState?.path).toHaveLength(1);
+
+      const dragEvt = new MouseEvent("mousemove", { buttons: 1 });
+      Object.defineProperty(dragEvt, "target", { value: target });
+      Object.defineProperty(dragEvt, "x", { value: 30 });
+      Object.defineProperty(dragEvt, "y", { value: 40 });
+      (wrapper.vm as any).mouseMove(dragEvt, 0);
+      expect((wrapper.vm as any).mouseState?.path).toHaveLength(2);
     });
 
     it("mouseMove appends to path during active drag", () => {
@@ -929,7 +1091,7 @@ describe("ImageViewer", () => {
       expect(state.outcome).toBe("cancel");
       expect(state.path).toHaveLength(1);
       expect(stopPropagation).not.toHaveBeenCalled();
-      expect((wrapper.vm as any).mouseState.isMouseMovePreviewState).toBe(true);
+      expect((wrapper.vm as any).mouseState).toBeNull();
     });
 
     it("cancels the capture when the window loses focus", () => {

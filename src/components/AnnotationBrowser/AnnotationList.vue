@@ -388,16 +388,16 @@ interface IAnnotationListItem {
   properties: IAnnotationPropertyValues[string];
 }
 
-// Shown (palette open, Objects tab active). Hidden, a server-mode refetch is
-// deferred rather than run: the list stays mounted while its palette is
-// closed, and with an analysis gate every refetch is a whole-dataset gate
-// resolution — seconds of server work competing with the gate the user
-// just drew, for a table no one can see. The deferred fetch runs once the
-// list is shown again.
+// Shown (palette open, Objects tab active). Hidden, server-mode refetches and
+// hover auto-navigation are deferred rather than run: the list stays mounted
+// while its palette is closed, so running them on a hidden table wastes full
+// client sorts or server `/list` requests that no one can see. Deferred work
+// reconciles once the list is shown again.
 const props = withDefaults(defineProps<{ visible?: boolean }>(), {
   visible: true,
 });
 let serverRefetchDeferred = false;
+let hoverNavigationDeferred = false;
 
 const emit = defineEmits<{
   (e: "clickedTag", tag: string): void;
@@ -853,13 +853,21 @@ async function onHoveredIdOrItemsPerPageChanged() {
   if (hoveredId.value === null) {
     preNavigationOptions = null;
     hoverFromList = false;
+    hoverNavigationDeferred = false;
     return;
   }
   if (hoverFromList) {
     preNavigationOptions = null;
     hoverFromList = false;
+    hoverNavigationDeferred = false;
     return;
   }
+  if (!props.visible) {
+    preNavigationOptions = null;
+    hoverNavigationDeferred = true;
+    return;
+  }
+  hoverNavigationDeferred = false;
   const targetId = hoveredId.value;
   let annotationEl: Element | null | undefined;
   if (isServerMode.value) {
@@ -963,10 +971,30 @@ const debouncedServerRefetch = debounce(fetchServerPageWhenShown, 300);
 
 watch(
   () => props.visible,
-  (visible) => {
-    if (visible && serverRefetchDeferred && isServerMode.value) {
+  async (visible) => {
+    if (!visible) {
+      return;
+    }
+    const needServerRefetch = serverRefetchDeferred && isServerMode.value;
+    const needHoverNavigation = hoverNavigationDeferred;
+    if (needServerRefetch) {
       serverRefetchDeferred = false;
-      annotationListServer.fetchPage();
+      const refetchPromise = annotationListServer.fetchPage();
+      if (needHoverNavigation) {
+        hoverNavigationDeferred = false;
+        const seqBefore = serverNavigationSequence;
+        await refetchPromise;
+        if (serverNavigationSequence === seqBefore) {
+          void onHoveredIdOrItemsPerPageChanged();
+        }
+      }
+      return;
+    }
+    if (needHoverNavigation) {
+      hoverNavigationDeferred = false;
+      if (hoveredId.value !== null) {
+        void onHoveredIdOrItemsPerPageChanged();
+      }
     }
   },
 );

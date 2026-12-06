@@ -51,7 +51,9 @@ const mockGetAnnotationFromId = vi.fn();
 const mockGetStub = vi.fn();
 const mockEnsureHydrated = vi.fn();
 
-vi.mock("@/store/annotation", () => {
+vi.mock("@/store/annotation", async () => {
+  const { ref } = await import("vue");
+  const hoveredAnnotationIdRef = ref<string | null>(null);
   const state = {
     selectedAnnotationIds: new Set<string>(),
     setSelected: (...args: any[]) => mockSetSelected(...args),
@@ -71,7 +73,12 @@ vi.mock("@/store/annotation", () => {
     colorSelectedAnnotations: (...args: any[]) =>
       mockColorSelectedAnnotations(...args),
     updateAnnotationName: (...args: any[]) => mockUpdateAnnotationName(...args),
-    hoveredAnnotationId: null,
+    get hoveredAnnotationId() {
+      return hoveredAnnotationIdRef.value;
+    },
+    set hoveredAnnotationId(value: string | null) {
+      hoveredAnnotationIdRef.value = value;
+    },
     setHoveredAnnotationId: (...args: any[]) =>
       mockSetHoveredAnnotationId(...args),
     getAnnotationFromId: (...args: any[]) => mockGetAnnotationFromId(...args),
@@ -187,8 +194,10 @@ function makeAnnotation(overrides: any = {}) {
   };
 }
 
+const mountedWrappers: ReturnType<typeof shallowMount>[] = [];
+
 function mountComponent(props: Record<string, unknown> = {}) {
-  return shallowMount(AnnotationList, {
+  const wrapper = shallowMount(AnnotationList, {
     props,
     global: {
       stubs: {
@@ -206,9 +215,17 @@ function mountComponent(props: Record<string, unknown> = {}) {
       },
     },
   });
+  mountedWrappers.push(wrapper);
+  return wrapper;
 }
 
 describe("AnnotationList", () => {
+  afterEach(() => {
+    while (mountedWrappers.length > 0) {
+      mountedWrappers.pop()?.unmount();
+    }
+  });
+
   beforeEach(() => {
     vi.restoreAllMocks();
     // Re-set mock functions after restoreAllMocks
@@ -1225,6 +1242,117 @@ describe("AnnotationList", () => {
       await wrapper.setProps({ visible: false });
       await wrapper.setProps({ visible: true });
       expect(mockFetchPage).toHaveBeenCalledTimes(2);
+    });
+
+    it("defers server hover auto-navigation while hidden and reconciles when shown", async () => {
+      (annotationStore as any).stubOnlyMode = true;
+      mockFetchPageContaining.mockClear();
+      mockFetchPage.mockClear();
+      const wrapper = mountComponent({ visible: false });
+      const vm = wrapper.vm as any;
+      const scrollIntoView = vi.fn();
+
+      // External hover while closed must not issue a /list anchor lookup.
+      (annotationStore as any).hoveredAnnotationId = "off-page";
+      await nextTick();
+      expect(mockFetchPageContaining).not.toHaveBeenCalled();
+
+      // Opening the palette reconciles the deferred hover navigation.
+      vm.setAnnotationRef("off-page", { scrollIntoView });
+      await wrapper.setProps({ visible: true });
+      await Promise.resolve();
+      await nextTick();
+      await nextTick();
+      expect(scrollIntoView).toHaveBeenCalledWith({
+        behavior: "smooth",
+        block: "nearest",
+      });
+
+      // Test off-page fetch path: hide, hover an unmounted id, then open.
+      mockFetchPageContaining.mockClear();
+      await wrapper.setProps({ visible: false });
+      (annotationStore as any).hoveredAnnotationId = "off-page-2";
+      await nextTick();
+      expect(mockFetchPageContaining).not.toHaveBeenCalled();
+
+      await wrapper.setProps({ visible: true });
+      await nextTick();
+      expect(mockFetchPageContaining).toHaveBeenCalledWith("off-page-2");
+    });
+
+    it("clears deferred hover navigation if hover is cleared while still hidden", async () => {
+      (annotationStore as any).stubOnlyMode = true;
+      mockFetchPageContaining.mockClear();
+      const wrapper = mountComponent({ visible: false });
+
+      (annotationStore as any).hoveredAnnotationId = "off-page";
+      await nextTick();
+      expect(mockFetchPageContaining).not.toHaveBeenCalled();
+
+      (annotationStore as any).hoveredAnnotationId = null;
+      await nextTick();
+
+      await wrapper.setProps({ visible: true });
+      await nextTick();
+      expect(mockFetchPageContaining).not.toHaveBeenCalled();
+    });
+
+    it("defers client-mode hover page navigation while hidden and reconciles when shown", async () => {
+      (filterStore as any).filteredAnnotations = Array.from(
+        { length: 15 },
+        (_, index) => makeAnnotation({ id: `ann${index + 1}` }),
+      );
+      const wrapper = mountComponent({ visible: false });
+      const vm = wrapper.vm as any;
+      const scrollIntoView = vi.fn();
+      expect(vm.page).toBe(1);
+
+      // Hovering an item on page 2 while hidden must not change the page.
+      (annotationStore as any).hoveredAnnotationId = "ann14";
+      await nextTick();
+      expect(vm.page).toBe(1);
+
+      // Opening the palette reconciles to page 2 and scrolls to the row.
+      vm.setAnnotationRef("ann14", { scrollIntoView });
+      await wrapper.setProps({ visible: true });
+      await nextTick();
+      expect(vm.page).toBe(2);
+      expect(scrollIntoView).toHaveBeenCalledWith({
+        behavior: "smooth",
+        block: "nearest",
+      });
+    });
+
+    it("refetches stale server page before running deferred hover navigation when both were deferred", async () => {
+      (annotationStore as any).stubOnlyMode = true;
+      const callOrder: string[] = [];
+      let finishRefetch!: () => void;
+      mockFetchPage.mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            callOrder.push("fetchPage");
+            finishRefetch = resolve;
+          }),
+      );
+      mockFetchPageContaining.mockImplementationOnce(async () => {
+        callOrder.push("fetchPageContaining");
+        return true;
+      });
+
+      const wrapper = mountComponent({ visible: false });
+      const vm = wrapper.vm as any;
+      vm.fetchServerPageWhenShown();
+      (annotationStore as any).hoveredAnnotationId = "off-page";
+      await nextTick();
+      expect(callOrder).toEqual([]);
+
+      await wrapper.setProps({ visible: true });
+      expect(callOrder).toEqual(["fetchPage"]);
+
+      finishRefetch();
+      await Promise.resolve();
+      await nextTick();
+      expect(callOrder).toEqual(["fetchPage", "fetchPageContaining"]);
     });
 
     it("onServerOptions is a no-op when options match the store state (mount dedup)", () => {

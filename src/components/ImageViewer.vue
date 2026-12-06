@@ -442,6 +442,23 @@ const samToolActive = computed(
 const objectSegmentationToolActive = computed(
   () => selectedToolType.value === ObjectSegmentationToolStateSymbol,
 );
+// Only SAM and object-segmentation click/box modes consume hover coordinate
+// previews (1-point `isMouseMovePreviewState` mouseState). Every other tool
+// — including no tool (Quick Lasso) and object-segmentation circle mode —
+// only consumes shift-drag captures started in `mouseDown`.
+const needsHoverPreview = computed(() => {
+  const toolState = selectedTool.value?.state;
+  if (!toolState) {
+    return false;
+  }
+  if (toolState.type === SamAnnotationToolStateSymbol) {
+    return true;
+  }
+  if (toolState.type === ObjectSegmentationToolStateSymbol) {
+    return toolState.selectionMode !== "circle";
+  }
+  return false;
+});
 // The status area hosts the loading overlay for both SAM-family tools (the
 // SAM annotation tool and the unified object-segmentation tool); the help
 // banner inside it is variant per tool.
@@ -1168,7 +1185,7 @@ function mouseDown(evt: MouseEvent, mapIdx: number) {
 }
 
 function mouseLeave() {
-  if (!mouseState.value || mouseState.value.isMouseMovePreviewState) {
+  if (mouseState.value?.isMouseMovePreviewState) {
     mouseState.value = null;
   }
 }
@@ -1217,6 +1234,21 @@ function mouseMove(evt: MouseEvent, mapIdx: number) {
     endMouseCapture("cancel");
   }
   if (!mouseState.value || mouseState.value.isMouseMovePreviewState) {
+    if (!needsHoverPreview.value) {
+      if (mouseState.value) {
+        mouseState.value = null;
+      }
+      // Object-segmentation circle mode still takes geoJSMap input even though
+      // it does not consume hover coordinate previews; keep samMapEntry aligned
+      // with the hovered map in unroll mode without DOM reads or mouseState churn.
+      if (hasGeoJSMapInput(selectedTool.value?.state)) {
+        const mapEntry = maps.value?.[mapIdx] ?? null;
+        if (mapEntry && samMapEntry.value !== mapEntry) {
+          samMapEntry.value = mapEntry;
+        }
+      }
+      return;
+    }
     // Create a preview mouse state
     const mapEntry = maps.value?.[mapIdx];
     const target = evt.target;
@@ -2322,6 +2354,12 @@ watch(selectedToolType, () => {
     selectedToolType.value === SamAnnotationToolStateSymbol;
 });
 
+watch(needsHoverPreview, (needed) => {
+  if (!needed && mouseState.value?.isMouseMovePreviewState) {
+    mouseState.value = null;
+  }
+});
+
 watch([readyLayersCount, readyLayersTotal], () => {
   progressStore.updateReactiveProgress({
     type: ProgressType.LAYER_CACHE,
@@ -2670,6 +2708,7 @@ defineExpose({
   },
   showSamToolHelpAlert,
   samToolActive,
+  needsHoverPreview,
   samLoadingMessages,
   samMapEntry,
   mouseState,
