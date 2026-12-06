@@ -1530,3 +1530,147 @@ describe("filters.analysisHistogramFilterSpec", () => {
     expect(spec.skipped).toEqual([]);
   });
 });
+
+describe("collectAnnotationsPassingNonGateFilters optimizations", () => {
+  beforeEach(async () => {
+    filters.resetFilterState();
+    filters.setOnlyCurrentFrame(false);
+    (annotationProxy as any).stubOnlyMode = false;
+    (annotationProxy as any).annotationsForIteration = [];
+    delete (annotationProxy as any).annotationStubs;
+    (annotationProxy as any).annotationCentroids = {};
+    (propertiesProxy as any).propertyValues = {};
+    const geo = (await import("geojs")).default;
+    (geo.util.pointInPolygon as any).mockReset().mockReturnValue(false);
+  });
+
+  it("returns annotationsForIteration directly without copying when no filter is active", () => {
+    const items = [makeStub("a"), makeStub("b"), makeStub("c")];
+    (annotationProxy as any).annotationsForIteration = items;
+
+    expect(filters.annotationsPassingNonGateFilters).toBe(
+      (annotationProxy as any).annotationsForIteration,
+    );
+    expect(filters.filteredAnnotations).toBe(
+      (annotationProxy as any).annotationsForIteration,
+    );
+  });
+
+  it("bounds analysisPopulation directly from annotationStubs in stubOnlyMode without materializing all stubs", () => {
+    const stubs = new Map<string, any>();
+    for (let i = 0; i < 50010; i++) {
+      stubs.set(`s-${i}`, makeStub(`s-${i}`));
+    }
+    let materialized = false;
+    (annotationProxy as any).stubOnlyMode = true;
+    (annotationProxy as any).annotationStubs = stubs;
+    Object.defineProperty(annotationMock, "annotationsForIteration", {
+      configurable: true,
+      get() {
+        materialized = true;
+        return [];
+      },
+    });
+    try {
+      const pop = filters.analysisPopulation;
+      expect(pop).toHaveLength(50001);
+      expect(pop[0].id).toBe("s-0");
+      expect(pop[50000].id).toBe("s-50000");
+      expect(materialized).toBe(false);
+    } finally {
+      Object.defineProperty(annotationMock, "annotationsForIteration", {
+        configurable: true,
+        writable: true,
+        value: [],
+      });
+    }
+  });
+
+  it("filters selectionFilter and unioned annotationIdFilters via pre-built Sets", () => {
+    (annotationProxy as any).annotationsForIteration = [
+      makeStub("a"),
+      makeStub("b"),
+      makeStub("c"),
+      makeStub("d"),
+    ];
+    (annotationProxy as any).selectedAnnotationIds = ["a", "b", "c"];
+    filters.addSelectionAsFilter();
+    expect(filters.filteredAnnotations.map((a: any) => a.id)).toEqual([
+      "a",
+      "b",
+      "c",
+    ]);
+
+    // Two enabled annotationIdFilters union together and AND with selectionFilter.
+    filters.newAnnotationIdFilter(["b"]);
+    filters.newAnnotationIdFilter(["c", "d"]);
+    expect(filters.filteredAnnotations.map((a: any) => a.id)).toEqual([
+      "b",
+      "c",
+    ]);
+
+    // Empty enabled annotationIdFilter matches nothing.
+    filters.clearSelection();
+    filters.removeAnnotationIdFilter("Annotation List Filter 0");
+    filters.removeAnnotationIdFilter("Annotation List Filter 0");
+    filters.newAnnotationIdFilter([]);
+    expect(filters.filteredAnnotations).toEqual([]);
+  });
+
+  it("rejects NaN values in numeric range property filters and matches Set values in categorical filters", () => {
+    (annotationProxy as any).annotationsForIteration = [
+      makeStub("ok"),
+      makeStub("nan"),
+      makeStub("out"),
+    ];
+    (propertiesProxy as any).propertyValues = {
+      ok: { p: { Area: 5, kind: "B" } },
+      nan: { p: { Area: Number.NaN, kind: "B" } },
+      out: { p: { Area: 50, kind: "C" } },
+    };
+    addAreaRangeFilter(0, 10);
+    filters.updatePropertyFilter({
+      id: "pf-kind",
+      propertyPath: ["p", "kind"],
+      range: { min: 0, max: 0 },
+      exclusive: false,
+      enabled: true,
+      valuesOrRange: PropertyFilterMode.Values,
+      values: ["A", "B"],
+    });
+
+    expect(filters.filteredAnnotations.map((a: any) => a.id)).toEqual(["ok"]);
+  });
+
+  it("rejects points outside an ROI bounding box before calling pointInPolygon", async () => {
+    const geo = (await import("geojs")).default;
+    const pip = geo.util.pointInPolygon as ReturnType<typeof vi.fn>;
+    pip.mockReturnValue(true);
+
+    (annotationProxy as any).annotationsForIteration = [
+      makeStub("outside-left"),
+      makeStub("outside-top"),
+      makeStub("inside"),
+      makeStub("on-edge"),
+    ];
+    (annotationProxy as any).annotationCentroids = {
+      "outside-left": { x: 5, y: 15 },
+      "outside-top": { x: 15, y: 25 },
+      inside: { x: 15, y: 15 },
+      "on-edge": { x: 10, y: 20 },
+    };
+
+    filters.newROIFilter();
+    filters.validateNewROIFilter([
+      { x: 10, y: 10 },
+      { x: 20, y: 10 },
+      { x: 20, y: 20 },
+      { x: 10, y: 20 },
+    ]);
+
+    const result = filters.filteredAnnotations.map((a: any) => a.id);
+    expect(result).toEqual(["inside", "on-edge"]);
+    // pointInPolygon must NOT be called for points outside the ROI bbox.
+    expect(pip).toHaveBeenCalledTimes(2);
+  });
+});

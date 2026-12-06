@@ -482,3 +482,130 @@ describe("filtersOutsideListSchema", () => {
     main.configuration = null;
   });
 });
+
+describe("hasActiveAnnotationFilters and hasActiveNonGateFilters", () => {
+  const GATE = {
+    categoryKeyVersion: 1 as const,
+    vertices: [
+      { x: 0, y: 0 },
+      { x: 1, y: 0 },
+      { x: 1, y: 1 },
+    ],
+    xCategories: null,
+    yCategories: null,
+  };
+
+  beforeEach(() => {
+    filters.resetFilterState();
+    filters.setOnlyCurrentFrame(false);
+  });
+
+  it("is false by default and ignores non-narrowing states", async () => {
+    const main = (await import("./index")).default as any;
+    expect(filters.hasActiveNonGateFilters).toBe(false);
+    expect(filters.hasActiveAnnotationFilters).toBe(false);
+
+    // Hidden-layer visibility does not narrow filteredAnnotations.
+    main.showAnnotationsFromHiddenLayers = false;
+    expect(filters.hasActiveNonGateFilters).toBe(false);
+    expect(filters.hasActiveAnnotationFilters).toBe(false);
+    main.showAnnotationsFromHiddenLayers = true;
+
+    // An in-progress ROI filter (emptyROIFilter) narrows nothing yet.
+    filters.newROIFilter();
+    expect(filters.hasActiveNonGateFilters).toBe(false);
+    expect(filters.hasActiveAnnotationFilters).toBe(false);
+    filters.cancelROISelection();
+
+    // A drawn gate whose ids are unresolved narrows nothing yet.
+    filters.addAnalysisPlot("p1");
+    filters.setAnalysisPlotGate({ id: "p1", gate: GATE });
+    expect(filters.hasActiveNonGateFilters).toBe(false);
+    expect(filters.hasActiveAnnotationFilters).toBe(false);
+  });
+
+  it("turns true for each non-gate filter kind and false again when disabled", () => {
+    // onlyCurrentFrame
+    filters.setOnlyCurrentFrame(true);
+    expect(filters.hasActiveNonGateFilters).toBe(true);
+    expect(filters.hasActiveAnnotationFilters).toBe(true);
+    filters.setOnlyCurrentFrame(false);
+    expect(filters.hasActiveAnnotationFilters).toBe(false);
+
+    // selectionFilter
+    filters.addSelectionAsFilter();
+    expect(filters.hasActiveNonGateFilters).toBe(true);
+    expect(filters.hasActiveAnnotationFilters).toBe(true);
+    filters.clearSelection();
+    expect(filters.hasActiveAnnotationFilters).toBe(false);
+
+    // tagFilter
+    filters.setTagFilter({
+      id: "tagFilter",
+      exclusive: false,
+      enabled: true,
+      tags: ["cell"],
+    });
+    expect(filters.hasActiveNonGateFilters).toBe(true);
+    expect(filters.hasActiveAnnotationFilters).toBe(true);
+    filters.setTagFilter({
+      id: "tagFilter",
+      exclusive: false,
+      enabled: false,
+      tags: ["cell"],
+    });
+    expect(filters.hasActiveAnnotationFilters).toBe(false);
+
+    // propertyFilter
+    filters.updatePropertyFilter({
+      id: "pf1",
+      propertyPath: ["p", "Area"],
+      range: { min: 0, max: 10 },
+      exclusive: false,
+      enabled: true,
+      valuesOrRange: PropertyFilterMode.Range,
+    });
+    expect(filters.hasActiveNonGateFilters).toBe(true);
+    expect(filters.hasActiveAnnotationFilters).toBe(true);
+    filters.updatePropertyFilter({
+      id: "pf1",
+      propertyPath: ["p", "Area"],
+      range: { min: 0, max: 10 },
+      exclusive: false,
+      enabled: false,
+      valuesOrRange: PropertyFilterMode.Range,
+    });
+    expect(filters.hasActiveAnnotationFilters).toBe(false);
+
+    // roiFilter
+    filters.newROIFilter();
+    filters.validateNewROIFilter([
+      { x: 0, y: 0 },
+      { x: 10, y: 0 },
+      { x: 10, y: 10 },
+    ]);
+    expect(filters.hasActiveNonGateFilters).toBe(true);
+    expect(filters.hasActiveAnnotationFilters).toBe(true);
+    filters.toggleRoiFilterEnabled("Region Filter 0");
+    expect(filters.hasActiveAnnotationFilters).toBe(false);
+
+    // annotationIdFilter
+    filters.newAnnotationIdFilter(["a"]);
+    expect(filters.hasActiveNonGateFilters).toBe(true);
+    expect(filters.hasActiveAnnotationFilters).toBe(true);
+    filters.toggleAnnotationIdFilterEnabled("Annotation List Filter 0");
+    expect(filters.hasActiveAnnotationFilters).toBe(false);
+  });
+
+  it("reflects resolved enabled analysis gates in hasActiveAnnotationFilters only", () => {
+    filters.addAnalysisPlot("p1");
+    filters.setAnalysisPlotGate({ id: "p1", gate: GATE });
+    filters.setAnalysisGateIds({ p1: [] });
+    // Even an empty resolved gate IS an active filter (matches 0 objects).
+    expect(filters.hasActiveNonGateFilters).toBe(false);
+    expect(filters.hasActiveAnnotationFilters).toBe(true);
+
+    filters.toggleAnalysisPlotGateEnabled("p1");
+    expect(filters.hasActiveAnnotationFilters).toBe(false);
+  });
+});
