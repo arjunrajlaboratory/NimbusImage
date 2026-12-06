@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import setFrameQuad, {
+  cancelFrameQuad,
   ISetQuadStatusOptions,
   MAX_CONCURRENT_QUAD_LOADS,
 } from "./setFrameQuad";
@@ -664,6 +665,234 @@ describe("setFrameQuad", () => {
     expect(layerB.setFrameQuad!.status!.loaded).toBe(true);
     expect(layerB.setFrameQuad!.status!.loadedCount).toBe(6);
     expect(mockProgressComplete).toHaveBeenCalledWith("progress-B");
+  });
+
+  it("evicts a canceled queued layer immediately so a newer layer proceeds first through the shared semaphore", async () => {
+    mockProgressCreate
+      .mockResolvedValueOnce("progress-blocker")
+      .mockResolvedValueOnce("progress-A")
+      .mockResolvedValueOnce("progress-B");
+
+    const layerBlocker = makeLayer();
+    const layerA = makeLayer();
+    const layerB = makeLayer();
+
+    const promiseBlocker = setFrameQuad(
+      makeTileInfo("CH0"),
+      layerBlocker,
+      makeQuadInfo(makeQuadData(4), {
+        baseUrl: "http://localhost:8080/api/v1/item/blocker/tiles",
+      }),
+      {},
+    );
+    const promiseA = setFrameQuad(
+      makeTileInfo("DAPI"),
+      layerA,
+      makeQuadInfo(makeQuadData(6), {
+        baseUrl: "http://localhost:8080/api/v1/item/itemA/tiles",
+      }),
+      {},
+    );
+    const promiseB = setFrameQuad(
+      makeTileInfo("GFP"),
+      layerB,
+      makeQuadInfo(makeQuadData(6), {
+        baseUrl: "http://localhost:8080/api/v1/item/itemB/tiles",
+      }),
+      {},
+    );
+    layerA.setFrameQuad!(0);
+    layerB.setFrameQuad!(0);
+    await flushMicrotasks();
+
+    // Blocker holds all 4 slots; Layer A is queued ahead of Layer B
+    expect(FakeImage.instances).toHaveLength(MAX_CONCURRENT_QUAD_LOADS);
+    expect(layerA.setFrameQuad!.status!.images).toHaveLength(0);
+    expect(layerB.setFrameQuad!.status!.images).toHaveLength(0);
+
+    // Cancel queued Layer A -> evicted immediately and progress cleaned up without waiting for blocker
+    cancelFrameQuad(layerA);
+    await promiseA;
+
+    expect(layerA.setFrameQuad!.status!.loaded).toBe(false);
+    expect(layerA.setFrameQuad!.status!.loadedCount).toBe(0);
+    expect(layerA.setFrameQuad!.status!.images).toHaveLength(0);
+    expect(layerA.draw).not.toHaveBeenCalled();
+    expect(mockProgressComplete).toHaveBeenCalledWith("progress-A");
+
+    // Settle blocker's 4 images -> all 4 freed slots go straight to Layer B (0 images started for Layer A)
+    for (let i = 0; i < 4; i += 1) {
+      FakeImage.instances[i].triggerLoad();
+    }
+    await promiseBlocker;
+    await flushMicrotasks();
+
+    expect(layerA.setFrameQuad!.status!.images).toHaveLength(0);
+    expect(layerB.setFrameQuad!.status!.images).toHaveLength(
+      MAX_CONCURRENT_QUAD_LOADS,
+    );
+    expect(FakeImage.inFlight).toBe(MAX_CONCURRENT_QUAD_LOADS);
+
+    // Drain Layer B's 6 images
+    for (let i = 4; i < 10; i += 1) {
+      FakeImage.instances[i].triggerLoad();
+      await flushMicrotasks();
+    }
+    await promiseB;
+
+    expect(FakeImage.instances).toHaveLength(10); // 4 blocker + 6 Layer B, 0 Layer A
+    expect(FakeImage.maxInFlight).toBe(MAX_CONCURRENT_QUAD_LOADS);
+    expect(layerB.setFrameQuad!.status!.loaded).toBe(true);
+    expect(layerB.setFrameQuad!.status!.loadedCount).toBe(6);
+    expect(layerB.draw).toHaveBeenCalledTimes(1);
+    expect(mockProgressComplete).toHaveBeenCalledWith("progress-B");
+  });
+
+  it("stops remaining images on a layer canceled mid-load and hands freed slots to a waiting layer", async () => {
+    mockProgressCreate
+      .mockResolvedValueOnce("progress-A")
+      .mockResolvedValueOnce("progress-B");
+
+    const layerA = makeLayer();
+    const layerB = makeLayer();
+
+    const promiseA = setFrameQuad(
+      makeTileInfo("DAPI"),
+      layerA,
+      makeQuadInfo(makeQuadData(6), {
+        baseUrl: "http://localhost:8080/api/v1/item/itemA/tiles",
+      }),
+      {},
+    );
+    const promiseB = setFrameQuad(
+      makeTileInfo("GFP"),
+      layerB,
+      makeQuadInfo(makeQuadData(4), {
+        baseUrl: "http://localhost:8080/api/v1/item/itemB/tiles",
+      }),
+      {},
+    );
+    layerA.setFrameQuad!(0);
+    layerB.setFrameQuad!(0);
+    await flushMicrotasks();
+
+    expect(FakeImage.instances).toHaveLength(MAX_CONCURRENT_QUAD_LOADS);
+
+    // Cancel Layer A while its first 4 images are in flight
+    cancelFrameQuad(layerA);
+
+    // Settle Layer A's 4 in-flight images -> remaining 2 never start, slots go straight to Layer B
+    for (let i = 0; i < 4; i += 1) {
+      FakeImage.instances[i].triggerLoad();
+    }
+    await promiseA;
+    await flushMicrotasks();
+
+    expect(layerA.setFrameQuad!.status!.loaded).toBe(false);
+    expect(layerA.setFrameQuad!.status!.loadedCount).toBe(0);
+    expect(layerA.draw).not.toHaveBeenCalled();
+    expect(mockProgressComplete).toHaveBeenCalledWith("progress-A");
+    expect(FakeImage.instances).toHaveLength(8); // 4 in-flight from A + 4 from B
+    expect(FakeImage.inFlight).toBe(4);
+
+    // Drain Layer B's 4 images
+    for (let i = 4; i < 8; i += 1) {
+      FakeImage.instances[i].triggerLoad();
+    }
+    await promiseB;
+
+    expect(layerB.setFrameQuad!.status!.loaded).toBe(true);
+    expect(layerB.setFrameQuad!.status!.loadedCount).toBe(4);
+    expect(layerB.draw).toHaveBeenCalledTimes(1);
+    expect(mockProgressComplete).toHaveBeenCalledWith("progress-B");
+  });
+
+  it("automatically cancels a previous quad load when setFrameQuad is re-invoked on the same layer", async () => {
+    mockProgressCreate
+      .mockResolvedValueOnce("progress-1")
+      .mockResolvedValueOnce("progress-2");
+
+    const layer = makeLayer();
+    const firstPromise = setFrameQuad(
+      makeTileInfo("DAPI"),
+      layer,
+      makeQuadInfo(makeQuadData(6), {
+        baseUrl: "http://localhost:8080/api/v1/item/old/tiles",
+      }),
+      {},
+    );
+    const firstStatus = layer.setFrameQuad!.status!;
+    layer.setFrameQuad!(0);
+    await flushMicrotasks();
+
+    expect(FakeImage.instances).toHaveLength(4);
+
+    // Re-invoke setFrameQuad on the same layer -> cancels first load
+    const secondPromise = setFrameQuad(
+      makeTileInfo("GFP"),
+      layer,
+      makeQuadInfo(makeQuadData(4), {
+        baseUrl: "http://localhost:8080/api/v1/item/new/tiles",
+      }),
+      {},
+    );
+    const secondStatus = layer.setFrameQuad!.status!;
+    layer.setFrameQuad!(0);
+    await flushMicrotasks();
+
+    // Settle the 4 already-in-flight images from the first load
+    for (let i = 0; i < 4; i += 1) {
+      FakeImage.instances[i].triggerLoad();
+    }
+    await firstPromise;
+    await flushMicrotasks();
+
+    expect(firstStatus.loaded).toBe(false);
+    expect(firstStatus.loadedCount).toBe(0);
+    expect(mockProgressComplete).toHaveBeenCalledWith("progress-1");
+    expect(layer.draw).not.toHaveBeenCalled();
+
+    // Freed slots start the second load's 4 images (first load's remaining 2 never start)
+    expect(FakeImage.instances).toHaveLength(8);
+    expect(secondStatus.images).toHaveLength(4);
+
+    for (let i = 4; i < 8; i += 1) {
+      FakeImage.instances[i].triggerLoad();
+    }
+    await secondPromise;
+
+    expect(secondStatus.loaded).toBe(true);
+    expect(secondStatus.loadedCount).toBe(4);
+    expect(mockProgressComplete).toHaveBeenCalledWith("progress-2");
+    expect(layer.draw).toHaveBeenCalledTimes(1);
+  });
+
+  it("cancels cleanly before restRequest resolves without creating progress or images", async () => {
+    let resolveRest!: (value: ReturnType<typeof makeQuadData>) => void;
+    const restRequest = vi.fn(
+      () =>
+        new Promise<ReturnType<typeof makeQuadData>>((resolve) => {
+          resolveRest = resolve;
+        }),
+    );
+    const layer = makeLayer();
+    const promise = setFrameQuad(
+      makeTileInfo("DAPI"),
+      layer,
+      makeQuadInfo(makeQuadData(4), { restRequest }),
+      {},
+    );
+    layer.setFrameQuad!(0);
+
+    // Cancel synchronously while quad_info request is still pending
+    cancelFrameQuad(layer);
+    resolveRest(makeQuadData(4));
+    await promise;
+
+    expect(mockProgressCreate).not.toHaveBeenCalled();
+    expect(FakeImage.instances).toHaveLength(0);
+    expect(layer.setFrameQuad!.status!.loaded).toBe(false);
+    expect(layer.draw).not.toHaveBeenCalled();
   });
 
   it("handles empty src list and respects redrawOnFirstLoad=false and adjustMinLevel", async () => {
