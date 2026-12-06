@@ -4586,10 +4586,20 @@ function unbindTimelapseEvents(layer: IGeoJSAnnotationLayer | undefined) {
 }
 
 const hoverValueGuard = createSequenceGuard();
+// High-water mark of applied or invalidated hover-value tokens. Checking
+// `token > lastAppliedHoverValueToken` (rather than `isCurrent(token)`) lets
+// in-order responses update the readout during a sustained sweep even when
+// request latency exceeds the 100ms `maxWait`, while still dropping out-of-order
+// responses and anything started before disable / dataset switch / unmount.
+let lastAppliedHoverValueToken = 0;
+
+function invalidateHoverValueRequests() {
+  lastAppliedHoverValueToken = hoverValueGuard.next();
+}
 
 function updateValueOnHover() {
   handleValueOnMouseMoveDebounce.cancel();
-  hoverValueGuard.next();
+  invalidateHoverValueRequests();
   store.setHoverValue(null);
   if (valueOnHover.value) {
     props.annotationLayer.geoOn(geojs.event.mousemove, handleValueOnMouseMove);
@@ -4606,6 +4616,7 @@ async function handleValueOnMouseMoveNoDebounce(e: any) {
   const token = hoverValueGuard.next();
   const requestDatasetId = dataset.value?.id;
   if (!requestDatasetId || !valueOnHover.value) {
+    lastAppliedHoverValueToken = token;
     return;
   }
 
@@ -4621,11 +4632,13 @@ async function handleValueOnMouseMoveNoDebounce(e: any) {
   }
 
   if (frameIndices.length === 0) {
+    lastAppliedHoverValueToken = token;
     return;
   }
 
   const firstImage = store.getImagesFromLayer(validLayers.value[0])[0];
   if (!firstImage) {
+    lastAppliedHoverValueToken = token;
     return;
   }
 
@@ -4640,12 +4653,13 @@ async function handleValueOnMouseMoveNoDebounce(e: any) {
     );
 
     if (
-      !hoverValueGuard.isCurrent(token) ||
+      token <= lastAppliedHoverValueToken ||
       !valueOnHover.value ||
       dataset.value?.id !== requestDatasetId
     ) {
       return;
     }
+    lastAppliedHoverValueToken = token;
 
     const values: { [layerId: string]: number[] } = {};
     for (const pixel of pixelData) {
@@ -5525,7 +5539,7 @@ watch(
   () => dataset.value?.id,
   () => {
     handleValueOnMouseMoveDebounce.cancel();
-    hoverValueGuard.next();
+    invalidateHoverValueRequests();
     store.setHoverValue(null);
   },
 );
@@ -5588,7 +5602,7 @@ onBeforeUnmount(() => {
   drawAnnotations.cancel();
   drawTooltips.cancel();
   handleValueOnMouseMoveDebounce.cancel();
-  hoverValueGuard.next();
+  invalidateHoverValueRequests();
   handleLineScanMouseMove.cancel();
   // Other viewers may still be showing the linescan tool and this line
   lineScanStore.viewerUnmounted(lineScanViewerId);

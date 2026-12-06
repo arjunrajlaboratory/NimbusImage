@@ -8375,6 +8375,54 @@ describe("AnnotationViewer", () => {
         expect(mockedStore.setHoverValue).not.toHaveBeenCalled();
       });
 
+      it("applies in-order responses during a slow (>100ms) sweep without starving the readout", async () => {
+        setupHoverPixelFetch();
+        let resolveFirst!: (val: any) => void;
+        let resolveSecond!: (val: any) => void;
+        getPixelValuesMock()
+          .mockImplementationOnce(
+            () =>
+              new Promise((r) => {
+                resolveFirst = r;
+              }),
+          )
+          .mockImplementationOnce(
+            () =>
+              new Promise((r) => {
+                resolveSecond = r;
+              }),
+          );
+
+        wrapper = mountComponent();
+        mockedStore.setHoverValue.mockClear();
+        const vm = wrapper.vm as any;
+
+        // Sweep triggers Request 1 at t=100 and Request 2 at t=200 while Request 1 is still in flight
+        for (let step = 0; step < 8; step++) {
+          vm.handleValueOnMouseMove({ geo: { x: step * 10, y: step * 5 } });
+          vi.advanceTimersByTime(25);
+        }
+        expect(getPixelValuesMock()).toHaveBeenCalledTimes(2);
+
+        // Request 1 resolves first (in order) even though Request 2 has already started:
+        // it must still update the readout rather than being starved.
+        resolveFirst([{ frame: 0, value: [111] }]);
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(mockedStore.setHoverValue).toHaveBeenCalledWith({
+          layer1: [111],
+        });
+
+        // Request 2 then resolves and updates the readout again.
+        mockedStore.setHoverValue.mockClear();
+        resolveSecond([{ frame: 0, value: [222] }]);
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(mockedStore.setHoverValue).toHaveBeenCalledWith({
+          layer1: [222],
+        });
+      });
+
       it("drops an in-flight response and cancels pending debounce when valueOnHover is turned off", async () => {
         setupHoverPixelFetch();
         let resolveReq!: (val: any) => void;
