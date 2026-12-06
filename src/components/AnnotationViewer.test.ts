@@ -8231,5 +8231,329 @@ describe("AnnotationViewer", () => {
         expect(lineScanStore.toolLineType).toBe("freehand");
       });
     });
+
+    describe("valueOnHover debounce and stale-response guard", () => {
+      const getPixelValuesMock = () =>
+        vi.mocked(mockedStore.api.getPixelValuesForAllLayers);
+
+      function setupHoverPixelFetch() {
+        mockedStore.dataset = {
+          id: "ds1",
+          channels: [0],
+          xy: [0],
+          z: [0],
+          time: [0],
+          anyImage: vi.fn().mockReturnValue(null),
+        } as any;
+        mockedStore.layers = [
+          {
+            id: "layer1",
+            channel: 0,
+            visible: true,
+            xy: { type: "current", value: null },
+            z: { type: "current", value: null },
+            time: { type: "current", value: null },
+          } as any,
+        ];
+        mockedStore.valueOnHover = true;
+        mockedStore.getImagesFromLayer.mockReturnValue([
+          { frameIndex: 0, item: { _id: "item1" } },
+        ] as any);
+        mockedStore.setHoverValue.mockClear();
+        getPixelValuesMock().mockClear();
+      }
+
+      it("debounces hover pixel requests by 100ms instead of 15ms", async () => {
+        setupHoverPixelFetch();
+        getPixelValuesMock().mockResolvedValue([{ frame: 0, value: [42] }]);
+        wrapper = mountComponent();
+        mockedStore.setHoverValue.mockClear();
+        const vm = wrapper.vm as any;
+
+        vm.handleValueOnMouseMove({ geo: { x: 10, y: 20 } });
+        vi.advanceTimersByTime(50);
+        expect(getPixelValuesMock()).not.toHaveBeenCalled();
+
+        // Another move within the 100ms window coalesces into a single request
+        // that fires at maxWait (100ms from the first move) with the latest coords.
+        vm.handleValueOnMouseMove({ geo: { x: 30, y: 40 } });
+        vi.advanceTimersByTime(49);
+        expect(getPixelValuesMock()).not.toHaveBeenCalled();
+
+        vi.advanceTimersByTime(1);
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(getPixelValuesMock()).toHaveBeenCalledTimes(1);
+        expect(getPixelValuesMock()).toHaveBeenCalledWith("item1", 30, 40, [0]);
+        expect(mockedStore.setHoverValue).toHaveBeenCalledWith({
+          layer1: [42],
+        });
+      });
+
+      it("keeps sampling at maxWait (100ms) during a sustained cursor sweep", async () => {
+        setupHoverPixelFetch();
+        getPixelValuesMock().mockResolvedValue([{ frame: 0, value: [12] }]);
+        wrapper = mountComponent();
+        mockedStore.setHoverValue.mockClear();
+        const vm = wrapper.vm as any;
+
+        // Continuous 25ms mousemoves (40 Hz) for 250ms: without maxWait a
+        // trailing-only 100ms debounce would fire 0 times until the cursor stops.
+        for (let step = 0; step < 10; step++) {
+          vm.handleValueOnMouseMove({ geo: { x: step * 10, y: step * 5 } });
+          vi.advanceTimersByTime(25);
+        }
+        await Promise.resolve();
+        await Promise.resolve();
+
+        // Fires at 100ms and 200ms during the sweep (<= 10 req/s)
+        expect(getPixelValuesMock()).toHaveBeenCalledTimes(2);
+        expect(getPixelValuesMock()).toHaveBeenNthCalledWith(
+          1,
+          "item1",
+          30,
+          15,
+          [0],
+        );
+        expect(getPixelValuesMock()).toHaveBeenNthCalledWith(
+          2,
+          "item1",
+          70,
+          35,
+          [0],
+        );
+
+        // Once the cursor pauses, the final trailing sample lands
+        vi.advanceTimersByTime(100);
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(getPixelValuesMock()).toHaveBeenCalledTimes(3);
+        expect(getPixelValuesMock()).toHaveBeenLastCalledWith("item1", 90, 45, [
+          0,
+        ]);
+      });
+
+      it("drops out-of-order stale responses so older pixels never overwrite newer ones", async () => {
+        setupHoverPixelFetch();
+        let resolveFirst!: (val: any) => void;
+        let resolveSecond!: (val: any) => void;
+        getPixelValuesMock()
+          .mockImplementationOnce(
+            () =>
+              new Promise((r) => {
+                resolveFirst = r;
+              }),
+          )
+          .mockImplementationOnce(
+            () =>
+              new Promise((r) => {
+                resolveSecond = r;
+              }),
+          );
+
+        wrapper = mountComponent();
+        mockedStore.setHoverValue.mockClear();
+        const vm = wrapper.vm as any;
+
+        const p1 = vm.handleValueOnMouseMoveNoDebounce({
+          geo: { x: 1, y: 1 },
+        });
+        const p2 = vm.handleValueOnMouseMoveNoDebounce({
+          geo: { x: 2, y: 2 },
+        });
+
+        resolveSecond([{ frame: 0, value: [200] }]);
+        await p2;
+        expect(mockedStore.setHoverValue).toHaveBeenCalledWith({
+          layer1: [200],
+        });
+
+        mockedStore.setHoverValue.mockClear();
+        resolveFirst([{ frame: 0, value: [100] }]);
+        await p1;
+        expect(mockedStore.setHoverValue).not.toHaveBeenCalled();
+      });
+
+      it("applies in-order responses during a slow (>100ms) sweep without starving the readout", async () => {
+        setupHoverPixelFetch();
+        let resolveFirst!: (val: any) => void;
+        let resolveSecond!: (val: any) => void;
+        getPixelValuesMock()
+          .mockImplementationOnce(
+            () =>
+              new Promise((r) => {
+                resolveFirst = r;
+              }),
+          )
+          .mockImplementationOnce(
+            () =>
+              new Promise((r) => {
+                resolveSecond = r;
+              }),
+          );
+
+        wrapper = mountComponent();
+        mockedStore.setHoverValue.mockClear();
+        const vm = wrapper.vm as any;
+
+        // Sweep triggers Request 1 at t=100 and Request 2 at t=200 while Request 1 is still in flight
+        for (let step = 0; step < 8; step++) {
+          vm.handleValueOnMouseMove({ geo: { x: step * 10, y: step * 5 } });
+          vi.advanceTimersByTime(25);
+        }
+        expect(getPixelValuesMock()).toHaveBeenCalledTimes(2);
+
+        // Request 1 resolves first (in order) even though Request 2 has already started:
+        // it must still update the readout rather than being starved.
+        resolveFirst([{ frame: 0, value: [111] }]);
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(mockedStore.setHoverValue).toHaveBeenCalledWith({
+          layer1: [111],
+        });
+
+        // Request 2 then resolves and updates the readout again.
+        mockedStore.setHoverValue.mockClear();
+        resolveSecond([{ frame: 0, value: [222] }]);
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(mockedStore.setHoverValue).toHaveBeenCalledWith({
+          layer1: [222],
+        });
+      });
+
+      it("drops an in-flight response and cancels pending debounce when valueOnHover is turned off", async () => {
+        setupHoverPixelFetch();
+        let resolveReq!: (val: any) => void;
+        getPixelValuesMock().mockImplementationOnce(
+          () =>
+            new Promise((r) => {
+              resolveReq = r;
+            }),
+        );
+
+        wrapper = mountComponent();
+        const vm = wrapper.vm as any;
+
+        const inFlight = vm.handleValueOnMouseMoveNoDebounce({
+          geo: { x: 5, y: 5 },
+        });
+        vm.handleValueOnMouseMove({ geo: { x: 6, y: 6 } });
+
+        mockedStore.valueOnHover = false;
+        await wrapper.vm.$nextTick();
+        mockedStore.setHoverValue.mockClear();
+        getPixelValuesMock().mockClear();
+
+        // Pending debounce was canceled
+        vi.advanceTimersByTime(150);
+        expect(getPixelValuesMock()).not.toHaveBeenCalled();
+
+        // Late in-flight response is dropped
+        resolveReq([{ frame: 0, value: [99] }]);
+        await inFlight;
+        expect(mockedStore.setHoverValue).not.toHaveBeenCalled();
+      });
+
+      it("drops an in-flight response that resolves after unmount", async () => {
+        setupHoverPixelFetch();
+        let resolveReq!: (val: any) => void;
+        getPixelValuesMock().mockImplementationOnce(
+          () =>
+            new Promise((r) => {
+              resolveReq = r;
+            }),
+        );
+
+        wrapper = mountComponent();
+        mockedStore.setHoverValue.mockClear();
+        const vm = wrapper.vm as any;
+
+        const inFlight = vm.handleValueOnMouseMoveNoDebounce({
+          geo: { x: 7, y: 8 },
+        });
+
+        wrapper.unmount();
+        wrapper = undefined as any;
+
+        resolveReq([{ frame: 0, value: [77] }]);
+        await inFlight;
+        expect(mockedStore.setHoverValue).not.toHaveBeenCalled();
+      });
+
+      it("invalidates an in-flight hover fetch when a subsequent call returns early (e.g. layers cleared)", async () => {
+        setupHoverPixelFetch();
+        let resolveFirst!: (val: any) => void;
+        getPixelValuesMock().mockImplementationOnce(
+          () =>
+            new Promise((r) => {
+              resolveFirst = r;
+            }),
+        );
+
+        wrapper = mountComponent();
+        mockedStore.setHoverValue.mockClear();
+        const vm = wrapper.vm as any;
+
+        const inFlight = vm.handleValueOnMouseMoveNoDebounce({
+          geo: { x: 10, y: 10 },
+        });
+
+        // Layers disappear -> second call exits early at frameIndices.length === 0
+        // but must still advance hoverValueGuard so the earlier fetch is dropped.
+        mockedStore.getImagesFromLayer.mockReturnValue([]);
+        await vm.handleValueOnMouseMoveNoDebounce({ geo: { x: 12, y: 12 } });
+        expect(getPixelValuesMock()).toHaveBeenCalledTimes(1);
+
+        resolveFirst([{ frame: 0, value: [55] }]);
+        await inFlight;
+        expect(mockedStore.setHoverValue).not.toHaveBeenCalled();
+      });
+
+      it("cancels pending debounce, clears readout, and drops in-flight response on dataset switch", async () => {
+        setupHoverPixelFetch();
+        let resolveOldDataset!: (val: any) => void;
+        getPixelValuesMock().mockImplementationOnce(
+          () =>
+            new Promise((r) => {
+              resolveOldDataset = r;
+            }),
+        );
+
+        wrapper = mountComponent();
+        mockedStore.setHoverValue.mockClear();
+        const vm = wrapper.vm as any;
+
+        const inFlight = vm.handleValueOnMouseMoveNoDebounce({
+          geo: { x: 1, y: 2 },
+        });
+        vm.handleValueOnMouseMove({ geo: { x: 3, y: 4 } });
+
+        // Switch to another dataset mid-flight
+        mockedStore.dataset = {
+          id: "ds2",
+          channels: [0],
+          xy: [0],
+          z: [0],
+          time: [0],
+          anyImage: vi.fn().mockReturnValue(null),
+        } as any;
+        await wrapper.vm.$nextTick();
+
+        expect(mockedStore.setHoverValue).toHaveBeenCalledWith(null);
+        mockedStore.setHoverValue.mockClear();
+        getPixelValuesMock().mockClear();
+
+        // Pending debounce from ds1 was canceled
+        vi.advanceTimersByTime(150);
+        expect(getPixelValuesMock()).not.toHaveBeenCalled();
+
+        // Late response from ds1 is dropped
+        resolveOldDataset([{ frame: 0, value: [88] }]);
+        await inFlight;
+        expect(mockedStore.setHoverValue).not.toHaveBeenCalled();
+      });
+    });
   });
 });

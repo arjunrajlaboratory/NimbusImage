@@ -132,6 +132,7 @@ import type { TAnnotationOrStub, IAnnotationStub } from "@/store/model";
 import { isHydratedAnnotation } from "@/store/model";
 
 import { logError, logWarning } from "@/utils/log";
+import { createSequenceGuard } from "@/utils/sequenceGuard";
 
 import {
   pointDistance,
@@ -4584,7 +4585,21 @@ function unbindTimelapseEvents(layer: IGeoJSAnnotationLayer | undefined) {
   layer.geoOff(geojs.event.mouseclick, handleTimelapseAnnotationClick);
 }
 
+const hoverValueGuard = createSequenceGuard();
+// High-water mark of applied or invalidated hover-value tokens. Checking
+// `token > lastAppliedHoverValueToken` (rather than `isCurrent(token)`) lets
+// in-order responses update the readout during a sustained sweep even when
+// request latency exceeds the 100ms `maxWait`, while still dropping out-of-order
+// responses and anything started before disable / dataset switch / unmount.
+let lastAppliedHoverValueToken = 0;
+
+function invalidateHoverValueRequests() {
+  lastAppliedHoverValueToken = hoverValueGuard.next();
+}
+
 function updateValueOnHover() {
+  handleValueOnMouseMoveDebounce.cancel();
+  invalidateHoverValueRequests();
   store.setHoverValue(null);
   if (valueOnHover.value) {
     props.annotationLayer.geoOn(geojs.event.mousemove, handleValueOnMouseMove);
@@ -4598,7 +4613,10 @@ function handleValueOnMouseMove(e: any) {
 }
 
 async function handleValueOnMouseMoveNoDebounce(e: any) {
-  if (!dataset.value) {
+  const token = hoverValueGuard.next();
+  const requestDatasetId = dataset.value?.id;
+  if (!requestDatasetId || !valueOnHover.value) {
+    lastAppliedHoverValueToken = token;
     return;
   }
 
@@ -4614,11 +4632,13 @@ async function handleValueOnMouseMoveNoDebounce(e: any) {
   }
 
   if (frameIndices.length === 0) {
+    lastAppliedHoverValueToken = token;
     return;
   }
 
   const firstImage = store.getImagesFromLayer(validLayers.value[0])[0];
   if (!firstImage) {
+    lastAppliedHoverValueToken = token;
     return;
   }
 
@@ -4631,6 +4651,15 @@ async function handleValueOnMouseMoveNoDebounce(e: any) {
       e.geo.y,
       frameIndices,
     );
+
+    if (
+      token <= lastAppliedHoverValueToken ||
+      !valueOnHover.value ||
+      dataset.value?.id !== requestDatasetId
+    ) {
+      return;
+    }
+    lastAppliedHoverValueToken = token;
 
     const values: { [layerId: string]: number[] } = {};
     for (const pixel of pixelData) {
@@ -4646,13 +4675,20 @@ async function handleValueOnMouseMoveNoDebounce(e: any) {
       store.setHoverValue(values);
     }
   } catch (error) {
-    logError("Error fetching pixel values:", error);
+    if (
+      hoverValueGuard.isCurrent(token) &&
+      valueOnHover.value &&
+      dataset.value?.id === requestDatasetId
+    ) {
+      logError("Error fetching pixel values:", error);
+    }
   }
 }
 
 const handleValueOnMouseMoveDebounce = debounce(
   handleValueOnMouseMoveNoDebounce,
-  15,
+  THROTTLE,
+  { maxWait: THROTTLE },
 );
 
 function addHoverCallback() {
@@ -5497,6 +5533,17 @@ watch([() => props.annotationLayer, valueOnHover], () => {
   updateValueOnHover();
 });
 
+// Switching datasets invalidates any pending or in-flight pixel readout from
+// the outgoing dataset and clears the displayed hover value.
+watch(
+  () => dataset.value?.id,
+  () => {
+    handleValueOnMouseMoveDebounce.cancel();
+    invalidateHoverValueRequests();
+    store.setHoverValue(null);
+  },
+);
+
 // Interaction layer
 watch(
   () => props.interactionLayer,
@@ -5555,6 +5602,7 @@ onBeforeUnmount(() => {
   drawAnnotations.cancel();
   drawTooltips.cancel();
   handleValueOnMouseMoveDebounce.cancel();
+  invalidateHoverValueRequests();
   handleLineScanMouseMove.cancel();
   // Other viewers may still be showing the linescan tool and this line
   lineScanStore.viewerUnmounted(lineScanViewerId);
