@@ -117,6 +117,7 @@ describe("RenderCoverageIndicator", () => {
     mocks.openAnnotationBrowserTab.mockClear();
     mocks.drawAnnotations = true;
     mocks.constraints = [];
+    mocks.stubs = new Map();
     mocks.stubOnlyMode = true;
     mocks.visibilitySuppressed = false;
     mocks.viewportRenderedCount = 826;
@@ -257,6 +258,10 @@ describe("RenderCoverageIndicator", () => {
   });
 
   it("displays Raster overview with a full bar when visibility is suppressed", () => {
+    mocks.stubs = new Map([
+      ["a1", {}],
+      ["a2", {}],
+    ]);
     mocks.visibilitySuppressed = true;
     mocks.viewportRenderedCount = 0;
     mocks.viewportAnnotationCount = 0;
@@ -272,7 +277,40 @@ describe("RenderCoverageIndicator", () => {
     expect(title).not.toContain("only a subset is drawn");
   });
 
+  it("displays Raster overview outside stub mode when annotations are loaded", () => {
+    mocks.stubOnlyMode = false;
+    mocks.stubs = new Map([["a1", {}]]);
+    mocks.visibilitySuppressed = true;
+    mocks.viewportRenderedCount = 0;
+    mocks.viewportAnnotationCount = 0;
+    const wrapper = mountIndicator();
+    expect(wrapper.find(".render-coverage").exists()).toBe(true);
+    expect(wrapper.find(".render-coverage__label").text()).toBe(
+      "Raster overview",
+    );
+    expect(wrapper.find(".render-coverage__fill").attributes("style")).toBe(
+      "width: 100.0%;",
+    );
+    expect(wrapper.find(".render-coverage").attributes("title")).toContain(
+      "raster overview",
+    );
+  });
+
+  it("hides the HUD outside stub mode when visibility is suppressed before annotations load", () => {
+    mocks.stubOnlyMode = false;
+    mocks.stubs = new Map();
+    mocks.visibilitySuppressed = true;
+    mocks.viewportRenderedCount = 0;
+    mocks.viewportAnnotationCount = 0;
+    const wrapper = mountIndicator();
+    expect(wrapper.find(".render-coverage").exists()).toBe(false);
+  });
+
   it("keeps constraint and passing labels alongside Raster overview", () => {
+    mocks.stubs = new Map([
+      ["a1", {}],
+      ["a2", {}],
+    ]);
     mocks.visibilitySuppressed = true;
     mocks.viewportRenderedCount = 0;
     mocks.viewportAnnotationCount = 0;
@@ -282,11 +320,12 @@ describe("RenderCoverageIndicator", () => {
       "Raster overview (1 filter applied)",
     );
     expect(wrapper.find(".render-coverage__suffix").text()).toBe(
-      `0 total annotations (${(289469).toLocaleString()} passing filters)`,
+      `2 total annotations (${(289469).toLocaleString()} passing filters)`,
     );
   });
 
   it("does not display Raster overview when drawAnnotations is false", () => {
+    mocks.stubs = new Map([["a1", {}]]);
     mocks.visibilitySuppressed = true;
     mocks.drawAnnotations = false;
     mocks.viewportRenderedCount = 0;

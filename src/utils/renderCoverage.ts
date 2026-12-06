@@ -14,6 +14,9 @@ import { clamp } from "@/utils/math";
 export interface IRenderCoverage {
   // Whether the indicator should be shown at all.
   show: boolean;
+  // Whether the indicator is presenting raster-overview mode (rasterOverview
+  // active AND at least one annotation is loaded).
+  rasterOverview: boolean;
   // viewportShown / viewportTotal, clamped to [0, 1] (1 in raster overview mode).
   fraction: number;
   // "Showing 12,000 of 45,000 in view", "No annotations in view", or
@@ -62,9 +65,13 @@ export function computeRenderCoverage(input: {
     rasterOverview = false,
   } = input;
   const hasAnnotations = viewportTotal > 0;
-  // Show whenever the dataset is in stub mode, the raster overview is active,
-  // OR the render is actively downsampling (not everything in the current view
-  // is drawn):
+  // Only present raster-overview mode when annotations are actually loaded:
+  // an empty dataset (or the pre-load window before stubs arrive) must not
+  // display a 100%-full "Raster overview" HUD next to "0 total annotations".
+  const inRasterOverview = rasterOverview && loaded > 0;
+  // Show whenever the dataset is in stub mode, the raster overview is active
+  // (with loaded annotations), OR the render is actively downsampling (not
+  // everything in the current view is drawn):
   //   - Stub mode: a stable, persistent readout (and the home for the settings
   //     gear) so the user knows a large dataset is being handled specially —
   //     even when fully zoomed in and the bar reads full ("Showing X of X").
@@ -76,18 +83,19 @@ export function computeRenderCoverage(input: {
   //     dataset size so the budget clips the view): surfaces it rather than
   //     letting it happen silently.
   // An empty region (no annotations in view) reads "No annotations in view".
-  const show = stubMode || rasterOverview || viewportShown < viewportTotal;
-  const fraction = rasterOverview
+  const show = stubMode || inRasterOverview || viewportShown < viewportTotal;
+  const fraction = inRasterOverview
     ? 1
     : hasAnnotations
       ? clamp(viewportShown / viewportTotal, 0, 1)
       : 0;
   return {
     show,
+    rasterOverview: inRasterOverview,
     fraction,
     // Self-contained phrase (the verb lives here, not in the template) so the
     // empty and raster cases read as clean phrases rather than "Showing …".
-    shownLabel: rasterOverview
+    shownLabel: inRasterOverview
       ? "Raster overview"
       : hasAnnotations
         ? `Showing ${viewportShown.toLocaleString()} of ${viewportTotal.toLocaleString()} in view`

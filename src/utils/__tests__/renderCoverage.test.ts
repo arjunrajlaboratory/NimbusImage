@@ -193,6 +193,7 @@ describe("computeRenderCoverage", () => {
       rasterOverview: true,
     });
     expect(c.show).toBe(true);
+    expect(c.rasterOverview).toBe(true);
     expect(c.fraction).toBe(1);
     expect(c.shownLabel).toBe("Raster overview");
     expect(c.totalLabel).toBe(`${(708983).toLocaleString()} total annotations`);
@@ -209,6 +210,7 @@ describe("computeRenderCoverage", () => {
       rasterOverview: true,
     });
     expect(c.show).toBe(true);
+    expect(c.rasterOverview).toBe(true);
     expect(c.fraction).toBe(1);
     expect(c.shownLabel).toBe("Raster overview");
   });
@@ -224,12 +226,41 @@ describe("computeRenderCoverage", () => {
       rasterOverview: true,
     });
     expect(c.show).toBe(true);
+    expect(c.rasterOverview).toBe(true);
     expect(c.fraction).toBe(1);
     expect(c.shownLabel).toBe("Raster overview");
     expect(c.constraintLabel).toBe("(1 filter applied)");
     expect(c.passingLabel).toBe(
       `(${(289469).toLocaleString()} passing filters)`,
     );
+  });
+
+  it("does not enter raster overview presentation when no annotations are loaded", () => {
+    // Empty dataset or pre-load window before stubs arrive: must not show a
+    // 100%-full "Raster overview" HUD next to "0 total annotations".
+    const nonStub = computeRenderCoverage({
+      stubMode: false,
+      viewportShown: 0,
+      viewportTotal: 0,
+      loaded: 0,
+      rasterOverview: true,
+    });
+    expect(nonStub.show).toBe(false);
+    expect(nonStub.rasterOverview).toBe(false);
+    expect(nonStub.fraction).toBe(0);
+    expect(nonStub.shownLabel).toBe("No annotations in view");
+
+    const stub = computeRenderCoverage({
+      stubMode: true,
+      viewportShown: 0,
+      viewportTotal: 0,
+      loaded: 0,
+      rasterOverview: true,
+    });
+    expect(stub.show).toBe(true);
+    expect(stub.rasterOverview).toBe(false);
+    expect(stub.fraction).toBe(0);
+    expect(stub.shownLabel).toBe("No annotations in view");
   });
 
   it("keeps empty-viewport behavior when rasterOverview is explicitly false", () => {
@@ -241,6 +272,7 @@ describe("computeRenderCoverage", () => {
       rasterOverview: false,
     });
     expect(c.show).toBe(true);
+    expect(c.rasterOverview).toBe(false);
     expect(c.fraction).toBe(0);
     expect(c.shownLabel).toBe("No annotations in view");
   });
