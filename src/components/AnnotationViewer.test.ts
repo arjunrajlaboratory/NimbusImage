@@ -1620,7 +1620,9 @@ describe("AnnotationViewer", () => {
           mockedAnnotationStore.updateVisibilityAndHydration as any
         ).mock.calls;
         expect(calls.length).toBeGreaterThan(0);
-        expect(calls[calls.length - 1][0].filteredIds).toEqual(["solo"]);
+        expect(calls[calls.length - 1][0].filteredIds).toEqual(
+          new Set(["solo"]),
+        );
       });
 
       it("styles a selected connection at construction, not only on restyle", () => {
@@ -8275,6 +8277,48 @@ describe("AnnotationViewer", () => {
             ([arg]: any[]) => arg.immediateHydration === undefined,
           ),
         ).toBe(true);
+      });
+
+      it("memoizes filteredIds as a ReadonlySet and reuses its identity across pans", async () => {
+        mockedStore.filteredDraw = true;
+        mockedFilterStore.filteredAnnotations = [
+          makeAnnotation({ id: "f1" }),
+          makeAnnotation({ id: "f2" }),
+        ];
+        wrapper = mountComponent();
+        await wrapper.vm.$nextTick();
+        vi.advanceTimersByTime(300);
+        (mockedAnnotationStore.updateVisibilityAndHydration as any).mockClear();
+
+        // First pan
+        mockedStore.cameraInfo = {
+          ...mockedStore.cameraInfo,
+          center: { x: 120, y: 120 },
+        };
+        await wrapper.vm.$nextTick();
+        vi.advanceTimersByTime(250);
+        const firstCalls = (
+          mockedAnnotationStore.updateVisibilityAndHydration as any
+        ).mock.calls;
+        const firstFilteredIds =
+          firstCalls[firstCalls.length - 1][0].filteredIds;
+        expect(firstFilteredIds).toBeInstanceOf(Set);
+        expect(firstFilteredIds).toEqual(new Set(["f1", "f2"]));
+
+        // Second pan without changing filters — must reuse exact same Set identity.
+        (mockedAnnotationStore.updateVisibilityAndHydration as any).mockClear();
+        mockedStore.cameraInfo = {
+          ...mockedStore.cameraInfo,
+          center: { x: 240, y: 240 },
+        };
+        await wrapper.vm.$nextTick();
+        vi.advanceTimersByTime(250);
+        const secondCalls = (
+          mockedAnnotationStore.updateVisibilityAndHydration as any
+        ).mock.calls;
+        const secondFilteredIds =
+          secondCalls[secondCalls.length - 1][0].filteredIds;
+        expect(secondFilteredIds).toBe(firstFilteredIds);
       });
     });
   });

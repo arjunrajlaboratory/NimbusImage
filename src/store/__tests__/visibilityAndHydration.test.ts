@@ -400,4 +400,126 @@ describe("annotationStore.updateVisibilityAndHydration (real store)", () => {
     expect(signal.aborted).toBe(true);
     expect(hydrateSpy).toHaveBeenCalledTimes(1);
   });
+
+  it("honors empty filteredIds ([] and empty Set) as zero matches against a non-empty stub map", () => {
+    annotationStore.setStubsFromServer([
+      makeStub("a", 10, 10),
+      makeStub("b", 20, 20),
+      makeStub("c", 30, 30),
+    ]);
+    const loc = { XY: 0, Z: 0, Time: 0 };
+    const bounds = boundsRect(0, 0, 100, 100);
+
+    for (const emptyFilter of [[] as string[], new Set<string>()]) {
+      hydrateSpy.mockClear();
+      annotationStore.updateVisibilityAndHydration({
+        filteredIds: emptyFilter,
+        gcsBounds: bounds,
+        currentFrameLocation: loc,
+        maxVisible: 100,
+        maxHydrated: 100,
+        immediateHydration: true,
+      });
+      expect(annotationStore.visibleAnnotationIds.size).toBe(0);
+      expect(annotationStore.viewportAnnotationCount).toBe(0);
+      expect(annotationStore.viewportRenderedCount).toBe(0);
+      expect(annotationStore.hydrationMode).toBe("dots");
+      expect(hydrateSpy).not.toHaveBeenCalled();
+    }
+  });
+
+  it("accepts a ReadonlySet<string> for filteredIds on both fast and fallback paths", () => {
+    const stubs = Array.from({ length: 40 }, (_, i) =>
+      makeStub(`ann-${i}`, i * 10, i * 10),
+    );
+    annotationStore.setStubsFromServer(stubs);
+    const loc = { XY: 0, Z: 0, Time: 0 };
+    const bounds = boundsRect(0, 0, 150, 150);
+
+    // Small set (< 25% of 40 → fallback path)
+    const smallIds = stubs.slice(0, 5).map((s) => s.id);
+    annotationStore.updateVisibilityAndHydration({
+      filteredIds: new Set(smallIds),
+      gcsBounds: bounds,
+      currentFrameLocation: loc,
+      maxVisible: 3,
+      maxHydrated: 2,
+      immediateHydration: true,
+    });
+    const smallSetResult = {
+      visible: new Set(annotationStore.visibleAnnotationIds),
+      total: annotationStore.viewportAnnotationCount,
+      rendered: annotationStore.viewportRenderedCount,
+    };
+    annotationStore.updateVisibilityAndHydration({
+      filteredIds: smallIds,
+      gcsBounds: bounds,
+      currentFrameLocation: loc,
+      maxVisible: 3,
+      maxHydrated: 2,
+      immediateHydration: true,
+    });
+    expect(smallSetResult.visible).toEqual(
+      annotationStore.visibleAnnotationIds,
+    );
+    expect(smallSetResult.total).toBe(annotationStore.viewportAnnotationCount);
+    expect(smallSetResult.rendered).toBe(annotationStore.viewportRenderedCount);
+
+    // Large set (>= 25% of 40 → fast path)
+    const largeIds = stubs.slice(0, 30).map((s) => s.id);
+    annotationStore.updateVisibilityAndHydration({
+      filteredIds: new Set(largeIds),
+      gcsBounds: bounds,
+      currentFrameLocation: loc,
+      maxVisible: 10,
+      maxHydrated: 5,
+      immediateHydration: true,
+    });
+    const largeSetResult = {
+      visible: new Set(annotationStore.visibleAnnotationIds),
+      total: annotationStore.viewportAnnotationCount,
+      rendered: annotationStore.viewportRenderedCount,
+    };
+    annotationStore.updateVisibilityAndHydration({
+      filteredIds: largeIds,
+      gcsBounds: bounds,
+      currentFrameLocation: loc,
+      maxVisible: 10,
+      maxHydrated: 5,
+      immediateHydration: true,
+    });
+    expect(largeSetResult.visible).toEqual(
+      annotationStore.visibleAnnotationIds,
+    );
+    expect(largeSetResult.total).toBe(annotationStore.viewportAnnotationCount);
+    expect(largeSetResult.rendered).toBe(annotationStore.viewportRenderedCount);
+  });
+
+  it("deduplicates duplicate array entries in filteredIds on the fallback path", () => {
+    // 20 stubs in total; passing 3 entries (2 duplicates + 1 distinct) stays
+    // under 25% so it exercises the fallback path.
+    const stubs = Array.from({ length: 20 }, (_, i) =>
+      makeStub(`dup-${i}`, i * 5, i * 5),
+    );
+    annotationStore.setStubsFromServer(stubs);
+    const loc = { XY: 0, Z: 0, Time: 0 };
+    const bounds = boundsRect(0, 0, 100, 100);
+
+    annotationStore.updateVisibilityAndHydration({
+      filteredIds: ["dup-0", "dup-0", "dup-1"],
+      gcsBounds: bounds,
+      currentFrameLocation: loc,
+      maxVisible: 2,
+      maxHydrated: 2,
+      immediateHydration: true,
+    });
+
+    // Without deduplication, dup-0 would be counted twice (viewportTotal = 3)
+    // and consume both budget slots, dropping dup-1.
+    expect(annotationStore.viewportAnnotationCount).toBe(2);
+    expect(annotationStore.viewportRenderedCount).toBe(2);
+    expect(annotationStore.visibleAnnotationIds).toEqual(
+      new Set(["dup-0", "dup-1"]),
+    );
+  });
 });

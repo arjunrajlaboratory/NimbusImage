@@ -204,21 +204,63 @@ export class AnnotationSpatialIndex {
 
   remove(id: string): void {
     const item = this.itemById.get(id);
-    if (item) {
-      if (Number.isFinite(item.minX) && Number.isFinite(item.minY)) {
-        this.tree.remove(item);
-      }
-      this.itemById.delete(id);
-      this.sortedByHash = null;
+    if (!item) {
+      return;
+    }
+    const isFinitePoint =
+      Number.isFinite(item.minX) && Number.isFinite(item.minY);
+    if (isFinitePoint) {
+      this.tree.remove(item);
+    }
+    this.itemById.delete(id);
+    this.sortedByHash = null;
+    if (this.itemById.size === 0) {
+      this.boundsMinX = Infinity;
+      this.boundsMinY = Infinity;
+      this.boundsMaxX = -Infinity;
+      this.boundsMaxY = -Infinity;
+      this.boundsValid = true;
+    } else if (
+      !isFinitePoint ||
+      item.minX <= this.boundsMinX ||
+      item.minX >= this.boundsMaxX ||
+      item.minY <= this.boundsMinY ||
+      item.minY >= this.boundsMaxY
+    ) {
       this.boundsValid = false;
     }
   }
 
   private getSortedByHash(): SpatialItem[] {
     if (this.sortedByHash === null) {
-      this.sortedByHash = sortSpatialItemsByHash(
-        Array.from(this.itemById.values()),
-      );
+      const items = Array.from(this.itemById.values());
+      if (!this.boundsValid) {
+        let minX = Infinity;
+        let minY = Infinity;
+        let maxX = -Infinity;
+        let maxY = -Infinity;
+        let allFinite = true;
+        for (let i = 0; i < items.length; i++) {
+          const { minX: x, minY: y } = items[i];
+          if (Number.isFinite(x) && Number.isFinite(y)) {
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+          } else {
+            allFinite = false;
+            break;
+          }
+        }
+        if (allFinite) {
+          this.boundsMinX = minX;
+          this.boundsMinY = minY;
+          this.boundsMaxX = maxX;
+          this.boundsMaxY = maxY;
+          this.boundsValid = true;
+        }
+      }
+      this.sortedByHash = sortSpatialItemsByHash(items);
     }
     return this.sortedByHash;
   }
@@ -423,7 +465,7 @@ export class AnnotationSpatialIndex {
     }
 
     remaining -= ringIds.length;
-    if (remaining <= 0 || this.boxContainsAll(outerBox)) {
+    if (this.boxContainsAll(outerBox)) {
       return {
         inViewportTotal,
         visibleInViewport: inViewportIds,

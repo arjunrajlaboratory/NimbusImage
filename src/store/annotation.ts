@@ -3073,7 +3073,9 @@ export class Annotations extends VuexModule {
     // The client-filtered id set. Omit it when no client filter is active: the
     // action then iterates its own stub map directly, avoiding a full-dataset
     // id array allocation in the component on every frame change (Finding 15).
-    filteredIds?: string[];
+    // Accepts a prebuilt ReadonlySet<string> (reused as-is without rebuilding)
+    // or a string[] for backward compatibility.
+    filteredIds?: string[] | ReadonlySet<string>;
     gcsBounds?: IGeoJSPosition[];
     currentFrameLocation: IAnnotationLocation;
     // Zoom-adaptive budget overrides (computed from the live map zoom in the
@@ -3168,14 +3170,26 @@ export class Annotations extends VuexModule {
     let visibleMargin: string[];
     let visibleOutside: string[];
 
+    const filteredSet: ReadonlySet<string> | null =
+      filteredIds !== undefined && !Array.isArray(filteredIds)
+        ? filteredIds
+        : null;
+    const filteredCount =
+      filteredIds === undefined
+        ? undefined
+        : Array.isArray(filteredIds)
+          ? filteredIds.length
+          : filteredIds.size;
+
     if (
       annotationSpatialIndex.size === stubsMap.size &&
-      (!filteredIds || filteredIds.length * 4 >= stubsMap.size)
+      (filteredCount === undefined || filteredCount * 4 >= stubsMap.size)
     ) {
-      const filteredSet = filteredIds ? new Set(filteredIds) : null;
-      const matches = filteredSet
+      const resolvedFilteredSet =
+        filteredSet ?? (filteredIds ? new Set(filteredIds) : null);
+      const matches = resolvedFilteredSet
         ? (id: string) =>
-            filteredSet.has(id) && onCurrentFrame(stubsMap.get(id))
+            resolvedFilteredSet.has(id) && onCurrentFrame(stubsMap.get(id))
         : (id: string) => onCurrentFrame(stubsMap.get(id));
       ({ inViewportTotal, visibleInViewport, visibleMargin, visibleOutside } =
         annotationSpatialIndex.selectVisibleByViewports(
@@ -3190,7 +3204,11 @@ export class Annotations extends VuexModule {
       // without the spatial index.
       const currentFrameIds: string[] = [];
       if (filteredIds) {
-        for (const id of filteredIds) {
+        // Deduplicate array inputs so fallback and fast paths match on
+        // duplicate ids; a ReadonlySet is already deduplicated.
+        const uniqueFilteredIds: Iterable<string> =
+          filteredSet ?? new Set(filteredIds);
+        for (const id of uniqueFilteredIds) {
           if (onCurrentFrame(stubsMap.get(id))) {
             currentFrameIds.push(id);
           }

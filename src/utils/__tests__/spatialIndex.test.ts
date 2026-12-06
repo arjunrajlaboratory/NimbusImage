@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, vi } from "vitest";
 import { AnnotationSpatialIndex, type IBoundingBox } from "../spatialIndex";
 import { hashString, selectStableSubset } from "../stableSubset";
 import { selectVisibleIds } from "../visibilityBudget";
@@ -458,6 +458,86 @@ describe("AnnotationSpatialIndex", () => {
       expect(afterNaN.inViewportTotal).toBe(2);
       expect(new Set(afterNaN.visibleInViewport)).toEqual(new Set(["a", "b"]));
       expect(afterNaN.visibleOutside).toEqual(["bad"]);
+    });
+
+    it("keeps boxContainsAll alive on interior removal and heals bounds after boundary or NaN removal", () => {
+      index.bulkLoad([
+        { id: "minCorner", x: 0, y: 0 },
+        { id: "interior", x: 50, y: 50 },
+        { id: "maxCorner", x: 100, y: 100 },
+      ]);
+      const fullBox = { minX: -10, minY: -10, maxX: 110, maxY: 110 };
+      const searchSpy = vi.spyOn((index as any).tree, "search");
+
+      // Removing a strictly interior point keeps boundsValid === true, so a
+      // full-bounds query skips tree.search via boxContainsAll.
+      index.remove("interior");
+      const afterInterior = index.selectVisibleByViewports(
+        () => true,
+        fullBox,
+        fullBox,
+        10,
+      );
+      expect(searchSpy).not.toHaveBeenCalled();
+      expect(afterInterior.inViewportTotal).toBe(2);
+
+      // Removing a boundary point invalidates boundsValid until getSortedByHash
+      // runs (e.g. a sparse query needing tier 3 or a null-bounds query).
+      index.remove("maxCorner");
+      searchSpy.mockClear();
+      const afterBoundary = index.selectVisibleByViewports(
+        () => true,
+        fullBox,
+        fullBox,
+        10,
+      );
+      expect(searchSpy).toHaveBeenCalled();
+      expect(afterBoundary.inViewportTotal).toBe(1);
+
+      // Trigger getSortedByHash() via a sparse query that pulls from outside;
+      // this recomputes finite bounds and restores boundsValid = true.
+      const tinyEmpty = { minX: 500, minY: 500, maxX: 510, maxY: 510 };
+      index.selectVisibleByViewports(() => true, tinyEmpty, tinyEmpty, 10);
+
+      searchSpy.mockClear();
+      const afterHeal = index.selectVisibleByViewports(
+        () => true,
+        fullBox,
+        fullBox,
+        10,
+      );
+      expect(searchSpy).not.toHaveBeenCalled();
+      expect(afterHeal.inViewportTotal).toBe(1);
+      expect(afterHeal.visibleInViewport).toEqual(["minCorner"]);
+
+      // Removing a NaN item heals bounds once getSortedByHash() runs too.
+      index.insert("nan", Number.NaN, 10);
+      index.remove("nan");
+      index.selectVisibleByViewports(() => true, tinyEmpty, tinyEmpty, 10);
+      searchSpy.mockClear();
+      const afterNaNHeal = index.selectVisibleByViewports(
+        () => true,
+        fullBox,
+        fullBox,
+        10,
+      );
+      expect(searchSpy).not.toHaveBeenCalled();
+      expect(afterNaNHeal.inViewportTotal).toBe(1);
+
+      // Removing the final item resets boundsValid cleanly so a newly inserted
+      // item immediately gets the boxContainsAll fast path.
+      index.remove("minCorner");
+      index.insert("fresh", 20, 20);
+      searchSpy.mockClear();
+      const afterReset = index.selectVisibleByViewports(
+        () => true,
+        fullBox,
+        fullBox,
+        10,
+      );
+      expect(searchSpy).not.toHaveBeenCalled();
+      expect(afterReset.inViewportTotal).toBe(1);
+      expect(afterReset.visibleInViewport).toEqual(["fresh"]);
     });
   });
 });
