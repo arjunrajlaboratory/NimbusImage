@@ -1025,9 +1025,6 @@ describe("ImageViewer", () => {
     });
 
     it("skips re-applying cameraInfo back to the source map on single-map pan/zoom", async () => {
-      mockedStore.setCameraInfo.mockImplementation(async (info: any) => {
-        mockedStore.cameraInfo = info;
-      });
       // beforeEach already mounted wrapper with [map1]; clear any initial calls.
       map1.zoom.mockClear();
       map1.rotation.mockClear();
@@ -1049,9 +1046,6 @@ describe("ImageViewer", () => {
 
     it("syncs sibling maps while skipping the source map in multi-map mode", async () => {
       const map2 = mockMap();
-      mockedStore.setCameraInfo.mockImplementation(async (info: any) => {
-        mockedStore.cameraInfo = info;
-      });
       mockedStore.maps = [
         { map: map1, imageLayers: [], params: {} } as any,
         { map: map2, imageLayers: [], params: {} } as any,
@@ -1077,9 +1071,6 @@ describe("ImageViewer", () => {
 
     it("applies programmatic cameraInfo updates to all maps even after a source-map sync", async () => {
       const map2 = mockMap();
-      mockedStore.setCameraInfo.mockImplementation(async (info: any) => {
-        mockedStore.cameraInfo = info;
-      });
       mockedStore.maps = [
         { map: map1, imageLayers: [], params: {} } as any,
         { map: map2, imageLayers: [], params: {} } as any,

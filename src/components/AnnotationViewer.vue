@@ -1386,9 +1386,15 @@ function drawNewAnnotations(
               annotationOpacity,
             )
           : getAnnotationStyle(annotationId, customColor, layer?.color);
-        geoJSAnnotation.options("style", { ...style, ...newStyle });
-        geoJSAnnotation.options("isHovered", isHoveredGT);
-        geoJSAnnotation.options("isSelected", isSelectedGT);
+        if (!styleMatches(style, newStyle)) {
+          geoJSAnnotation.options("style", { ...style, ...newStyle });
+          if (isHovered !== isHoveredGT) {
+            geoJSAnnotation.options("isHovered", isHoveredGT);
+          }
+          if (isSelected !== isSelectedGT) {
+            geoJSAnnotation.options("isSelected", isSelectedGT);
+          }
+        }
       }
     }
   }

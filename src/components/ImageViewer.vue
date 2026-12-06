@@ -286,6 +286,7 @@ import {
   ISamAnnotationToolState,
   IObjectSegmentationToolState,
   IGeoJSMap,
+  IGeoJSOsmLayer,
   ProgressType,
   IGeoJSActionRecord,
   TToolState,
@@ -2056,8 +2057,8 @@ function _setTileUrls(
   const mapentry = maps.value[mllidx];
   const pendingLayers: {
     layer: ILayerStackImage["layer"];
-    fullLayer: any;
-    adjLayer: any;
+    fullLayer: IGeoJSOsmLayer;
+    adjLayer: IGeoJSOsmLayer;
     fullUrls: (string | undefined)[];
     urls: (string | undefined)[];
     adjUrlsChanged: boolean;
