@@ -9,6 +9,33 @@ import progressStore from "@/store/progress";
 
 export const MAX_CONCURRENT_QUAD_LOADS = 4;
 
+// Shared concurrency limiter across all concurrent setFrameQuad calls so
+// multi-channel warmup stays below the HTTP/1.1 per-origin connection cap
+// and leaves connections free for foreground tiles and API calls.
+let activeQuadLoads = 0;
+const quadLoadWaiters: Array<() => void> = [];
+
+function acquireQuadLoadSlot(): Promise<void> {
+  if (activeQuadLoads < MAX_CONCURRENT_QUAD_LOADS) {
+    activeQuadLoads += 1;
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve) => {
+    quadLoadWaiters.push(resolve);
+  });
+}
+
+function releaseQuadLoadSlot(): void {
+  const next = quadLoadWaiters.shift();
+  if (next) {
+    // Transfer the active slot directly to the next waiter so activeQuadLoads
+    // never drops below the cap while waiters are queued.
+    next();
+  } else {
+    activeQuadLoads = Math.max(0, activeQuadLoads - 1);
+  }
+}
+
 export interface ISetQuadStatusOptions {
   progress: (status: ISetQuadStatus) => void;
   adjustMinLevel: boolean;
@@ -141,45 +168,53 @@ async function loadImages(
   let aborted = false;
 
   const loadSingleImage = async (idx: number) => {
-    const img = new Image();
-
-    // Set the created image in images array and quads array
-    status.images[idx] = img;
-    for (let qidx = 0; qidx < data.quads.length; qidx += 1) {
-      if (data.quadsToIdx[qidx] === idx) {
-        status.quads[qidx].image = img;
+    await acquireQuadLoadSlot();
+    try {
+      if (aborted) {
+        return;
       }
+      const img = new Image();
+
+      // Set the created image in images array and quads array
+      status.images[idx] = img;
+      for (let qidx = 0; qidx < data.quads.length; qidx += 1) {
+        if (data.quadsToIdx[qidx] === idx) {
+          status.quads[qidx].image = img;
+        }
+      }
+
+      // Cross origin option
+      if (
+        quadInformation.baseUrl.indexOf(":") >= 0 &&
+        quadInformation.baseUrl.indexOf("/") ===
+          quadInformation.baseUrl.indexOf(":") + 1
+      ) {
+        img.crossOrigin = options.crossOrigin;
+      }
+
+      // Compute the src and set the img's src
+      const paramsObj: { [key: string]: number | boolean | string } =
+        data.src[idx];
+      const params = Object.entries(paramsObj)
+        .map(([k, v]) => encodeURIComponent(k) + "=" + encodeURIComponent(v))
+        .join("&");
+      const src = `${quadInformation.baseUrl}/tile_frames?` + params;
+      status.src[idx] = src;
+
+      // Wait for the image to load
+      await new Promise<void>((resolve) => {
+        const finish = () => {
+          img.onload = null;
+          img.onerror = null;
+          resolve();
+        };
+        img.onload = finish;
+        img.onerror = finish;
+        img.src = src;
+      });
+    } finally {
+      releaseQuadLoadSlot();
     }
-
-    // Cross origin option
-    if (
-      quadInformation.baseUrl.indexOf(":") >= 0 &&
-      quadInformation.baseUrl.indexOf("/") ===
-        quadInformation.baseUrl.indexOf(":") + 1
-    ) {
-      img.crossOrigin = options.crossOrigin;
-    }
-
-    // Compute the src and set the img's src
-    const paramsObj: { [key: string]: number | boolean | string } =
-      data.src[idx];
-    const params = Object.entries(paramsObj)
-      .map(([k, v]) => encodeURIComponent(k) + "=" + encodeURIComponent(v))
-      .join("&");
-    const src = `${quadInformation.baseUrl}/tile_frames?` + params;
-    status.src[idx] = src;
-
-    // Wait for the image to load
-    await new Promise<void>((resolve) => {
-      const finish = () => {
-        img.onload = null;
-        img.onerror = null;
-        resolve();
-      };
-      img.onload = finish;
-      img.onerror = finish;
-      img.src = src;
-    });
     if (aborted) {
       return;
     }

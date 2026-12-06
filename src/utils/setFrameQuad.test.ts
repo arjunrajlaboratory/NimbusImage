@@ -160,7 +160,19 @@ describe("setFrameQuad", () => {
     mockProgressComplete.mockReset().mockResolvedValue(undefined);
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    // Drain any unsettled images so a failed test never leaves shared semaphore slots held
+    mockProgressUpdate.mockResolvedValue(undefined);
+    let safety = 0;
+    while (FakeImage.inFlight > 0 && safety < 50) {
+      safety += 1;
+      for (const img of [...FakeImage.instances]) {
+        if (img.onload) {
+          img.triggerLoad();
+        }
+      }
+      await flushMicrotasks();
+    }
     vi.unstubAllGlobals();
   });
 
@@ -345,9 +357,14 @@ describe("setFrameQuad", () => {
   it("applies crossOrigin only when baseUrl has a scheme with colon-slash", async () => {
     const absData = makeQuadData(2);
     const absLayer = makeLayer();
-    setFrameQuad(makeTileInfo(), absLayer, makeQuadInfo(absData), {
-      crossOrigin: "anonymous",
-    });
+    const absPromise = setFrameQuad(
+      makeTileInfo(),
+      absLayer,
+      makeQuadInfo(absData),
+      {
+        crossOrigin: "anonymous",
+      },
+    );
     await flushMicrotasks();
 
     expect(absLayer.setFrameQuad!.status!.images[0].crossOrigin).toBe(
@@ -356,11 +373,13 @@ describe("setFrameQuad", () => {
     expect(absLayer.setFrameQuad!.status!.images[1].crossOrigin).toBe(
       "anonymous",
     );
+    FakeImage.instances.forEach((img) => img.triggerLoad());
+    await absPromise;
 
     FakeImage.reset();
     const relData = makeQuadData(2);
     const relLayer = makeLayer();
-    setFrameQuad(
+    const relPromise = setFrameQuad(
       makeTileInfo(),
       relLayer,
       makeQuadInfo(relData, { baseUrl: "/api/v1/item/item1/tiles" }),
@@ -370,6 +389,8 @@ describe("setFrameQuad", () => {
 
     expect(relLayer.setFrameQuad!.status!.images[0].crossOrigin).toBeNull();
     expect(relLayer.setFrameQuad!.status!.images[1].crossOrigin).toBeNull();
+    FakeImage.instances.forEach((img) => img.triggerLoad());
+    await relPromise;
   });
 
   it("waits for all progressStore.update calls to settle before calling progressStore.complete", async () => {
@@ -504,6 +525,145 @@ describe("setFrameQuad", () => {
       title: "Optimizing channel",
     });
     expect(layer2.setFrameQuad!.status!.loaded).toBe(true);
+  });
+
+  it("shares MAX_CONCURRENT_QUAD_LOADS across concurrent setFrameQuad calls", async () => {
+    mockProgressCreate
+      .mockResolvedValueOnce("progress-A")
+      .mockResolvedValueOnce("progress-B");
+
+    const layerA = makeLayer();
+    const layerB = makeLayer();
+    const promiseA = setFrameQuad(
+      makeTileInfo("DAPI"),
+      layerA,
+      makeQuadInfo(makeQuadData(6), {
+        baseUrl: "http://localhost:8080/api/v1/item/itemA/tiles",
+      }),
+      {},
+    );
+    const promiseB = setFrameQuad(
+      makeTileInfo("GFP"),
+      layerB,
+      makeQuadInfo(makeQuadData(6), {
+        baseUrl: "http://localhost:8080/api/v1/item/itemB/tiles",
+      }),
+      {},
+    );
+    layerA.setFrameQuad!(0);
+    layerB.setFrameQuad!(1);
+    await flushMicrotasks();
+
+    // Across both concurrent calls, total in-flight images must stay capped at MAX_CONCURRENT_QUAD_LOADS
+    expect(FakeImage.instances).toHaveLength(MAX_CONCURRENT_QUAD_LOADS);
+    expect(FakeImage.inFlight).toBe(MAX_CONCURRENT_QUAD_LOADS);
+    expect(FakeImage.maxInFlight).toBe(MAX_CONCURRENT_QUAD_LOADS);
+
+    // Drain images one at a time and verify peak concurrency never exceeds MAX_CONCURRENT_QUAD_LOADS
+    let nextToSettle = 0;
+    let sawLayerBStartBeforeLayerAFinished = false;
+    while (nextToSettle < 12) {
+      expect(FakeImage.inFlight).toBeLessThanOrEqual(MAX_CONCURRENT_QUAD_LOADS);
+      expect(FakeImage.maxInFlight).toBe(MAX_CONCURRENT_QUAD_LOADS);
+      FakeImage.instances[nextToSettle].triggerLoad();
+      nextToSettle += 1;
+      await flushMicrotasks();
+      if (
+        !layerA.setFrameQuad!.status!.loaded &&
+        layerB.setFrameQuad!.status!.images.length > 0
+      ) {
+        sawLayerBStartBeforeLayerAFinished = true;
+      }
+    }
+
+    await Promise.all([promiseA, promiseB]);
+
+    expect(sawLayerBStartBeforeLayerAFinished).toBe(true);
+    expect(FakeImage.instances).toHaveLength(12);
+    expect(FakeImage.inFlight).toBe(0);
+    expect(FakeImage.maxInFlight).toBe(MAX_CONCURRENT_QUAD_LOADS);
+    expect(layerA.setFrameQuad!.status!.loaded).toBe(true);
+    expect(layerA.setFrameQuad!.status!.loadedCount).toBe(6);
+    expect(layerB.setFrameQuad!.status!.loaded).toBe(true);
+    expect(layerB.setFrameQuad!.status!.loadedCount).toBe(6);
+    expect(layerA.draw).toHaveBeenCalledTimes(1);
+    expect(layerB.draw).toHaveBeenCalledTimes(1);
+    expect(mockProgressComplete).toHaveBeenCalledWith("progress-A");
+    expect(mockProgressComplete).toHaveBeenCalledWith("progress-B");
+  });
+
+  it("releases shared slots without stalling another concurrent call when one call aborts", async () => {
+    mockProgressCreate
+      .mockResolvedValueOnce("progress-A")
+      .mockResolvedValueOnce("progress-B");
+    mockProgressUpdate.mockImplementation(
+      async (payload: { id: string; progress: number }) => {
+        if (payload.id === "progress-A" && payload.progress === 1) {
+          throw new Error("layer A update failed");
+        }
+      },
+    );
+
+    const layerA = makeLayer();
+    const layerB = makeLayer();
+    const promiseA = setFrameQuad(
+      makeTileInfo("DAPI"),
+      layerA,
+      makeQuadInfo(makeQuadData(6), {
+        baseUrl: "http://localhost:8080/api/v1/item/itemA/tiles",
+      }),
+      {},
+    );
+    const rejectionA = expect(promiseA).rejects.toThrow(
+      "layer A update failed",
+    );
+    const promiseB = setFrameQuad(
+      makeTileInfo("GFP"),
+      layerB,
+      makeQuadInfo(makeQuadData(6), {
+        baseUrl: "http://localhost:8080/api/v1/item/itemB/tiles",
+      }),
+      {},
+    );
+    await flushMicrotasks();
+
+    // Layer A holds all 4 slots initially; Layer B's 4 workers are queued
+    expect(FakeImage.instances).toHaveLength(MAX_CONCURRENT_QUAD_LOADS);
+    expect(FakeImage.inFlight).toBe(MAX_CONCURRENT_QUAD_LOADS);
+
+    // Layer A's first image settles -> releases 1 slot to Layer B, then progress: 1 rejects and aborts Layer A
+    FakeImage.instances[0].triggerLoad();
+    await rejectionA;
+    await flushMicrotasks();
+
+    expect(layerA.setFrameQuad!.status!.loaded).toBe(false);
+    expect(layerA.setFrameQuad!.status!.loadedCount).toBe(1);
+    expect(mockProgressComplete).toHaveBeenCalledWith("progress-A");
+
+    // Settle Layer A's remaining 3 in-flight images -> all 4 slots must be freed for Layer B
+    FakeImage.instances[1].triggerLoad();
+    FakeImage.instances[2].triggerError();
+    FakeImage.instances[3].triggerLoad();
+    await flushMicrotasks();
+
+    // Layer A did not start any more images (only 4 created), while Layer B now occupies all 4 shared slots
+    expect(layerA.setFrameQuad!.status!.loadedCount).toBe(1);
+    expect(FakeImage.inFlight).toBe(MAX_CONCURRENT_QUAD_LOADS);
+    expect(FakeImage.instances).toHaveLength(4 + MAX_CONCURRENT_QUAD_LOADS);
+
+    // Drain Layer B's 6 images
+    for (let i = 4; i < 10; i += 1) {
+      FakeImage.instances[i].triggerLoad();
+      await flushMicrotasks();
+    }
+    await promiseB;
+
+    expect(FakeImage.instances).toHaveLength(10); // 4 from A + 6 from B
+    expect(FakeImage.inFlight).toBe(0);
+    expect(FakeImage.maxInFlight).toBe(MAX_CONCURRENT_QUAD_LOADS);
+    expect(layerB.setFrameQuad!.status!.loaded).toBe(true);
+    expect(layerB.setFrameQuad!.status!.loadedCount).toBe(6);
+    expect(mockProgressComplete).toHaveBeenCalledWith("progress-B");
   });
 
   it("handles empty src list and respects redrawOnFirstLoad=false and adjustMinLevel", async () => {
