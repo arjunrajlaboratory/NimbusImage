@@ -8231,5 +8231,51 @@ describe("AnnotationViewer", () => {
         expect(lineScanStore.toolLineType).toBe("freehand");
       });
     });
+
+    describe("visibility hydration debounce collapse", () => {
+      it("passes immediateHydration: true after the 250 ms camera debounce, but keeps debounced hydration on frame scrub", async () => {
+        wrapper = mountComponent();
+        await wrapper.vm.$nextTick();
+        // Flush the initial onMounted updateVisibilityDebounced call.
+        vi.advanceTimersByTime(300);
+        (mockedAnnotationStore.updateVisibilityAndHydration as any).mockClear();
+
+        // Pure pan triggers updateVisibilityDebounced (250 ms) → must pass
+        // immediateHydration: true so the store doesn't stack another 200 ms.
+        mockedStore.cameraInfo = {
+          ...mockedStore.cameraInfo,
+          center: { x: 250, y: 250 },
+        };
+        await wrapper.vm.$nextTick();
+        expect(
+          mockedAnnotationStore.updateVisibilityAndHydration,
+        ).not.toHaveBeenCalled();
+
+        vi.advanceTimersByTime(250);
+        const panCalls = (
+          mockedAnnotationStore.updateVisibilityAndHydration as any
+        ).mock.calls;
+        expect(panCalls.length).toBeGreaterThan(0);
+        expect(
+          panCalls.every(([arg]: any[]) => arg.immediateHydration === true),
+        ).toBe(true);
+
+        // Frame scrub calls updateVisibility directly (no 250 ms debounce) →
+        // must NOT pass immediateHydration so rapid scrubbing keeps the store's
+        // 200 ms hydration debounce.
+        (mockedAnnotationStore.updateVisibilityAndHydration as any).mockClear();
+        mockedStore.z = mockedStore.z + 1;
+        await wrapper.vm.$nextTick();
+        const scrubCalls = (
+          mockedAnnotationStore.updateVisibilityAndHydration as any
+        ).mock.calls;
+        expect(scrubCalls.length).toBeGreaterThan(0);
+        expect(
+          scrubCalls.every(
+            ([arg]: any[]) => arg.immediateHydration === undefined,
+          ),
+        ).toBe(true);
+      });
+    });
   });
 });

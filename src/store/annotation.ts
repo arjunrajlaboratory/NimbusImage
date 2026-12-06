@@ -55,7 +55,10 @@ import {
   materializeStubAnnotation,
 } from "@/utils/annotation";
 import { selectVisibleIds, clampVisibleBudget } from "@/utils/visibilityBudget";
-import { annotationSpatialIndex } from "@/utils/spatialIndex";
+import {
+  annotationSpatialIndex,
+  type IBoundingBox,
+} from "@/utils/spatialIndex";
 import {
   createDebouncedAbortableTask,
   isAbortError,
@@ -3078,6 +3081,10 @@ export class Annotations extends VuexModule {
     maxVisible?: number;
     maxHydrated?: number;
     suppress?: boolean;
+    // Bypass the hydration debounce when the caller has already debounced the
+    // gesture (e.g. AnnotationViewer's 250 ms camera debounce), avoiding a
+    // stacked 250 ms + 200 ms wait while still aborting any in-flight fetch.
+    immediateHydration?: boolean;
   }) {
     if (params.suppress) {
       this.setVisibilitySuppressed(true);
@@ -3120,34 +3127,10 @@ export class Annotations extends VuexModule {
       stub.location.Z === currentFrameLocation.Z &&
       stub.location.Time === currentFrameLocation.Time;
 
-    // Step 1: Split by frame. With an explicit filtered set, walk it; otherwise
-    // iterate the stub map directly (no per-frame id array allocated upstream).
-    const currentFrameIds: string[] = [];
-    if (filteredIds) {
-      for (const id of filteredIds) {
-        if (onCurrentFrame(stubsMap.get(id))) {
-          currentFrameIds.push(id);
-        }
-      }
-    } else {
-      for (const [id, stub] of stubsMap) {
-        if (onCurrentFrame(stub)) {
-          currentFrameIds.push(id);
-        }
-      }
-    }
-
-    // Step 2: Classify current-frame IDs against two nested boxes in ONE pass
-    // (C2): the UNEXPANDED viewport (what the user sees — drives hydration, the
-    // render-coverage counts, and visibility tier 1), a RING out to the box
-    // expanded 50% each side (the pan-preload margin — visibility tier 2), and
-    // everything else OUTSIDE (visibility tier 3). Zooming in re-prioritizes the
-    // newly-visible annotations. (When zoomed out, the box covers the whole
-    // frame, so ranking hydration against it never tracks zoom.)
-    let inViewport = currentFrameIds;
-    let ring: string[] = [];
-    let outside: string[] = [];
-
+    // Parse the UNEXPANDED viewport (tier 1 / hydration / coverage counts) and
+    // the 50%-expanded pan-preload box (tier 2) once.
+    let innerBox: IBoundingBox | null = null;
+    let outerBox: IBoundingBox | null = null;
     if (gcsBounds && gcsBounds.length === 4) {
       let minX = Infinity,
         minY = Infinity,
@@ -3161,68 +3144,142 @@ export class Annotations extends VuexModule {
       }
       const width = maxX - minX;
       const height = maxY - minY;
-      ({ inViewport, ring, outside } =
-        annotationSpatialIndex.partitionByViewports(
-          currentFrameIds,
-          { minX, minY, maxX, maxY },
-          {
-            minX: minX - width * 0.5,
-            minY: minY - height * 0.5,
-            maxX: maxX + width * 0.5,
-            maxY: maxY + height * 0.5,
-          },
-        ));
+      innerBox = { minX, minY, maxX, maxY };
+      outerBox = {
+        minX: minX - width * 0.5,
+        minY: minY - height * 0.5,
+        maxX: maxX + width * 0.5,
+        maxY: maxY + height * 0.5,
+      };
     }
 
-    // Step 3: Fill the visible budget in priority tiers — the actual
-    // (unexpanded) viewport first, then the pan-preload ring, then off-screen.
-    // Prioritizing the actual viewport is what makes the minimumVisible floor
-    // (folded into visibleBudget) hold IN THE VISIBLE AREA rather than being
-    // diluted across the larger pan-preload box.
-    const visibleIds = selectVisibleIds({
-      inViewportIds: inViewport,
-      marginIds: ring,
-      offViewportIds: outside,
-      budget: visibleBudget,
-      selectSubset: selectStableSubset,
-    });
-    const visibleSet = new Set(visibleIds);
+    // Cached uint32 hash lookup (falls back to hashString for any unindexed id),
+    // avoiding re-hashing ObjectIds on every pan/zoom.
+    const hashOf = (id: string) => annotationSpatialIndex.getHash(id);
+
+    // Steps 1–3: Filter by frame, classify against inner/outer viewports, and
+    // fill the visible budget in priority tiers (actual viewport → pan-preload
+    // ring → off-screen). When the spatial index is in sync with `stubsMap` and
+    // either unfiltered or filtering a large fraction of stubs, query the RBush
+    // and hash-sorted cache directly instead of scanning all ~700K stubs on
+    // every pan/zoom.
+    let inViewportTotal: number;
+    let visibleInViewport: string[];
+    let visibleMargin: string[];
+    let visibleOutside: string[];
+
+    if (
+      annotationSpatialIndex.size === stubsMap.size &&
+      (!filteredIds || filteredIds.length * 4 >= stubsMap.size)
+    ) {
+      const filteredSet = filteredIds ? new Set(filteredIds) : null;
+      const matches = filteredSet
+        ? (id: string) =>
+            filteredSet.has(id) && onCurrentFrame(stubsMap.get(id))
+        : (id: string) => onCurrentFrame(stubsMap.get(id));
+      ({ inViewportTotal, visibleInViewport, visibleMargin, visibleOutside } =
+        annotationSpatialIndex.selectVisibleByViewports(
+          matches,
+          innerBox,
+          outerBox,
+          visibleBudget,
+        ));
+    } else {
+      // Small client-filtered set (cheaper to scan directly than walk the full
+      // hash-sorted index) or a test fixture whose stub map was populated
+      // without the spatial index.
+      const currentFrameIds: string[] = [];
+      if (filteredIds) {
+        for (const id of filteredIds) {
+          if (onCurrentFrame(stubsMap.get(id))) {
+            currentFrameIds.push(id);
+          }
+        }
+      } else {
+        for (const [id, stub] of stubsMap) {
+          if (onCurrentFrame(stub)) {
+            currentFrameIds.push(id);
+          }
+        }
+      }
+
+      let inViewport = currentFrameIds;
+      let ring: string[] = [];
+      let outside: string[] = [];
+      if (innerBox && outerBox) {
+        ({ inViewport, ring, outside } =
+          annotationSpatialIndex.partitionByViewports(
+            currentFrameIds,
+            innerBox,
+            outerBox,
+          ));
+      }
+
+      inViewportTotal = inViewport.length;
+      const selected = selectVisibleIds({
+        inViewportIds: inViewport,
+        marginIds: ring,
+        offViewportIds: outside,
+        budget: visibleBudget,
+        selectSubset: (ids, maxCount) =>
+          selectStableSubset(ids, maxCount, hashOf),
+      });
+      const inViewportRendered = Math.min(
+        inViewportTotal,
+        Math.max(0, visibleBudget),
+      );
+      visibleInViewport = selected.slice(0, inViewportRendered);
+      const offViewportSelected = selected.slice(inViewportRendered);
+      const marginRendered = Math.min(ring.length, offViewportSelected.length);
+      visibleMargin = offViewportSelected.slice(0, marginRendered);
+      visibleOutside = offViewportSelected.slice(marginRendered);
+    }
+
+    const visibleIds =
+      visibleMargin.length === 0 && visibleOutside.length === 0
+        ? visibleInViewport
+        : [...visibleInViewport, ...visibleMargin, ...visibleOutside];
 
     // Step 4: Fill hydration budget (two-tier, largest first, UNEXPANDED box).
-    // Candidates are restricted to the DRAWN (visible) set: only visible
-    // annotations are rendered, so hydrating anything else fetches coordinates
-    // that never appear — and because visibility picks a stable-hash subset while
-    // hydration picks the largest, an unrestricted candidate list could hydrate
-    // mostly-undrawn annotations and leave drawn ones as dots. Points are
-    // self-complete (centroid IS the only coordinate) so they never hydrate —
-    // dropped here too. selectLargestBySize then picks the largest by
-    // estimatedRadius via a bounded min-heap (not a full O(N log N) sort).
-    const needsHydration = (id: string): boolean =>
-      visibleSet.has(id) && idHasHydratableShape(id, stubsMap);
+    // Candidates are already restricted to the DRAWN (visible) set per tier, so
+    // we only inspect the ≤ visibleBudget drawn ids instead of scanning all
+    // inViewport/ring/outside stubs. Points are self-complete (centroid IS the
+    // only coordinate) so they never hydrate — dropped here too.
     const sizeOf = (id: string) => stubsMap.get(id)?.estimatedRadius ?? 0;
-    const hydInViewport = inViewport.filter(needsHydration);
+    const hydInViewport: string[] = [];
+    for (let i = 0; i < visibleInViewport.length; i++) {
+      const id = visibleInViewport[i];
+      if (idHasHydratableShape(id, stubsMap)) {
+        hydInViewport.push(id);
+      }
+    }
     let idsToHydrate: string[];
     if (hydInViewport.length >= hydrationBudget) {
       idsToHydrate = selectLargestBySize(
         hydInViewport,
         sizeOf,
         hydrationBudget,
+        hashOf,
       );
     } else {
-      // Fill the rest from off the actual viewport (ring + outside) — still only
-      // drawn ones. Built in a single filtered pass (no intermediate concat) and
-      // only in this branch, where the in-viewport shapes don't fill the budget.
+      // Fill the rest from off the actual viewport (drawn ring + outside).
       const offHydratable: string[] = [];
-      for (const id of ring) {
-        if (needsHydration(id)) offHydratable.push(id);
+      for (let i = 0; i < visibleMargin.length; i++) {
+        const id = visibleMargin[i];
+        if (idHasHydratableShape(id, stubsMap)) {
+          offHydratable.push(id);
+        }
       }
-      for (const id of outside) {
-        if (needsHydration(id)) offHydratable.push(id);
+      for (let i = 0; i < visibleOutside.length; i++) {
+        const id = visibleOutside[i];
+        if (idHasHydratableShape(id, stubsMap)) {
+          offHydratable.push(id);
+        }
       }
       const remainingBudget = hydrationBudget - hydInViewport.length;
       idsToHydrate = [
         ...hydInViewport,
-        ...selectLargestBySize(offHydratable, sizeOf, remainingBudget),
+        ...selectLargestBySize(offHydratable, sizeOf, remainingBudget, hashOf),
       ];
     }
 
@@ -3230,17 +3287,13 @@ export class Annotations extends VuexModule {
     this.setVisibleAnnotationIds(visibleIds);
 
     // Step 5b: Render-coverage counts for the ACTUAL (unexpanded) viewport — how
-    // many annotations are in view vs how many of those are drawn. Reuses the
-    // partition's inViewport bucket. Drives the render-coverage indicator.
-    let viewportRendered = 0;
-    for (const id of inViewport) {
-      if (visibleSet.has(id)) {
-        viewportRendered += 1;
-      }
-    }
+    // many annotations are in view vs how many of those are drawn. Tier 1 fills
+    // the viewport up to min(inViewportTotal, visibleBudget) before spending any
+    // budget off-screen, so visibleInViewport.length is the exact rendered count
+    // in view without rescanning inViewport.
     this.setViewportCounts({
-      total: inViewport.length,
-      rendered: viewportRendered,
+      total: inViewportTotal,
+      rendered: visibleInViewport.length,
     });
 
     // Step 6: Determine hydration mode
@@ -3264,7 +3317,14 @@ export class Annotations extends VuexModule {
     stubPerf.trackRequest(idsToFetch.length, idsToTouch.length);
     // Debounced + abortable so rapid viewport changes collapse to one fetch and
     // a superseded in-flight fetch can't overwrite newer cache state (C1).
-    viewportHydrationTask.schedule({ api, idsToFetch, idsToTouch });
+    // Callers that already debounced the gesture (e.g. camera pan/zoom) pass
+    // immediateHydration to fire immediately without stacking another 200 ms.
+    const hydrationPayload = { api, idsToFetch, idsToTouch };
+    if (params.immediateHydration) {
+      viewportHydrationTask.runNow(hydrationPayload);
+    } else {
+      viewportHydrationTask.schedule(hydrationPayload);
+    }
   }
 
   /**

@@ -1,5 +1,7 @@
 import { describe, it, expect, beforeEach } from "vitest";
-import { AnnotationSpatialIndex } from "../spatialIndex";
+import { AnnotationSpatialIndex, type IBoundingBox } from "../spatialIndex";
+import { hashString, selectStableSubset } from "../stableSubset";
+import { selectVisibleIds } from "../visibilityBudget";
 
 describe("AnnotationSpatialIndex", () => {
   let index: AnnotationSpatialIndex;
@@ -137,6 +139,325 @@ describe("AnnotationSpatialIndex", () => {
       index.bulkLoad([{ id: "a", x: 10, y: 10 }]);
       index.clear();
       expect(index.queryBox(0, 0, 100, 100).size).toBe(0);
+      expect(index.size).toBe(0);
+    });
+  });
+
+  describe("size and getHash", () => {
+    it("tracks size across bulkLoad, insert, upsert, remove, and clear", () => {
+      expect(index.size).toBe(0);
+      index.bulkLoad([
+        { id: "a", x: 1, y: 1 },
+        { id: "b", x: 2, y: 2 },
+      ]);
+      expect(index.size).toBe(2);
+      index.insert("c", 3, 3);
+      expect(index.size).toBe(3);
+      // Upsert keeps size unchanged
+      index.insert("a", 10, 10);
+      expect(index.size).toBe(3);
+      index.remove("b");
+      expect(index.size).toBe(2);
+      index.remove("missing");
+      expect(index.size).toBe(2);
+      index.clear();
+      expect(index.size).toBe(0);
+    });
+
+    it("returns the exact hashString uint32 for both indexed and unindexed ids", () => {
+      const ids = ["65f0a1b2c3d4e5f60718293a", "ann-1", "ann-2"];
+      index.bulkLoad(ids.map((id, i) => ({ id, x: i, y: i })));
+      for (const id of ids) {
+        expect(index.getHash(id)).toBe(hashString(id));
+      }
+      expect(index.getHash("not-indexed")).toBe(hashString("not-indexed"));
+    });
+  });
+
+  describe("selectVisibleByViewports", () => {
+    function naiveReference(
+      allIds: string[],
+      matches: (id: string) => boolean,
+      innerBox: IBoundingBox | null,
+      outerBox: IBoundingBox | null,
+      budget: number,
+    ) {
+      const matching = allIds.filter(matches);
+      let inViewport = matching;
+      let ring: string[] = [];
+      let outside: string[] = [];
+      if (innerBox && outerBox) {
+        ({ inViewport, ring, outside } = index.partitionByViewports(
+          matching,
+          innerBox,
+          outerBox,
+        ));
+      }
+      const visibleIds = selectVisibleIds({
+        inViewportIds: inViewport,
+        marginIds: ring,
+        offViewportIds: outside,
+        budget,
+        selectSubset: selectStableSubset,
+      });
+      const inViewportRendered = Math.min(
+        inViewport.length,
+        Math.max(0, budget),
+      );
+      const visibleInViewport = visibleIds.slice(0, inViewportRendered);
+      const offSelected = visibleIds.slice(inViewportRendered);
+      const marginRendered = Math.min(ring.length, offSelected.length);
+      return {
+        inViewportTotal: inViewport.length,
+        visibleInViewport,
+        visibleMargin: offSelected.slice(0, marginRendered),
+        visibleOutside: offSelected.slice(marginRendered),
+      };
+    }
+
+    it("returns empty results on an empty index", () => {
+      const res = index.selectVisibleByViewports(
+        () => true,
+        { minX: 0, minY: 0, maxX: 10, maxY: 10 },
+        { minX: -5, minY: -5, maxX: 15, maxY: 15 },
+        100,
+      );
+      expect(res).toEqual({
+        inViewportTotal: 0,
+        visibleInViewport: [],
+        visibleMargin: [],
+        visibleOutside: [],
+      });
+    });
+
+    it("returns exact inViewportTotal with empty selection when budget is 0", () => {
+      index.bulkLoad([
+        { id: "a", x: 5, y: 5 },
+        { id: "b", x: 8, y: 8 },
+        { id: "c", x: 50, y: 50 },
+      ]);
+      const res = index.selectVisibleByViewports(
+        () => true,
+        { minX: 0, minY: 0, maxX: 10, maxY: 10 },
+        { minX: -5, minY: -5, maxX: 15, maxY: 15 },
+        0,
+      );
+      expect(res).toEqual({
+        inViewportTotal: 2,
+        visibleInViewport: [],
+        visibleMargin: [],
+        visibleOutside: [],
+      });
+    });
+
+    it("matches naive reference across random viewports, zoom levels, multi-frame, and filters", () => {
+      // Deterministic PRNG (mulberry32) so failures are reproducible.
+      let seed = 0x12345678;
+      const rand = () => {
+        seed = (seed + 0x6d2b79f5) | 0;
+        let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+
+      const count = 600;
+      const items: { id: string; x: number; y: number; frame: number }[] = [];
+      for (let i = 0; i < count; i++) {
+        items.push({
+          id: `65f000000000000000${i.toString(16).padStart(6, "0")}`,
+          x: rand() * 1000,
+          y: rand() * 1000,
+          frame: i % 3,
+        });
+      }
+      index.bulkLoad(items);
+      const allIds = items.map((it) => it.id);
+      const frameById = new Map(items.map((it) => [it.id, it.frame]));
+
+      const predicates: ((id: string) => boolean)[] = [
+        () => true,
+        (id) => frameById.get(id) === 0,
+        (id) => frameById.get(id) === 1 && hashString(id) % 5 === 0,
+      ];
+
+      // Cover all zoom regimes: tiny sparse viewport (needs outside), mid-zoom
+      // (filled by ring or inViewport), full-bounds zoomed-out, and null bounds.
+      const boxes: (IBoundingBox | null)[] = [
+        null,
+        { minX: -100, minY: -100, maxX: 1100, maxY: 1100 }, // covers all
+        { minX: 100, minY: 100, maxX: 150, maxY: 150 }, // sparse zoomed-in
+        { minX: 200, minY: 200, maxX: 400, maxY: 400 }, // mid-zoom
+        { minX: 500, minY: 500, maxX: 500, maxY: 500 }, // zero-area degenerate
+        { minX: 2000, minY: 2000, maxX: 2100, maxY: 2100 }, // completely empty
+      ];
+      for (let t = 0; t < 10; t++) {
+        const x = rand() * 900;
+        const y = rand() * 900;
+        const w = 20 + rand() * 500;
+        const h = 20 + rand() * 500;
+        boxes.push({ minX: x, minY: y, maxX: x + w, maxY: y + h });
+      }
+
+      const budgets = [0, 5, 30, 120, 1000];
+
+      for (const matches of predicates) {
+        for (const innerBox of boxes) {
+          const outerBox = innerBox
+            ? {
+                minX: innerBox.minX - (innerBox.maxX - innerBox.minX) * 0.5,
+                minY: innerBox.minY - (innerBox.maxY - innerBox.minY) * 0.5,
+                maxX: innerBox.maxX + (innerBox.maxX - innerBox.minX) * 0.5,
+                maxY: innerBox.maxY + (innerBox.maxY - innerBox.minY) * 0.5,
+              }
+            : null;
+          for (const budget of budgets) {
+            const actual = index.selectVisibleByViewports(
+              matches,
+              innerBox,
+              outerBox,
+              budget,
+            );
+            const expected = naiveReference(
+              allIds,
+              matches,
+              innerBox,
+              outerBox,
+              budget,
+            );
+            expect(actual.inViewportTotal).toBe(expected.inViewportTotal);
+            expect(new Set(actual.visibleInViewport)).toEqual(
+              new Set(expected.visibleInViewport),
+            );
+            expect(new Set(actual.visibleMargin)).toEqual(
+              new Set(expected.visibleMargin),
+            );
+            expect(new Set(actual.visibleOutside)).toEqual(
+              new Set(expected.visibleOutside),
+            );
+            expect(actual.visibleInViewport.length).toBe(
+              expected.visibleInViewport.length,
+            );
+            expect(actual.visibleMargin.length).toBe(
+              expected.visibleMargin.length,
+            );
+            expect(actual.visibleOutside.length).toBe(
+              expected.visibleOutside.length,
+            );
+          }
+        }
+      }
+    });
+
+    it("exercises radix sort (>= 4096 items) and breaks 32-bit hash collisions identically", () => {
+      // Known 32-bit hash collision pair from annotationStubUtils.test.ts.
+      const largerId = "d63cf0eeecc40375b230be50";
+      const smallerId = "38817f7125d2721c2651e6cb";
+      expect(hashString(largerId)).toBe(hashString(smallerId));
+
+      const items: { id: string; x: number; y: number }[] = [
+        { id: largerId, x: 950, y: 950 },
+        { id: smallerId, x: 960, y: 960 },
+      ];
+      for (let i = 0; i < 4500; i++) {
+        items.push({
+          id: `obj-${i}`,
+          x: (i * 37) % 1000,
+          y: (i * 53) % 1000,
+        });
+      }
+      index.bulkLoad(items);
+      const allIds = items.map((it) => it.id);
+
+      // Sparse zoomed-in box forces tier 3 (`outside`) to build the radix-sorted
+      // cache; full-bounds box exercises the zoomed-out path over the same cache.
+      const sparseInner = { minX: 0, minY: 0, maxX: 20, maxY: 20 };
+      const sparseOuter = { minX: -10, minY: -10, maxX: 30, maxY: 30 };
+      const sparseActual = index.selectVisibleByViewports(
+        () => true,
+        sparseInner,
+        sparseOuter,
+        200,
+      );
+      const sparseExpected = naiveReference(
+        allIds,
+        () => true,
+        sparseInner,
+        sparseOuter,
+        200,
+      );
+      expect(sparseActual.inViewportTotal).toBe(sparseExpected.inViewportTotal);
+      expect(sparseActual.visibleOutside).toEqual(
+        sparseExpected.visibleOutside,
+      );
+
+      // Verify collision tie-breaking directly on a zoomed-out budget cut right
+      // at the colliding pair's rank.
+      const sortedRef = [...allIds].sort(
+        (a, b) => hashString(a) - hashString(b) || (a < b ? -1 : a > b ? 1 : 0),
+      );
+      const smallerRank = sortedRef.indexOf(smallerId);
+      expect(sortedRef[smallerRank + 1]).toBe(largerId);
+      const cutAtSmaller = index.selectVisibleByViewports(
+        () => true,
+        { minX: -10, minY: -10, maxX: 2000, maxY: 2000 },
+        { minX: -1000, minY: -1000, maxX: 3000, maxY: 3000 },
+        smallerRank + 1,
+      );
+      expect(cutAtSmaller.visibleInViewport).toEqual(
+        sortedRef.slice(0, smallerRank + 1),
+      );
+      expect(cutAtSmaller.visibleInViewport).toContain(smallerId);
+      expect(cutAtSmaller.visibleInViewport).not.toContain(largerId);
+    });
+
+    it("invalidates cached hash order and bounds after insert, upsert, remove, and non-finite coords", () => {
+      index.bulkLoad([
+        { id: "a", x: 10, y: 10 },
+        { id: "b", x: 200, y: 200 },
+        { id: "c", x: 300, y: 300 },
+      ]);
+      const inner = { minX: 0, minY: 0, maxX: 50, maxY: 50 };
+      const outer = { minX: -25, minY: -25, maxX: 75, maxY: 75 };
+
+      // Prime sortedByHash cache via outside selection.
+      const first = index.selectVisibleByViewports(() => true, inner, outer, 3);
+      expect(first.inViewportTotal).toBe(1);
+      expect(new Set(first.visibleOutside)).toEqual(new Set(["b", "c"]));
+
+      // Move "b" into the viewport via upsert — sortedByHash must reflect new coords.
+      index.insert("b", 20, 20);
+      const afterMove = index.selectVisibleByViewports(
+        () => true,
+        inner,
+        outer,
+        3,
+      );
+      expect(afterMove.inViewportTotal).toBe(2);
+      expect(new Set(afterMove.visibleInViewport)).toEqual(new Set(["a", "b"]));
+      expect(afterMove.visibleOutside).toEqual(["c"]);
+
+      // Remove "c" — removed id must not reappear from a stale cache.
+      index.remove("c");
+      const afterRemove = index.selectVisibleByViewports(
+        () => true,
+        inner,
+        outer,
+        3,
+      );
+      expect(afterRemove.visibleOutside).toEqual([]);
+
+      // Insert a non-finite coordinate — boxContainsAll must not claim it is inside.
+      index.insert("bad", Number.NaN, 10);
+      const wide = { minX: -1000, minY: -1000, maxX: 1000, maxY: 1000 };
+      const afterNaN = index.selectVisibleByViewports(
+        () => true,
+        wide,
+        wide,
+        10,
+      );
+      expect(afterNaN.inViewportTotal).toBe(2);
+      expect(new Set(afterNaN.visibleInViewport)).toEqual(new Set(["a", "b"]));
+      expect(afterNaN.visibleOutside).toEqual(["bad"]);
     });
   });
 });

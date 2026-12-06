@@ -12,6 +12,9 @@ export interface IDebouncedAbortableTask<T> {
   // Schedule a run with `payload`. Resets the debounce timer; only the latest
   // payload runs when the timer fires.
   schedule(payload: T): void;
+  // Cancel any pending debounced run, abort any in-flight run's signal, and
+  // execute `payload` immediately with a fresh AbortSignal.
+  runNow(payload: T): void;
   // Cancel a pending run and abort the most recent in-flight run's signal.
   cancel(): void;
 }
@@ -40,6 +43,15 @@ export function createDebouncedAbortableTask<T>(
   let controller: AbortController | null = null;
   let pending: { payload: T } | null = null;
 
+  const execute = (payload: T) => {
+    // Supersede any still-in-flight run; its result is now stale.
+    if (controller) {
+      controller.abort();
+    }
+    controller = new AbortController();
+    run(payload, controller.signal);
+  };
+
   return {
     schedule(payload: T) {
       pending = { payload };
@@ -53,13 +65,16 @@ export function createDebouncedAbortableTask<T>(
         if (!current) {
           return;
         }
-        // Supersede any still-in-flight run; its result is now stale.
-        if (controller) {
-          controller.abort();
-        }
-        controller = new AbortController();
-        run(current.payload, controller.signal);
+        execute(current.payload);
       }, delayMs);
+    },
+    runNow(payload: T) {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      pending = null;
+      execute(payload);
     },
     cancel() {
       if (timer !== null) {

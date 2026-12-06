@@ -5156,7 +5156,7 @@ let lastRefreshCamera: { zoom: number; center: IGeoJSPosition } | null = null;
 let lastCameraEvent: { zoom: number; center: IGeoJSPosition } | null = null;
 
 // Visibility and hydration updates
-function updateVisibility() {
+function updateVisibility(options?: { immediateHydration?: boolean }) {
   if (rasterActive.value && props.allowSharedVisibilitySuppression) {
     annotationStore.updateVisibilityAndHydration({
       currentFrameLocation: { XY: xy.value, Z: z.value, Time: time.value },
@@ -5225,6 +5225,7 @@ function updateVisibility() {
     currentFrameLocation: { XY: xy.value, Z: z.value, Time: time.value },
     maxVisible: budget.maxVisible,
     maxHydrated: budget.maxHydrated,
+    ...(options?.immediateHydration ? { immediateHydration: true } : {}),
   });
   // Record the hysteresis baseline so the camera watcher can skip sub-threshold
   // centered-zoom changes until the next genuine refresh.
@@ -5239,10 +5240,19 @@ function updateVisibility() {
     propertiesStore.ensureVisiblePropertyValues();
   }
 }
-const updateVisibilityDebounced = debounce(updateVisibility, 250);
+// Pan/zoom already waits 250 ms here for the gesture to settle, so pass
+// immediateHydration to fire /hydrate right away instead of stacking the
+// store's 200 ms hydration debounce on top (~450 ms total dead wait).
+const updateVisibilityDebounced = debounce(
+  () => updateVisibility({ immediateHydration: true }),
+  250,
+);
 
-watch(rasterActive, updateVisibility);
-watch(() => props.allowSharedVisibilitySuppression, updateVisibility);
+watch(rasterActive, () => updateVisibility());
+watch(
+  () => props.allowSharedVisibilitySuppression,
+  () => updateVisibility(),
+);
 
 watch(
   [
@@ -5263,9 +5273,8 @@ watch(
 // set (see updateVisibility), so toggling it — or a metric changing under an
 // active bound — must refresh visibility like any filter change. A stable
 // constant while the opt-in is off, so no extra firing in the common case.
-watch(
-  [filteredAnnotations, xy, z, time, annotationPassesTrackFilters],
-  updateVisibility,
+watch([filteredAnnotations, xy, z, time, annotationPassesTrackFilters], () =>
+  updateVisibility(),
 );
 
 // Camera changes (pan/zoom) are debounced since they fire rapidly. Pan refreshes
@@ -5301,7 +5310,10 @@ watch(
 // the config object, so a reference watch fires on any field change.
 // (stubThreshold gates stub-only mode at load time and is intentionally not
 // re-evaluated here — crossing it still needs a dataset reload.)
-watch(() => annotationStore.visibilityConfig, updateVisibility);
+watch(
+  () => annotationStore.visibilityConfig,
+  () => updateVisibility(),
+);
 
 // Hydrate-on-selection (C3): a selected stub that isn't in the hydration cache
 // renders as a dot and can't show its real shape. Selection happens through

@@ -100,6 +100,16 @@ describe("selectStableSubset", () => {
     expect(selectStableSubset([largerId, smallerId], 1)).toEqual([smallerId]);
     expect(selectStableSubset([smallerId, largerId], 1)).toEqual([smallerId]);
   });
+
+  it("uses a provided cached hashOf callback and yields identical results", () => {
+    const ids = Array.from({ length: 60 }, (_, i) => `id-${i}`);
+    const cache = new Map(ids.map((id) => [id, hashString(id)]));
+    const hashOf = vi.fn((id: string) => cache.get(id)!);
+    expect(selectStableSubset(ids, 15, hashOf)).toEqual(
+      selectStableSubset(ids, 15),
+    );
+    expect(hashOf).toHaveBeenCalledTimes(ids.length);
+  });
 });
 
 describe("selectLargestBySize", () => {
@@ -172,6 +182,17 @@ describe("selectLargestBySize", () => {
     expect(new Set(selectLargestBySize(ids, sizeOf2, k))).toEqual(
       new Set(reference),
     );
+  });
+
+  it("uses a provided cached hashOf callback and yields identical results", () => {
+    const ids = Array.from({ length: 120 }, (_, i) => `id-${i}`);
+    const sizeOf2 = (id: string) => Number(id.slice(3)) % 4;
+    const cache = new Map(ids.map((id) => [id, hashString(id)]));
+    const hashOf = vi.fn((id: string) => cache.get(id)!);
+    expect(new Set(selectLargestBySize(ids, sizeOf2, 20, hashOf))).toEqual(
+      new Set(selectLargestBySize(ids, sizeOf2, 20)),
+    );
+    expect(hashOf).toHaveBeenCalledTimes(ids.length);
   });
 });
 
