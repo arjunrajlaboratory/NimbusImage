@@ -777,11 +777,13 @@ const layerAnnotations = computed(() => {
       if (stubFreeHandoff && !isHydratedAnnotation(renderData)) {
         continue;
       }
-      const targets = activeLayersByChannel.get(renderData.channel);
+      // Route by the stub's channel/location (matching visibility selection)
+      // while storing hydrated renderData when available.
+      const targets = activeLayersByChannel.get(stub.channel);
       if (!targets) {
         continue;
       }
-      const loc = renderData.location;
+      const loc = stub.location;
       for (let i = 0; i < targets.length; i++) {
         const target = targets[i];
         if (

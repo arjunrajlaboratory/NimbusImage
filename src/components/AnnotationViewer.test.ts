@@ -1434,6 +1434,44 @@ describe("AnnotationViewer", () => {
           expect(result.get("l-hidden")!.size).toBe(0);
         });
 
+        it("routes by stub.channel and stub.location while storing hydrated renderData", () => {
+          const l0 = makeLayer({ id: "l0", channel: 0, visible: true });
+          const l1 = makeLayer({ id: "l1", channel: 1, visible: true });
+          mockedStore.layers = [l0, l1];
+          (mockedStore.layerSliceIndexes as any).mockReturnValue({
+            xyIndex: 0,
+            zIndex: 0,
+            tIndex: 0,
+          });
+
+          const stub = makeStub({
+            id: "s-route",
+            channel: 0,
+            location: { XY: 0, Z: 0, Time: 0 },
+          });
+          // Hydrated payload carries a different channel/location than the stub.
+          const hydrated = makeAnnotation({
+            id: "s-route",
+            channel: 1,
+            location: { XY: 0, Z: 9, Time: 0 },
+          });
+
+          mockedAnnotationStore.stubOnlyMode = true;
+          mockedAnnotationStore.annotationStubs = new Map([
+            [stub.id, stub],
+          ]) as any;
+          mockedAnnotationStore.hydratedAnnotations = new Map([
+            [hydrated.id, hydrated],
+          ]);
+          mockedAnnotationStore.visibleAnnotationIds = new Set([stub.id]);
+
+          wrapper = mountComponent({ lowestLayer: 0, layerCount: 2 });
+          const result = (wrapper.vm as any).layerAnnotations;
+          expect([...result.get("l0")!.keys()]).toEqual(["s-route"]);
+          expect(result.get("l0")!.get("s-route")).toStrictEqual(hydrated);
+          expect(result.get("l1")!.size).toBe(0);
+        });
+
         it("includes hidden layers, max-merge, and multiple layers on the same channel in stub-only mode", () => {
           const l1 = makeLayer({ id: "l1", channel: 0, visible: false });
           const l2 = makeLayer({
