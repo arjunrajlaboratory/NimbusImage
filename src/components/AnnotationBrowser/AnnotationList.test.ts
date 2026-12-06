@@ -171,6 +171,12 @@ vi.mock("@/utils/annotation", () => ({
   simpleCentroid: vi.fn(() => ({ x: 10, y: 20 })),
 }));
 
+const mockLogError = vi.fn();
+vi.mock("@/utils/log", () => ({
+  logError: (...args: any[]) => mockLogError(...args),
+  logWarning: vi.fn(),
+}));
+
 import AnnotationList from "./AnnotationList.vue";
 import annotationStore from "@/store/annotation";
 import filterStore from "@/store/filters";
@@ -1352,7 +1358,140 @@ describe("AnnotationList", () => {
       finishRefetch();
       await Promise.resolve();
       await nextTick();
+      await nextTick();
       expect(callOrder).toEqual(["fetchPage", "fetchPageContaining"]);
+    });
+
+    it("coalesces visible true -> false -> true toggles while fetchPage is in flight without overlapping navigation", async () => {
+      (annotationStore as any).stubOnlyMode = true;
+      let finishRefetch!: () => void;
+      mockFetchPage.mockImplementation(
+        () =>
+          new Promise<void>((resolve) => {
+            finishRefetch = resolve;
+          }),
+      );
+      mockFetchPageContaining.mockClear();
+
+      const wrapper = mountComponent({ visible: false });
+      const vm = wrapper.vm as any;
+      vm.fetchServerPageWhenShown();
+      (annotationStore as any).hoveredAnnotationId = "off-page";
+      await nextTick();
+
+      // Open -> starts fetchPage (run 1)
+      await wrapper.setProps({ visible: true });
+      expect(mockFetchPage).toHaveBeenCalledTimes(1);
+
+      // Hide while fetchPage is still in flight -> invalidates run 1
+      await wrapper.setProps({ visible: false });
+      // Re-open while the same fetchPage is still in flight -> awaits the same
+      // pendingVisibleRefetch without firing a duplicate fetchPage
+      await wrapper.setProps({ visible: true });
+      expect(mockFetchPage).toHaveBeenCalledTimes(1);
+
+      // Resolving the in-flight refetch must run hover navigation exactly once
+      finishRefetch();
+      await Promise.resolve();
+      await nextTick();
+      await nextTick();
+      expect(mockFetchPageContaining).toHaveBeenCalledTimes(1);
+      expect(mockFetchPageContaining).toHaveBeenCalledWith("off-page");
+    });
+
+    it("does not run hover navigation if hidden before fetchPage settles, and reconciles on next open", async () => {
+      (annotationStore as any).stubOnlyMode = true;
+      let finishRefetch!: () => void;
+      mockFetchPage.mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            finishRefetch = resolve;
+          }),
+      );
+      mockFetchPageContaining.mockClear();
+
+      const wrapper = mountComponent({ visible: false });
+      const vm = wrapper.vm as any;
+      vm.fetchServerPageWhenShown();
+      (annotationStore as any).hoveredAnnotationId = "off-page";
+      await nextTick();
+
+      await wrapper.setProps({ visible: true });
+      await wrapper.setProps({ visible: false });
+
+      finishRefetch();
+      await Promise.resolve();
+      await nextTick();
+      await nextTick();
+      expect(mockFetchPageContaining).not.toHaveBeenCalled();
+
+      // Re-opening later still reconciles the still-deferred hover navigation
+      await wrapper.setProps({ visible: true });
+      await nextTick();
+      expect(mockFetchPageContaining).toHaveBeenCalledTimes(1);
+      expect(mockFetchPageContaining).toHaveBeenCalledWith("off-page");
+    });
+
+    it("catches and logs fetchPage rejection during visible reconciliation without unhandled rejection", async () => {
+      (annotationStore as any).stubOnlyMode = true;
+      mockLogError.mockClear();
+      mockFetchPageContaining.mockClear();
+      const boom = new Error("server unavailable");
+      mockFetchPage.mockRejectedValueOnce(boom);
+
+      const wrapper = mountComponent({ visible: false });
+      const vm = wrapper.vm as any;
+      vm.fetchServerPageWhenShown();
+      (annotationStore as any).hoveredAnnotationId = "off-page";
+      await nextTick();
+
+      await wrapper.setProps({ visible: true });
+      await Promise.resolve();
+      await nextTick();
+      await nextTick();
+
+      expect(mockLogError).toHaveBeenCalledWith(
+        "Failed to fetch annotation list page:",
+        boom,
+      );
+      expect(mockFetchPageContaining).not.toHaveBeenCalled();
+    });
+
+    it("waits for nextTick after refetch so freshly mounted annotationRefMap skips fetchPageContaining", async () => {
+      (annotationStore as any).stubOnlyMode = true;
+      let finishRefetch!: () => void;
+      mockFetchPage.mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            finishRefetch = resolve;
+          }),
+      );
+      mockFetchPageContaining.mockClear();
+
+      const wrapper = mountComponent({ visible: false });
+      const vm = wrapper.vm as any;
+      const scrollIntoView = vi.fn();
+      vm.fetchServerPageWhenShown();
+      (annotationStore as any).hoveredAnnotationId = "arrived-on-refetch";
+      await nextTick();
+
+      await wrapper.setProps({ visible: true });
+      expect(mockFetchPage).toHaveBeenCalledTimes(1);
+
+      // Simulate Vue mounting the freshly fetched row during the tick right
+      // after fetchPage resolves (before the watcher's post-nextTick check).
+      finishRefetch();
+      await Promise.resolve();
+      vm.setAnnotationRef("arrived-on-refetch", { scrollIntoView });
+      await nextTick();
+      await nextTick();
+      await nextTick();
+
+      expect(mockFetchPageContaining).not.toHaveBeenCalled();
+      expect(scrollIntoView).toHaveBeenCalledWith({
+        behavior: "smooth",
+        block: "nearest",
+      });
     });
 
     it("onServerOptions is a no-op when options match the store state (mount dedup)", () => {

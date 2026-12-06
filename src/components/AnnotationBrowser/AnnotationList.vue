@@ -333,6 +333,8 @@ import filterStore from "@/store/filters";
 import { goToAnnotationLocation } from "@/utils/annotationNavigation";
 import { sortsEqual } from "@/utils/annotationListFilters";
 import { listQueryingMessage } from "@/utils/loadingLabels";
+import { logError } from "@/utils/log";
+import { createSequenceGuard } from "@/utils/sequenceGuard";
 
 import TagSelectionDialog from "@/components/TagSelectionDialog.vue";
 import ColorSelectionDialog from "@/components/ColorSelectionDialog.vue";
@@ -969,28 +971,49 @@ function fetchServerPageWhenShown() {
 
 const debouncedServerRefetch = debounce(fetchServerPageWhenShown, 300);
 
+const visibleReconcileGuard = createSequenceGuard();
+let pendingVisibleRefetch: Promise<void> | null = null;
+
 watch(
   () => props.visible,
   async (visible) => {
+    const reconcileToken = visibleReconcileGuard.next();
     if (!visible) {
       return;
     }
-    const needServerRefetch = serverRefetchDeferred && isServerMode.value;
-    const needHoverNavigation = hoverNavigationDeferred;
-    if (needServerRefetch) {
+
+    let refetchPromise = pendingVisibleRefetch;
+    if (serverRefetchDeferred && isServerMode.value) {
       serverRefetchDeferred = false;
-      const refetchPromise = annotationListServer.fetchPage();
-      if (needHoverNavigation) {
-        hoverNavigationDeferred = false;
-        const seqBefore = serverNavigationSequence;
+      const started = Promise.resolve(annotationListServer.fetchPage());
+      pendingVisibleRefetch = started;
+      refetchPromise = started;
+    }
+
+    if (refetchPromise) {
+      try {
         await refetchPromise;
-        if (serverNavigationSequence === seqBefore) {
-          void onHoveredIdOrItemsPerPageChanged();
+      } catch (error) {
+        logError("Failed to fetch annotation list page:", error);
+        return;
+      } finally {
+        if (pendingVisibleRefetch === refetchPromise) {
+          pendingVisibleRefetch = null;
         }
       }
-      return;
+      // Flush Vue DOM updates so annotationRefMap reflects the freshly fetched
+      // rows before hover navigation checks annotationRefMap.has(targetId).
+      await nextTick();
+      if (
+        !visibleReconcileGuard.isCurrent(reconcileToken) ||
+        !props.visible ||
+        !hoverNavigationDeferred
+      ) {
+        return;
+      }
     }
-    if (needHoverNavigation) {
+
+    if (hoverNavigationDeferred) {
       hoverNavigationDeferred = false;
       if (hoveredId.value !== null) {
         void onHoveredIdOrItemsPerPageChanged();
@@ -1095,6 +1118,7 @@ watch(
 );
 
 onBeforeUnmount(() => {
+  visibleReconcileGuard.next();
   serverNavigationSequence += 1;
   preNavigationOptions = null;
   annotationRefWaiters.forEach((waiters) =>

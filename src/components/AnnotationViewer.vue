@@ -4603,7 +4603,9 @@ function handleValueOnMouseMove(e: any) {
 }
 
 async function handleValueOnMouseMoveNoDebounce(e: any) {
-  if (!dataset.value || !valueOnHover.value) {
+  const token = hoverValueGuard.next();
+  const requestDatasetId = dataset.value?.id;
+  if (!requestDatasetId || !valueOnHover.value) {
     return;
   }
 
@@ -4628,7 +4630,6 @@ async function handleValueOnMouseMoveNoDebounce(e: any) {
   }
 
   const itemId = firstImage.item._id;
-  const token = hoverValueGuard.next();
 
   try {
     const pixelData = await store.api.getPixelValuesForAllLayers(
@@ -4638,7 +4639,11 @@ async function handleValueOnMouseMoveNoDebounce(e: any) {
       frameIndices,
     );
 
-    if (!hoverValueGuard.isCurrent(token) || !valueOnHover.value) {
+    if (
+      !hoverValueGuard.isCurrent(token) ||
+      !valueOnHover.value ||
+      dataset.value?.id !== requestDatasetId
+    ) {
       return;
     }
 
@@ -4656,7 +4661,11 @@ async function handleValueOnMouseMoveNoDebounce(e: any) {
       store.setHoverValue(values);
     }
   } catch (error) {
-    if (hoverValueGuard.isCurrent(token)) {
+    if (
+      hoverValueGuard.isCurrent(token) &&
+      valueOnHover.value &&
+      dataset.value?.id === requestDatasetId
+    ) {
       logError("Error fetching pixel values:", error);
     }
   }
@@ -5508,6 +5517,17 @@ watch(
 watch([() => props.annotationLayer, valueOnHover], () => {
   updateValueOnHover();
 });
+
+// Switching datasets invalidates any pending or in-flight pixel readout from
+// the outgoing dataset and clears the displayed hover value.
+watch(
+  () => dataset.value?.id,
+  () => {
+    handleValueOnMouseMoveDebounce.cancel();
+    hoverValueGuard.next();
+    store.setHoverValue(null);
+  },
+);
 
 // Interaction layer
 watch(

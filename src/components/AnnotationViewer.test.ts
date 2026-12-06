@@ -8389,6 +8389,79 @@ describe("AnnotationViewer", () => {
         await inFlight;
         expect(mockedStore.setHoverValue).not.toHaveBeenCalled();
       });
+
+      it("invalidates an in-flight hover fetch when a subsequent call returns early (e.g. layers cleared)", async () => {
+        setupHoverPixelFetch();
+        let resolveFirst!: (val: any) => void;
+        getPixelValuesMock().mockImplementationOnce(
+          () =>
+            new Promise((r) => {
+              resolveFirst = r;
+            }),
+        );
+
+        wrapper = mountComponent();
+        mockedStore.setHoverValue.mockClear();
+        const vm = wrapper.vm as any;
+
+        const inFlight = vm.handleValueOnMouseMoveNoDebounce({
+          geo: { x: 10, y: 10 },
+        });
+
+        // Layers disappear -> second call exits early at frameIndices.length === 0
+        // but must still advance hoverValueGuard so the earlier fetch is dropped.
+        mockedStore.getImagesFromLayer.mockReturnValue([]);
+        await vm.handleValueOnMouseMoveNoDebounce({ geo: { x: 12, y: 12 } });
+        expect(getPixelValuesMock()).toHaveBeenCalledTimes(1);
+
+        resolveFirst([{ frame: 0, value: [55] }]);
+        await inFlight;
+        expect(mockedStore.setHoverValue).not.toHaveBeenCalled();
+      });
+
+      it("cancels pending debounce, clears readout, and drops in-flight response on dataset switch", async () => {
+        setupHoverPixelFetch();
+        let resolveOldDataset!: (val: any) => void;
+        getPixelValuesMock().mockImplementationOnce(
+          () =>
+            new Promise((r) => {
+              resolveOldDataset = r;
+            }),
+        );
+
+        wrapper = mountComponent();
+        mockedStore.setHoverValue.mockClear();
+        const vm = wrapper.vm as any;
+
+        const inFlight = vm.handleValueOnMouseMoveNoDebounce({
+          geo: { x: 1, y: 2 },
+        });
+        vm.handleValueOnMouseMove({ geo: { x: 3, y: 4 } });
+
+        // Switch to another dataset mid-flight
+        mockedStore.dataset = {
+          id: "ds2",
+          channels: [0],
+          xy: [0],
+          z: [0],
+          time: [0],
+          anyImage: vi.fn().mockReturnValue(null),
+        } as any;
+        await wrapper.vm.$nextTick();
+
+        expect(mockedStore.setHoverValue).toHaveBeenCalledWith(null);
+        mockedStore.setHoverValue.mockClear();
+        getPixelValuesMock().mockClear();
+
+        // Pending debounce from ds1 was canceled
+        vi.advanceTimersByTime(150);
+        expect(getPixelValuesMock()).not.toHaveBeenCalled();
+
+        // Late response from ds1 is dropped
+        resolveOldDataset([{ frame: 0, value: [88] }]);
+        await inFlight;
+        expect(mockedStore.setHoverValue).not.toHaveBeenCalled();
+      });
     });
   });
 });

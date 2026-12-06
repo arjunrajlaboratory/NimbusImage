@@ -928,7 +928,77 @@ describe("ImageViewer", () => {
       await nextTick();
       expect((wrapper.vm as any).mouseState).toBeNull();
 
+      // Re-arm SAM, start an active shift-drag capture, then switch away mid-drag:
+      // the active capture must NOT be cleared and subsequent mouseMove appends to path.
+      mockedStore.selectedTool = {
+        configuration: { id: "sam1", type: "samAnnotation", values: {} },
+        state: {
+          type: SamAnnotationToolStateSymbol,
+          loadingMessages: [],
+          nodes: { input: { geoJSMap: { setValue: vi.fn() } } },
+        },
+      } as any;
+      await nextTick();
+
+      const samDownEvt = new MouseEvent("mousedown", {
+        shiftKey: true,
+        buttons: 1,
+      });
+      Object.defineProperty(samDownEvt, "target", { value: target });
+      Object.defineProperty(samDownEvt, "x", { value: 5 });
+      Object.defineProperty(samDownEvt, "y", { value: 15 });
+      (wrapper.vm as any).mouseDown(samDownEvt, 0);
+      expect((wrapper.vm as any).mouseState?.isMouseMovePreviewState).toBe(
+        false,
+      );
+      expect((wrapper.vm as any).mouseState?.path).toHaveLength(1);
+
+      mockedStore.selectedTool = null;
+      await nextTick();
+      expect((wrapper.vm as any).mouseState).not.toBeNull();
+      expect((wrapper.vm as any).mouseState?.isMouseMovePreviewState).toBe(
+        false,
+      );
+
+      const samDragEvt = new MouseEvent("mousemove", { buttons: 1 });
+      Object.defineProperty(samDragEvt, "target", { value: target });
+      Object.defineProperty(samDragEvt, "x", { value: 25 });
+      Object.defineProperty(samDragEvt, "y", { value: 35 });
+      (wrapper.vm as any).mouseMove(samDragEvt, 0);
+      expect((wrapper.vm as any).mouseState?.path).toHaveLength(2);
+      (wrapper.vm as any).mouseUp(new MouseEvent("mouseup"));
+      expect((wrapper.vm as any).mouseState).toBeNull();
+
+      // Same preservation when objectSegmentation switches from samClick to circle mid-drag
+      const segState = reactive({
+        type: ObjectSegmentationToolStateSymbol,
+        selectionMode: "samClick" as "samClick" | "circle",
+        loadingMessages: [],
+        nodes: { input: { geoJSMap: { setValue: vi.fn() } } },
+      });
+      mockedStore.selectedTool = {
+        configuration: { id: "seg1", type: "objectSegmentation", values: {} },
+        state: segState,
+      } as any;
+      await nextTick();
+
+      (wrapper.vm as any).mouseDown(samDownEvt, 0);
+      expect((wrapper.vm as any).mouseState?.isMouseMovePreviewState).toBe(
+        false,
+      );
+      segState.selectionMode = "circle";
+      await nextTick();
+      expect((wrapper.vm as any).mouseState?.isMouseMovePreviewState).toBe(
+        false,
+      );
+      (wrapper.vm as any).mouseMove(samDragEvt, 0);
+      expect((wrapper.vm as any).mouseState?.path).toHaveLength(2);
+      (wrapper.vm as any).mouseUp(new MouseEvent("mouseup"));
+      expect((wrapper.vm as any).mouseState).toBeNull();
+
       // Active shift-drag capture works with no tool selected (Quick Lasso)
+      mockedStore.selectedTool = null;
+      await nextTick();
       const downEvt = new MouseEvent("mousedown", {
         shiftKey: true,
         buttons: 1,
