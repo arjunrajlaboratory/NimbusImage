@@ -127,13 +127,15 @@ export class AnnotationSpatialIndex {
   // and lets zoomed-out views collect the lowest-hash subset in a single pass.
   private sortedByHash: SpatialItem[] | null = null;
   // Bounding box of all indexed items when known and finite. Conservatively
-  // invalidated on boundary removals / non-finite coordinates and healed when
-  // getSortedByHash() next scans all items.
+  // invalidated on boundary removals / non-finite coordinates and healed on
+  // demand in recomputeBounds() (with `hasNonFinite` short-circuiting repeated
+  // scans while any non-finite item remains indexed).
   private boundsMinX = Infinity;
   private boundsMinY = Infinity;
   private boundsMaxX = -Infinity;
   private boundsMaxY = -Infinity;
   private boundsValid = true;
+  private hasNonFinite = false;
   // Frame bucketing: null on single-frame datasets (0 extra bytes) where
   // `singleFrameKey` records the shared frame. Materialized only once >1
   // distinct frame exists so multi-frame queries scope to the current frame.
@@ -226,6 +228,7 @@ export class AnnotationSpatialIndex {
     this.boundsMaxX = maxX;
     this.boundsMaxY = maxY;
     this.boundsValid = boundsValid;
+    this.hasNonFinite = !boundsValid;
     this.hasUnkeyedItems = hasUnkeyed;
     if (hasMultipleFrames) {
       this.rebuildByFrame();
@@ -261,15 +264,14 @@ export class AnnotationSpatialIndex {
     }
     this.itemById.set(id, item);
     this.sortedByHash = null;
-    if (this.boundsValid) {
-      if (isFinitePoint) {
-        if (x < this.boundsMinX) this.boundsMinX = x;
-        if (x > this.boundsMaxX) this.boundsMaxX = x;
-        if (y < this.boundsMinY) this.boundsMinY = y;
-        if (y > this.boundsMaxY) this.boundsMaxY = y;
-      } else {
-        this.boundsValid = false;
-      }
+    if (!isFinitePoint) {
+      this.hasNonFinite = true;
+      this.boundsValid = false;
+    } else if (this.boundsValid) {
+      if (x < this.boundsMinX) this.boundsMinX = x;
+      if (x > this.boundsMaxX) this.boundsMaxX = x;
+      if (y < this.boundsMinY) this.boundsMinY = y;
+      if (y > this.boundsMaxY) this.boundsMaxY = y;
     }
     if (resolvedFrameKey === undefined) {
       this.hasUnkeyedItems = true;
@@ -336,11 +338,16 @@ export class AnnotationSpatialIndex {
       this.boundsMaxX = -Infinity;
       this.boundsMaxY = -Infinity;
       this.boundsValid = true;
+      this.hasNonFinite = false;
       this.byFrame = null;
       this.singleFrameKey = null;
       this.hasUnkeyedItems = false;
+    } else if (!isFinitePoint) {
+      // A non-finite item was removed; clear hasNonFinite so recomputeBounds()
+      // can check whether any other non-finite items remain and heal bounds.
+      this.hasNonFinite = false;
+      this.boundsValid = false;
     } else if (
-      !isFinitePoint ||
       item.minX <= this.boundsMinX ||
       item.minX >= this.boundsMaxX ||
       item.minY <= this.boundsMinY ||
@@ -350,34 +357,37 @@ export class AnnotationSpatialIndex {
     }
   }
 
+  private recomputeBounds(items?: Iterable<SpatialItem>): void {
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const item of items ?? this.itemById.values()) {
+      const { minX: x, minY: y } = item;
+      if (Number.isFinite(x) && Number.isFinite(y)) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      } else {
+        this.hasNonFinite = true;
+        this.boundsValid = false;
+        return;
+      }
+    }
+    this.boundsMinX = minX;
+    this.boundsMinY = minY;
+    this.boundsMaxX = maxX;
+    this.boundsMaxY = maxY;
+    this.hasNonFinite = false;
+    this.boundsValid = true;
+  }
+
   private getSortedByHash(): SpatialItem[] {
     if (this.sortedByHash === null) {
       const items = Array.from(this.itemById.values());
-      if (!this.boundsValid) {
-        let minX = Infinity;
-        let minY = Infinity;
-        let maxX = -Infinity;
-        let maxY = -Infinity;
-        let allFinite = true;
-        for (let i = 0; i < items.length; i++) {
-          const { minX: x, minY: y } = items[i];
-          if (Number.isFinite(x) && Number.isFinite(y)) {
-            if (x < minX) minX = x;
-            if (x > maxX) maxX = x;
-            if (y < minY) minY = y;
-            if (y > maxY) maxY = y;
-          } else {
-            allFinite = false;
-            break;
-          }
-        }
-        if (allFinite) {
-          this.boundsMinX = minX;
-          this.boundsMinY = minY;
-          this.boundsMaxX = maxX;
-          this.boundsMaxY = maxY;
-          this.boundsValid = true;
-        }
+      if (!this.boundsValid && !this.hasNonFinite) {
+        this.recomputeBounds(items);
       }
       this.sortedByHash = sortSpatialItemsByHash(items);
     }
@@ -385,9 +395,16 @@ export class AnnotationSpatialIndex {
   }
 
   private boxContainsAll(box: IBoundingBox): boolean {
+    if (this.itemById.size === 0 || this.hasNonFinite) {
+      return false;
+    }
+    if (!this.boundsValid) {
+      this.recomputeBounds();
+      if (!this.boundsValid) {
+        return false;
+      }
+    }
     return (
-      this.boundsValid &&
-      this.itemById.size > 0 &&
       box.minX <= this.boundsMinX &&
       box.maxX >= this.boundsMaxX &&
       box.minY <= this.boundsMinY &&
@@ -851,6 +868,7 @@ export class AnnotationSpatialIndex {
     this.boundsMaxX = -Infinity;
     this.boundsMaxY = -Infinity;
     this.boundsValid = true;
+    this.hasNonFinite = false;
     this.byFrame = null;
     this.singleFrameKey = null;
     this.hasUnkeyedItems = false;

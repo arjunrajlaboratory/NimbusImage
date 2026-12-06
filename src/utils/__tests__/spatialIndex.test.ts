@@ -464,7 +464,7 @@ describe("AnnotationSpatialIndex", () => {
       expect(afterNaN.visibleOutside).toEqual(["bad"]);
     });
 
-    it("keeps boxContainsAll alive on interior removal and heals bounds after boundary or NaN removal", () => {
+    it("keeps boxContainsAll alive on interior removal and heals bounds on demand after boundary or NaN removal", () => {
       index.bulkLoad([
         { id: "minCorner", x: 0, y: 0 },
         { id: "interior", x: 50, y: 50 },
@@ -472,9 +472,10 @@ describe("AnnotationSpatialIndex", () => {
       ]);
       const fullBox = { minX: -10, minY: -10, maxX: 110, maxY: 110 };
       const searchSpy = vi.spyOn((index as any).tree, "search");
+      const recomputeSpy = vi.spyOn(index as any, "recomputeBounds");
 
       // Removing a strictly interior point keeps boundsValid === true, so a
-      // full-bounds query skips tree.search via boxContainsAll.
+      // full-bounds query skips both recomputeBounds and tree.search.
       index.remove("interior");
       const afterInterior = index.selectVisibleByViewports(
         () => true,
@@ -483,41 +484,64 @@ describe("AnnotationSpatialIndex", () => {
         10,
       );
       expect(searchSpy).not.toHaveBeenCalled();
+      expect(recomputeSpy).not.toHaveBeenCalled();
       expect(afterInterior.inViewportTotal).toBe(2);
 
-      // Removing a boundary point invalidates boundsValid until getSortedByHash
-      // runs (e.g. a sparse query needing tier 3 or a null-bounds query).
+      // Removing a boundary point invalidates boundsValid; the next wide-box
+      // query heals bounds immediately inside boxContainsAll (no tree.search)
+      // and matches naive fallback even when tier 1 alone fills the budget.
       index.remove("maxCorner");
       searchSpy.mockClear();
+      recomputeSpy.mockClear();
       const afterBoundary = index.selectVisibleByViewports(
         () => true,
         fullBox,
         fullBox,
-        10,
+        1,
       );
-      expect(searchSpy).toHaveBeenCalled();
-      expect(afterBoundary.inViewportTotal).toBe(1);
-
-      // Trigger getSortedByHash() via a sparse query that pulls from outside;
-      // this recomputes finite bounds and restores boundsValid = true.
-      const tinyEmpty = { minX: 500, minY: 500, maxX: 510, maxY: 510 };
-      index.selectVisibleByViewports(() => true, tinyEmpty, tinyEmpty, 10);
-
-      searchSpy.mockClear();
-      const afterHeal = index.selectVisibleByViewports(
+      expect(recomputeSpy).toHaveBeenCalledTimes(1);
+      expect(searchSpy).not.toHaveBeenCalled();
+      const expectedAfterBoundary = naiveReference(
+        ["minCorner"],
         () => true,
         fullBox,
         fullBox,
+        1,
+      );
+      expect(afterBoundary.inViewportTotal).toBe(
+        expectedAfterBoundary.inViewportTotal,
+      );
+      expect(afterBoundary.visibleInViewport).toEqual(
+        expectedAfterBoundary.visibleInViewport,
+      );
+
+      // Bounds are now healed and tightened to [0,0]..[0,0], so a tighter box
+      // also hits boxContainsAll with zero recomputeBounds and zero tree.search.
+      recomputeSpy.mockClear();
+      searchSpy.mockClear();
+      const tightBox = { minX: -1, minY: -1, maxX: 1, maxY: 1 };
+      const afterTight = index.selectVisibleByViewports(
+        () => true,
+        tightBox,
+        tightBox,
         10,
       );
+      expect(recomputeSpy).not.toHaveBeenCalled();
       expect(searchSpy).not.toHaveBeenCalled();
-      expect(afterHeal.inViewportTotal).toBe(1);
-      expect(afterHeal.visibleInViewport).toEqual(["minCorner"]);
+      expect(afterTight.visibleInViewport).toEqual(["minCorner"]);
 
-      // Removing a NaN item heals bounds once getSortedByHash() runs too.
+      // While a non-finite item is indexed, hasNonFinite short-circuits
+      // boxContainsAll without rescanning recomputeBounds on repeated calls.
       index.insert("nan", Number.NaN, 10);
+      recomputeSpy.mockClear();
+      index.selectVisibleByViewports(() => true, fullBox, fullBox, 10);
+      index.selectVisibleByViewports(() => true, fullBox, fullBox, 10);
+      expect(recomputeSpy).not.toHaveBeenCalled();
+
+      // Removing the non-finite item clears hasNonFinite so the very next
+      // wide-box query heals bounds and skips tree.search.
       index.remove("nan");
-      index.selectVisibleByViewports(() => true, tinyEmpty, tinyEmpty, 10);
+      recomputeSpy.mockClear();
       searchSpy.mockClear();
       const afterNaNHeal = index.selectVisibleByViewports(
         () => true,
@@ -525,13 +549,16 @@ describe("AnnotationSpatialIndex", () => {
         fullBox,
         10,
       );
+      expect(recomputeSpy).toHaveBeenCalledTimes(1);
       expect(searchSpy).not.toHaveBeenCalled();
       expect(afterNaNHeal.inViewportTotal).toBe(1);
+      expect(afterNaNHeal.visibleInViewport).toEqual(["minCorner"]);
 
       // Removing the final item resets boundsValid cleanly so a newly inserted
       // item immediately gets the boxContainsAll fast path.
       index.remove("minCorner");
       index.insert("fresh", 20, 20);
+      recomputeSpy.mockClear();
       searchSpy.mockClear();
       const afterReset = index.selectVisibleByViewports(
         () => true,
@@ -539,6 +566,7 @@ describe("AnnotationSpatialIndex", () => {
         fullBox,
         10,
       );
+      expect(recomputeSpy).not.toHaveBeenCalled();
       expect(searchSpy).not.toHaveBeenCalled();
       expect(afterReset.inViewportTotal).toBe(1);
       expect(afterReset.visibleInViewport).toEqual(["fresh"]);

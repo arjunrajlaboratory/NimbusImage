@@ -14,9 +14,6 @@ export interface IDebouncedAbortableTask<T> {
   // use a shorter coalesce window (e.g. 16 ms after a camera debounce so
   // multiple mounted viewers collapse into one request).
   schedule(payload: T, overrideDelayMs?: number): void;
-  // Cancel any pending debounced run, abort any in-flight run's signal, and
-  // execute `payload` immediately with a fresh AbortSignal.
-  runNow(payload: T): void;
   // Cancel a pending run and abort the most recent in-flight run's signal.
   cancel(): void;
 }
@@ -69,14 +66,6 @@ export function createDebouncedAbortableTask<T>(
         }
         execute(current.payload);
       }, overrideDelayMs ?? delayMs);
-    },
-    runNow(payload: T) {
-      if (timer !== null) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      pending = null;
-      execute(payload);
     },
     cancel() {
       if (timer !== null) {

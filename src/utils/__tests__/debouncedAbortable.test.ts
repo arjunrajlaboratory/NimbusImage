@@ -92,62 +92,6 @@ describe("createDebouncedAbortableTask", () => {
     expect(signal.aborted).toBe(true);
   });
 
-  it("runNow() executes immediately without waiting for the debounce timer", () => {
-    const run = vi.fn();
-    const task = createDebouncedAbortableTask<string>(run, 200);
-
-    task.runNow("now");
-
-    expect(run).toHaveBeenCalledTimes(1);
-    expect(run.mock.calls[0][0]).toBe("now");
-    expect(run.mock.calls[0][1]).toBeInstanceOf(AbortSignal);
-    expect(run.mock.calls[0][1].aborted).toBe(false);
-  });
-
-  it("runNow() cancels any pending debounced run so it never fires later", () => {
-    const run = vi.fn();
-    const task = createDebouncedAbortableTask<string>(run, 200);
-
-    task.schedule("stale");
-    vi.advanceTimersByTime(100);
-    task.runNow("fresh");
-
-    expect(run).toHaveBeenCalledTimes(1);
-    expect(run.mock.calls[0][0]).toBe("fresh");
-
-    vi.advanceTimersByTime(500);
-    expect(run).toHaveBeenCalledTimes(1);
-  });
-
-  it("runNow() aborts a previous in-flight run and is aborted by cancel() or a later run", () => {
-    const run = vi.fn();
-    const task = createDebouncedAbortableTask<string>(run, 200);
-
-    task.schedule("first");
-    vi.advanceTimersByTime(200);
-    const firstSignal: AbortSignal = run.mock.calls[0][1];
-    expect(firstSignal.aborted).toBe(false);
-
-    task.runNow("second");
-    const secondSignal: AbortSignal = run.mock.calls[1][1];
-    expect(firstSignal.aborted).toBe(true);
-    expect(secondSignal.aborted).toBe(false);
-
-    task.schedule("third");
-    vi.advanceTimersByTime(200);
-    const thirdSignal: AbortSignal = run.mock.calls[2][1];
-    expect(secondSignal.aborted).toBe(true);
-    expect(thirdSignal.aborted).toBe(false);
-
-    task.runNow("fourth");
-    const fourthSignal: AbortSignal = run.mock.calls[3][1];
-    expect(thirdSignal.aborted).toBe(true);
-    expect(fourthSignal.aborted).toBe(false);
-
-    task.cancel();
-    expect(fourthSignal.aborted).toBe(true);
-  });
-
   it("schedule(payload, overrideDelayMs) coalesces calls within the override window without aborting", () => {
     const run = vi.fn();
     const task = createDebouncedAbortableTask<string>(run, 200);
