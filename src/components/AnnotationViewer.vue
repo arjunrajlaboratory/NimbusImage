@@ -144,6 +144,7 @@ import {
   drawnFeatureUnchanged,
   geometryKeyForRender,
   shouldRetainFeature,
+  styleMatches,
 } from "@/utils/annotation";
 import {
   IUnrollLayout,
@@ -354,6 +355,13 @@ const displayWorkerPreview = computed(
 );
 const configuration = computed(() => store.configuration);
 const layers = computed(() => store.layers);
+const layersById = computed(() => {
+  const map = new Map<string, IDisplayLayer>();
+  for (const layer of layers.value) {
+    map.set(layer.id, layer);
+  }
+  return map;
+});
 const filteredAnnotations = computed(() => filterStore.filteredAnnotations);
 const annotationConnections = computed(
   () => annotationStore.annotationConnections,
@@ -1189,6 +1197,8 @@ function clearOldAnnotations(clearAll = false, redraw = true) {
     // are new. At high zoom the visible set is largely stable across a pan, so
     // most features are reused instead of torn down and rebuilt every refresh.
     const features = props.annotationLayer.annotations();
+    const layerMap = layersById.value;
+    const layerAnns = layerAnnotations.value;
     const toRemove: IGeoJSAnnotation[] = [];
     for (const geoJsAnnotation of features) {
       const {
@@ -1231,9 +1241,9 @@ function clearOldAnnotations(clearAll = false, redraw = true) {
         continue;
       }
 
-      const layerData = layerAnnotations.value.get(layerId)?.get(girderId);
+      const layerData = layerAnns.get(layerId)?.get(girderId);
       const unchanged = drawnFeatureUnchanged(
-        !!store.getLayerFromId(layerId),
+        layerMap.has(layerId),
         layerData,
         color,
         geoJsAnnotation.options("isStub"),
@@ -1278,8 +1288,9 @@ function drawNewAnnotations(
   if (reuseEnabled) {
     syncRetainedStyleToken();
   }
+  const layerMap = layersById.value;
   for (const [layerId, annotationMap] of layerAnnotations.value) {
-    const layer = store.getLayerFromId(layerId);
+    const layer = layerMap.get(layerId);
     if (layer) {
       // Freshly-created features hold ingcs (image-pixel) coordinates; reused
       // features were already converted to the map gcs on their first add.
@@ -1309,7 +1320,7 @@ function drawNewAnnotations(
           if (reused) {
             reusedAnnotations.push(reused);
           } else {
-            const created = createGeoJSAnnotation(annotation, layerId);
+            const created = createGeoJSAnnotation(annotation, layerId, layer);
             if (created) {
               freshAnnotations.push(created);
             }
@@ -1336,9 +1347,12 @@ function drawNewAnnotations(
     }
   }
   const stubScaled = getStubScaled();
+  const hoveredId = hoveredAnnotationId.value;
+  const isSelectedFn = isAnnotationSelected.value;
+  const annotationOpacity = store.annotationOpacity;
   for (const [annotationId, geoJSAnnotationList] of drawnGeoJSAnnotations) {
-    const isHoveredGT = annotationId === hoveredAnnotationId.value;
-    const isSelectedGT = isAnnotationSelected.value(annotationId);
+    const isHoveredGT = annotationId === hoveredId;
+    const isSelectedGT = isSelectedFn(annotationId);
     for (const geoJSAnnotation of geoJSAnnotationList) {
       const {
         layerId,
@@ -1361,7 +1375,7 @@ function drawNewAnnotations(
         continue;
       }
       if (isHovered != isHoveredGT || isSelected != isSelectedGT) {
-        const layer = store.getLayerFromId(layerId);
+        const layer = layerMap.get(layerId);
         const newStyle = drawnFeatureUsesDotStyle(isStub, annotationShape)
           ? getStubStyleFromBaseStyle(
               customColor || layer?.color,
@@ -1369,7 +1383,7 @@ function drawNewAnnotations(
               isSelectedGT,
               stubRadius,
               stubScaled,
-              store.annotationOpacity,
+              annotationOpacity,
             )
           : getAnnotationStyle(annotationId, customColor, layer?.color);
         geoJSAnnotation.options("style", { ...style, ...newStyle });
@@ -2223,6 +2237,7 @@ function drawTimelapseAnnotationCentroidsAndLabels(
 function createGeoJSAnnotation(
   annotation: TAnnotationOrStub,
   layerId?: string,
+  layerOverride?: IDisplayLayer,
 ) {
   // No sized frame ⇒ no tile size to place the shape against.
   if (!store.dataset?.anyImage()) {
@@ -2249,7 +2264,8 @@ function createGeoJSAnnotation(
     renderShape = AnnotationShape.Point;
   }
 
-  const layer = store.getLayerFromId(layerId);
+  const layer =
+    layerOverride ?? (layerId ? layersById.value.get(layerId) : undefined);
   const customColor = annotation.color;
   // Only meaningful for stubs (dots); for full annotations it stays the default
   // 5 and is never read on the shape path (Finding 18/20). The
@@ -2341,6 +2357,15 @@ function restyleAnnotations() {
   const annotations = props.annotationLayer.annotations();
   const len = annotations.length;
   const stubScaled = getStubScaled();
+  const layerMap = layersById.value;
+  const hoveredId = hoveredAnnotationId.value;
+  const toolHighlighted = toolHighlightedAnnotationIds.value;
+  const isSelectedFn = isAnnotationSelected.value;
+  const isConnectionSelectedFn = connectionListStore.isConnectionSelected;
+  const hoveredConnectionId = connectionListStore.hoveredConnectionId;
+  const annotationOpacity = store.annotationOpacity;
+  const currentBaseStyle = baseStyle.value;
+  let restyled = false;
   for (let i = 0; i < len; i++) {
     const geoJSAnnotation = annotations[i];
     const {
@@ -2352,38 +2377,55 @@ function restyleAnnotations() {
       isStub,
       annotationShape,
       stubRadius,
+      isHovered,
+      isSelected,
     } = geoJSAnnotation.options();
     if (girderId && !isConnection) {
-      const layer = store.getLayerFromId(layerId);
+      const layer = layerMap.get(layerId);
+      const isObjectHovered = girderId === hoveredId;
+      const isObjectSelected = isSelectedFn(girderId);
       const newStyle = drawnFeatureUsesDotStyle(isStub, annotationShape)
         ? getStubStyleFromBaseStyle(
             customColor || layer?.color,
-            girderId === hoveredAnnotationId.value,
-            isAnnotationSelected.value(girderId),
+            isObjectHovered,
+            isObjectSelected,
             stubRadius,
             stubScaled,
-            store.annotationOpacity,
+            annotationOpacity,
           )
-        : getAnnotationStyle(girderId, customColor, layer?.color);
-      geoJSAnnotation.options("style", Object.assign({}, style, newStyle));
+        : getAnnotationStyleFromBaseStyle(
+            currentBaseStyle,
+            customColor || layer?.color,
+            isObjectHovered || toolHighlighted.has(girderId),
+            isObjectSelected,
+          );
+      if (!styleMatches(style, newStyle)) {
+        geoJSAnnotation.options("style", Object.assign({}, style, newStyle));
+        if (isHovered !== isObjectHovered) {
+          geoJSAnnotation.options("isHovered", isObjectHovered);
+        }
+        if (isSelected !== isObjectSelected) {
+          geoJSAnnotation.options("isSelected", isObjectSelected);
+        }
+        restyled = true;
+      }
     } else if (girderId && isConnection) {
       // Normal-mode connection lines are restyled in place. (Timelapse track
       // lines are rebuilt on every draw instead, so they pick up the selection
       // at build time in drawTimelapseTrack.)
-      geoJSAnnotation.options(
-        "style",
-        Object.assign(
-          {},
-          style,
-          getConnectionStyle(
-            connectionListStore.isConnectionSelected(girderId),
-            girderId === connectionListStore.hoveredConnectionId,
-          ),
-        ),
+      const newStyle = getConnectionStyle(
+        isConnectionSelectedFn(girderId),
+        girderId === hoveredConnectionId,
       );
+      if (!styleMatches(style, newStyle)) {
+        geoJSAnnotation.options("style", Object.assign({}, style, newStyle));
+        restyled = true;
+      }
     }
   }
-  props.annotationLayer.draw();
+  if (restyled) {
+    props.annotationLayer.draw();
+  }
 }
 
 function getConnectionStyle(isSelected: boolean, isHovered: boolean) {
