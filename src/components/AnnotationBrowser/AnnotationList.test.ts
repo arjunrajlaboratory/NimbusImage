@@ -304,8 +304,8 @@ describe("AnnotationList", () => {
     // their own resolved value. restoreAllMocks would otherwise clear the
     // inline module-mock implementation.
     (annotationListServer as any).fetchMatchingIds = vi.fn(async () => []);
-    mockFetchPage.mockClear();
-    mockFetchPageContaining.mockClear();
+    mockFetchPage.mockReset();
+    mockFetchPageContaining.mockReset();
     mockFetchPageContaining.mockResolvedValue(true);
     mockCancelPendingNavigation.mockClear();
     mockSetOptions.mockClear();
@@ -316,6 +316,8 @@ describe("AnnotationList", () => {
     (propertyStore as any).getFullNameFromPath = vi.fn((path: string[]) =>
       path.join("."),
     );
+    montageMock.state.isOpen = false;
+    montageMock.state.listPageItems = [];
   });
 
   describe("selectedColumns", () => {
@@ -1365,7 +1367,7 @@ describe("AnnotationList", () => {
     it("coalesces visible true -> false -> true toggles while fetchPage is in flight without overlapping navigation", async () => {
       (annotationStore as any).stubOnlyMode = true;
       let finishRefetch!: () => void;
-      mockFetchPage.mockImplementation(
+      mockFetchPage.mockImplementationOnce(
         () =>
           new Promise<void>((resolve) => {
             finishRefetch = resolve;
@@ -1492,6 +1494,133 @@ describe("AnnotationList", () => {
         behavior: "smooth",
         block: "nearest",
       });
+    });
+
+    it("reconciles deferred client hover page when Montage opens and defers DOM scroll until Objects opens", async () => {
+      (filterStore as any).filteredAnnotations = Array.from(
+        { length: 15 },
+        (_, index) => makeAnnotation({ id: `ann${index + 1}` }),
+      );
+      const wrapper = mountComponent({ visible: false });
+      const vm = wrapper.vm as any;
+      const scrollIntoView = vi.fn();
+      expect(vm.page).toBe(1);
+
+      // Clicking an off-page annotation while both Objects and Montage are closed defers navigation
+      (annotationStore as any).hoveredAnnotationId = "ann14";
+      await nextTick();
+      expect(vm.page).toBe(1);
+
+      // Opening Montage navigates to page 2 so Montage shows the clicked object's page,
+      // while deferring DOM scrolling because the Objects table itself is still hidden.
+      vm.setAnnotationRef("ann14", { scrollIntoView });
+      montageMock.state.isOpen = true;
+      await nextTick();
+      await nextTick();
+      expect(vm.page).toBe(2);
+      expect(montageMock.state.listPageItems.map((i: any) => i.id)).toContain(
+        "ann14",
+      );
+      expect(scrollIntoView).not.toHaveBeenCalled();
+
+      // Opening the Objects tab later scrolls the already-navigated hovered row into view
+      await wrapper.setProps({ visible: true });
+      await nextTick();
+      await nextTick();
+      expect(scrollIntoView).toHaveBeenCalledWith({
+        behavior: "smooth",
+        block: "nearest",
+      });
+    });
+
+    it("reconciles deferred server refetch and hover navigation when Montage opens", async () => {
+      (annotationStore as any).stubOnlyMode = true;
+      mockFetchPage.mockClear();
+      mockFetchPageContaining.mockClear();
+
+      const wrapper = mountComponent({ visible: false });
+      const vm = wrapper.vm as any;
+      vm.fetchServerPageWhenShown();
+      (annotationStore as any).hoveredAnnotationId = "off-page";
+      await nextTick();
+      expect(mockFetchPage).not.toHaveBeenCalled();
+      expect(mockFetchPageContaining).not.toHaveBeenCalled();
+
+      // Opening Montage reconciles both deferred server refetch and off-page hover navigation
+      montageMock.state.isOpen = true;
+      await Promise.resolve();
+      await nextTick();
+      await nextTick();
+      await nextTick();
+      expect(mockFetchPage).toHaveBeenCalledTimes(1);
+      expect(mockFetchPageContaining).toHaveBeenCalledWith("off-page");
+      expect(wrapper.props("visible")).toBe(false);
+    });
+
+    it("lets a genuine onServerOptions action cancel deferred hover navigation", async () => {
+      (annotationStore as any).stubOnlyMode = true;
+      let finishOpeningRefetch!: () => void;
+      mockFetchPage
+        .mockImplementationOnce(
+          () =>
+            new Promise<void>((resolve) => {
+              finishOpeningRefetch = resolve;
+            }),
+        )
+        .mockResolvedValue(undefined);
+      mockFetchPageContaining.mockClear();
+
+      const wrapper = mountComponent({ visible: false });
+      const vm = wrapper.vm as any;
+      vm.fetchServerPageWhenShown();
+      (annotationStore as any).hoveredAnnotationId = "off-page";
+      await nextTick();
+
+      // Open palette -> starts opening refetch with hoverNavigationDeferred still pending
+      await wrapper.setProps({ visible: true });
+      expect(mockFetchPage).toHaveBeenCalledTimes(1);
+
+      // User changes page/sort before the opening refetch resolves
+      vm.onServerOptions({
+        page: 2,
+        itemsPerPage: 50,
+        sortBy: [{ key: "annotation.location.XY", order: "asc" }],
+      });
+      expect(mockSetOptions).toHaveBeenCalledWith({
+        page: 2,
+        pageSize: 50,
+        sort: { type: "field", key: "location.XY", order: "asc" },
+      });
+
+      // Settling the opening refetch must NOT jump away via deferred hover navigation
+      finishOpeningRefetch();
+      await Promise.resolve();
+      await nextTick();
+      await nextTick();
+      expect(mockFetchPageContaining).not.toHaveBeenCalled();
+    });
+
+    it("catches and logs rejected deferred fetchPageContaining without unhandled rejection", async () => {
+      (annotationStore as any).stubOnlyMode = true;
+      mockLogError.mockClear();
+      const boom = new Error("anchor lookup failed");
+      mockFetchPage.mockResolvedValue(undefined);
+      mockFetchPageContaining.mockRejectedValueOnce(boom);
+
+      const wrapper = mountComponent({ visible: false });
+      (annotationStore as any).hoveredAnnotationId = "off-page";
+      await nextTick();
+
+      await wrapper.setProps({ visible: true });
+      await Promise.resolve();
+      await nextTick();
+      await nextTick();
+      await nextTick();
+
+      expect(mockLogError).toHaveBeenCalledWith(
+        "Failed to navigate to hovered annotation:",
+        boom,
+      );
     });
 
     it("onServerOptions is a no-op when options match the store state (mount dedup)", () => {

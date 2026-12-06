@@ -4674,6 +4674,7 @@ async function handleValueOnMouseMoveNoDebounce(e: any) {
 const handleValueOnMouseMoveDebounce = debounce(
   handleValueOnMouseMoveNoDebounce,
   THROTTLE,
+  { maxWait: THROTTLE },
 );
 
 function addHoverCallback() {

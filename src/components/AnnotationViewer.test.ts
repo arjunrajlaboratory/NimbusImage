@@ -8274,9 +8274,10 @@ describe("AnnotationViewer", () => {
         vi.advanceTimersByTime(50);
         expect(getPixelValuesMock()).not.toHaveBeenCalled();
 
-        // Another move resets the 100ms timer and coalesces into one request
+        // Another move within the 100ms window coalesces into a single request
+        // that fires at maxWait (100ms from the first move) with the latest coords.
         vm.handleValueOnMouseMove({ geo: { x: 30, y: 40 } });
-        vi.advanceTimersByTime(99);
+        vi.advanceTimersByTime(49);
         expect(getPixelValuesMock()).not.toHaveBeenCalled();
 
         vi.advanceTimersByTime(1);
@@ -8288,6 +8289,49 @@ describe("AnnotationViewer", () => {
         expect(mockedStore.setHoverValue).toHaveBeenCalledWith({
           layer1: [42],
         });
+      });
+
+      it("keeps sampling at maxWait (100ms) during a sustained cursor sweep", async () => {
+        setupHoverPixelFetch();
+        getPixelValuesMock().mockResolvedValue([{ frame: 0, value: [12] }]);
+        wrapper = mountComponent();
+        mockedStore.setHoverValue.mockClear();
+        const vm = wrapper.vm as any;
+
+        // Continuous 25ms mousemoves (40 Hz) for 250ms: without maxWait a
+        // trailing-only 100ms debounce would fire 0 times until the cursor stops.
+        for (let step = 0; step < 10; step++) {
+          vm.handleValueOnMouseMove({ geo: { x: step * 10, y: step * 5 } });
+          vi.advanceTimersByTime(25);
+        }
+        await Promise.resolve();
+        await Promise.resolve();
+
+        // Fires at 100ms and 200ms during the sweep (<= 10 req/s)
+        expect(getPixelValuesMock()).toHaveBeenCalledTimes(2);
+        expect(getPixelValuesMock()).toHaveBeenNthCalledWith(
+          1,
+          "item1",
+          30,
+          15,
+          [0],
+        );
+        expect(getPixelValuesMock()).toHaveBeenNthCalledWith(
+          2,
+          "item1",
+          70,
+          35,
+          [0],
+        );
+
+        // Once the cursor pauses, the final trailing sample lands
+        vi.advanceTimersByTime(100);
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(getPixelValuesMock()).toHaveBeenCalledTimes(3);
+        expect(getPixelValuesMock()).toHaveBeenLastCalledWith("item1", 90, 45, [
+          0,
+        ]);
       });
 
       it("drops out-of-order stale responses so older pixels never overwrite newer ones", async () => {

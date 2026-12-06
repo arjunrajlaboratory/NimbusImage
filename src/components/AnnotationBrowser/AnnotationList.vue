@@ -391,15 +391,18 @@ interface IAnnotationListItem {
 }
 
 // Shown (palette open, Objects tab active). Hidden, server-mode refetches and
-// hover auto-navigation are deferred rather than run: the list stays mounted
-// while its palette is closed, so running them on a hidden table wastes full
-// client sorts or server `/list` requests that no one can see. Deferred work
-// reconciles once the list is shown again.
+// hover page navigation are deferred unless another consumer of the current
+// page (the Montage view) is open; DOM scrolling is always gated on
+// `props.visible`. Deferred work reconciles once a consumer becomes visible.
 const props = withDefaults(defineProps<{ visible?: boolean }>(), {
   visible: true,
 });
+const pageConsumerVisible = computed(
+  () => props.visible || montageStore.isOpen,
+);
 let serverRefetchDeferred = false;
 let hoverNavigationDeferred = false;
+let hoverScrollDeferred = false;
 
 const emit = defineEmits<{
   (e: "clickedTag", tag: string): void;
@@ -590,9 +593,13 @@ function onServerOptions(opts: {
       return;
     }
     preNavigationOptions = null;
-    serverNavigationSequence += 1;
     annotationListServer.cancelPendingNavigation();
   }
+  // A genuine user pagination/sort action wins over any deferred hover
+  // navigation or scroll waiting on the opening refresh to settle.
+  hoverNavigationDeferred = false;
+  hoverScrollDeferred = false;
+  serverNavigationSequence += 1;
   annotationListServer.setOptions({
     page: opts.page,
     pageSize: opts.itemsPerPage,
@@ -856,17 +863,20 @@ async function onHoveredIdOrItemsPerPageChanged() {
     preNavigationOptions = null;
     hoverFromList = false;
     hoverNavigationDeferred = false;
+    hoverScrollDeferred = false;
     return;
   }
   if (hoverFromList) {
     preNavigationOptions = null;
     hoverFromList = false;
     hoverNavigationDeferred = false;
+    hoverScrollDeferred = false;
     return;
   }
-  if (!props.visible) {
+  if (!pageConsumerVisible.value) {
     preNavigationOptions = null;
     hoverNavigationDeferred = true;
+    hoverScrollDeferred = false;
     return;
   }
   hoverNavigationDeferred = false;
@@ -879,14 +889,27 @@ async function onHoveredIdOrItemsPerPageChanged() {
       sort: annotationListServer.sort,
     };
     try {
-      if (!annotationRefMap.has(targetId)) {
+      const alreadyOnServerPage =
+        annotationRefMap.has(targetId) ||
+        (!props.visible &&
+          annotationListServer.rows.some((row) => row.id === targetId));
+      if (!alreadyOnServerPage) {
         const loaded = await annotationListServer.fetchPageContaining(targetId);
         // The user may have hovered/clicked something else while the server was
         // locating this row. Never scroll to or retain a stale navigation.
-        if (!loaded || hoveredId.value !== targetId) {
+        if (
+          !loaded ||
+          hoveredId.value !== targetId ||
+          navigationSequence !== serverNavigationSequence
+        ) {
           return;
         }
       }
+      if (!props.visible) {
+        hoverScrollDeferred = true;
+        return;
+      }
+      hoverScrollDeferred = false;
       // VDataTableServer reconciles its internal pagination after Vue's first
       // tick. Resolve from the actual row ref instead of guessing how many
       // ticks that render will take.
@@ -900,10 +923,16 @@ async function onHoveredIdOrItemsPerPageChanged() {
   } else {
     preNavigationOptions = null;
     page.value = getPageFromItemId.value(targetId);
+    if (!props.visible) {
+      hoverScrollDeferred = true;
+      return;
+    }
+    hoverScrollDeferred = false;
     annotationEl = await waitForAnnotationRef(targetId);
   }
   if (
     !annotationEl ||
+    !props.visible ||
     hoveredId.value !== targetId ||
     navigationSequence !== serverNavigationSequence
   ) {
@@ -960,9 +989,10 @@ watch(
 // rapid filter/frame changes would otherwise fire one slow /list request per
 // keystroke. State (idSubstring, page reset) is updated synchronously so the
 // store is always consistent; only the network fetch is deferred.
-// Fetch now if shown, otherwise once shown (see `visible`).
+// Fetch now if a page consumer (Objects tab or Montage) is open, otherwise
+// defer until one opens.
 function fetchServerPageWhenShown() {
-  if (!props.visible) {
+  if (!pageConsumerVisible.value) {
     serverRefetchDeferred = true;
     return;
   }
@@ -974,51 +1004,84 @@ const debouncedServerRefetch = debounce(fetchServerPageWhenShown, 300);
 const visibleReconcileGuard = createSequenceGuard();
 let pendingVisibleRefetch: Promise<void> | null = null;
 
+watch(pageConsumerVisible, async (visible) => {
+  const reconcileToken = visibleReconcileGuard.next();
+  if (!visible) {
+    return;
+  }
+
+  let refetchPromise = pendingVisibleRefetch;
+  if (serverRefetchDeferred && isServerMode.value) {
+    serverRefetchDeferred = false;
+    const started = Promise.resolve(annotationListServer.fetchPage());
+    pendingVisibleRefetch = started;
+    refetchPromise = started;
+  }
+
+  if (refetchPromise) {
+    try {
+      await refetchPromise;
+    } catch (error) {
+      logError("Failed to fetch annotation list page:", error);
+      return;
+    } finally {
+      if (pendingVisibleRefetch === refetchPromise) {
+        pendingVisibleRefetch = null;
+      }
+    }
+    // Flush Vue DOM updates so annotationRefMap reflects the freshly fetched
+    // rows before hover navigation checks annotationRefMap.has(targetId).
+    await nextTick();
+    if (
+      !visibleReconcileGuard.isCurrent(reconcileToken) ||
+      !pageConsumerVisible.value ||
+      !hoverNavigationDeferred
+    ) {
+      return;
+    }
+  }
+
+  if (hoverNavigationDeferred) {
+    hoverNavigationDeferred = false;
+    if (hoveredId.value !== null) {
+      try {
+        await onHoveredIdOrItemsPerPageChanged();
+      } catch (error) {
+        logError("Failed to navigate to hovered annotation:", error);
+      }
+    }
+  }
+});
+
+// When Montage already navigated the page while Objects was closed, scroll the
+// hovered row into view once the Objects table itself becomes visible.
 watch(
   () => props.visible,
   async (visible) => {
-    const reconcileToken = visibleReconcileGuard.next();
-    if (!visible) {
+    if (
+      !visible ||
+      !hoverScrollDeferred ||
+      hoverNavigationDeferred ||
+      hoveredId.value === null
+    ) {
       return;
     }
-
-    let refetchPromise = pendingVisibleRefetch;
-    if (serverRefetchDeferred && isServerMode.value) {
-      serverRefetchDeferred = false;
-      const started = Promise.resolve(annotationListServer.fetchPage());
-      pendingVisibleRefetch = started;
-      refetchPromise = started;
+    hoverScrollDeferred = false;
+    const targetId = hoveredId.value;
+    const navigationSequence = ++serverNavigationSequence;
+    const annotationEl = await waitForAnnotationRef(targetId);
+    if (
+      !annotationEl ||
+      !props.visible ||
+      hoveredId.value !== targetId ||
+      navigationSequence !== serverNavigationSequence
+    ) {
+      return;
     }
-
-    if (refetchPromise) {
-      try {
-        await refetchPromise;
-      } catch (error) {
-        logError("Failed to fetch annotation list page:", error);
-        return;
-      } finally {
-        if (pendingVisibleRefetch === refetchPromise) {
-          pendingVisibleRefetch = null;
-        }
-      }
-      // Flush Vue DOM updates so annotationRefMap reflects the freshly fetched
-      // rows before hover navigation checks annotationRefMap.has(targetId).
-      await nextTick();
-      if (
-        !visibleReconcileGuard.isCurrent(reconcileToken) ||
-        !props.visible ||
-        !hoverNavigationDeferred
-      ) {
-        return;
-      }
-    }
-
-    if (hoverNavigationDeferred) {
-      hoverNavigationDeferred = false;
-      if (hoveredId.value !== null) {
-        void onHoveredIdOrItemsPerPageChanged();
-      }
-    }
+    annotationEl.scrollIntoView({
+      behavior: "smooth",
+      block: "nearest",
+    });
   },
 );
 
