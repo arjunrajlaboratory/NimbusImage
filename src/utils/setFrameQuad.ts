@@ -128,12 +128,17 @@ async function loadImages(
   status.framesToIdx = data.framesToIdx;
   status.totalToLoad = data.src.length;
 
+  const firstFrame = status.frames?.[0];
   const channel =
-    status.tileinfo.frames?.[status.frames[0]]?.Channel ?? "channel";
+    (firstFrame !== undefined
+      ? status.tileinfo.frames?.[firstFrame]?.Channel
+      : undefined) ?? "channel";
   const progressId = await progressStore.create({
     type: ProgressType.QUADTILE_CACHE,
     title: `Optimizing ${channel}`,
   });
+
+  let aborted = false;
 
   const loadSingleImage = async (idx: number) => {
     const img = new Image();
@@ -175,6 +180,9 @@ async function loadImages(
       img.onerror = finish;
       img.src = src;
     });
+    if (aborted) {
+      return;
+    }
     status.loadedCount += 1;
     await progressStore.update({
       id: progressId,
@@ -191,7 +199,6 @@ async function loadImages(
     });
 
     // Load texture atlas images with bounded concurrency
-    let aborted = false;
     let nextIdx = 0;
     const runWorker = async () => {
       try {

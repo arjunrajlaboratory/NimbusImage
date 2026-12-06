@@ -26,6 +26,7 @@ class FakeImage {
   crossOrigin: string | null = null;
   onload: (() => void) | null = null;
   onerror: (() => void) | null = null;
+  handlersAttachedBeforeSrc = false;
   private _src = "";
   private settled = false;
 
@@ -38,6 +39,8 @@ class FakeImage {
   }
 
   set src(value: string) {
+    this.handlersAttachedBeforeSrc =
+      typeof this.onload === "function" && typeof this.onerror === "function";
     this._src = value;
     FakeImage.inFlight += 1;
     if (FakeImage.inFlight > FakeImage.maxInFlight) {
@@ -330,6 +333,13 @@ describe("setFrameQuad", () => {
     expect(mockProgressComplete).toHaveBeenCalledTimes(1);
     expect(layer.baseQuad).toEqual(status.quads[0]);
     expect(layer.draw).toHaveBeenCalledTimes(1);
+
+    // Every image attached handlers before src and cleared them after load/error settled
+    for (const fakeImg of FakeImage.instances) {
+      expect(fakeImg.handlersAttachedBeforeSrc).toBe(true);
+      expect(fakeImg.onload).toBeNull();
+      expect(fakeImg.onerror).toBeNull();
+    }
   });
 
   it("applies crossOrigin only when baseUrl has a scheme with colon-slash", async () => {
@@ -415,6 +425,85 @@ describe("setFrameQuad", () => {
 
     expect(layer.setFrameQuad!.status!.loaded).toBe(false);
     expect(mockProgressComplete).toHaveBeenCalledWith("progress-1");
+  });
+
+  it("aborts remaining workers without mutating progress when a worker fails mid-load", async () => {
+    const data = makeQuadData(6);
+    const layer = makeLayer();
+    const quadInfo = makeQuadInfo(data);
+
+    mockProgressUpdate
+      .mockResolvedValueOnce(undefined) // progress: 0
+      .mockRejectedValueOnce(new Error("mid-load update failure")); // progress: 1
+
+    const loadPromise = setFrameQuad(makeTileInfo(), layer, quadInfo, {});
+    // Attach rejection handler immediately so it never becomes unhandled
+    const rejectionAssertion = expect(loadPromise).rejects.toThrow(
+      "mid-load update failure",
+    );
+    await flushMicrotasks();
+
+    // First batch of 4 workers is in flight
+    expect(FakeImage.instances).toHaveLength(MAX_CONCURRENT_QUAD_LOADS);
+
+    // First image finishes -> progress: 1 rejects -> aborts pool and completes progress
+    FakeImage.instances[0].triggerLoad();
+    await rejectionAssertion;
+
+    const status = layer.setFrameQuad!.status!;
+    expect(status.loaded).toBe(false);
+    expect(status.loadedCount).toBe(1);
+    expect(mockProgressComplete).toHaveBeenCalledTimes(1);
+    expect(mockProgressComplete).toHaveBeenCalledWith("progress-1");
+    expect(mockProgressUpdate).toHaveBeenCalledTimes(2);
+
+    // Settle the remaining 3 in-flight sibling images after abort
+    FakeImage.instances[1].triggerLoad();
+    FakeImage.instances[2].triggerError();
+    FakeImage.instances[3].triggerLoad();
+    await flushMicrotasks();
+
+    // No new images started, loadedCount unchanged, and no further progress updates
+    expect(FakeImage.instances).toHaveLength(MAX_CONCURRENT_QUAD_LOADS);
+    expect(status.loadedCount).toBe(1);
+    expect(status.loaded).toBe(false);
+    expect(mockProgressUpdate).toHaveBeenCalledTimes(2);
+    expect(mockProgressComplete).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls back to default channel title when data.frames is empty or tileinfo.frames is undefined", async () => {
+    // Case 1: data.frames is empty
+    const emptyFramesData = { ...makeQuadData(0), frames: [] };
+    const layer1 = makeLayer();
+    await setFrameQuad(
+      makeTileInfo("DAPI"),
+      layer1,
+      makeQuadInfo(emptyFramesData),
+      {},
+    );
+    expect(mockProgressCreate).toHaveBeenLastCalledWith({
+      type: ProgressType.QUADTILE_CACHE,
+      title: "Optimizing channel",
+    });
+    expect(layer1.setFrameQuad!.status!.loaded).toBe(true);
+
+    // Case 2: tileinfo.frames is undefined
+    const layer2 = makeLayer();
+    const tileinfoWithoutFrames = {
+      ...makeTileInfo("DAPI"),
+      frames: undefined as unknown as ITileMeta["frames"],
+    };
+    await setFrameQuad(
+      tileinfoWithoutFrames,
+      layer2,
+      makeQuadInfo(makeQuadData(0)),
+      {},
+    );
+    expect(mockProgressCreate).toHaveBeenLastCalledWith({
+      type: ProgressType.QUADTILE_CACHE,
+      title: "Optimizing channel",
+    });
+    expect(layer2.setFrameQuad!.status!.loaded).toBe(true);
   });
 
   it("handles empty src list and respects redrawOnFirstLoad=false and adjustMinLevel", async () => {
