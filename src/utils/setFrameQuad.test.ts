@@ -1,0 +1,450 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import setFrameQuad, {
+  ISetQuadStatusOptions,
+  MAX_CONCURRENT_QUAD_LOADS,
+} from "./setFrameQuad";
+import { IGeoJSOsmLayer, IQuadInformation, ProgressType } from "@/store/model";
+import { ITileMeta } from "@/store/GirderAPI";
+
+const mockProgressCreate = vi.fn();
+const mockProgressUpdate = vi.fn();
+const mockProgressComplete = vi.fn();
+
+vi.mock("@/store/progress", () => ({
+  default: {
+    create: (...args: unknown[]) => mockProgressCreate(...args),
+    update: (...args: unknown[]) => mockProgressUpdate(...args),
+    complete: (...args: unknown[]) => mockProgressComplete(...args),
+  },
+}));
+
+class FakeImage {
+  static instances: FakeImage[] = [];
+  static inFlight = 0;
+  static maxInFlight = 0;
+
+  crossOrigin: string | null = null;
+  onload: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  private _src = "";
+  private settled = false;
+
+  constructor() {
+    FakeImage.instances.push(this);
+  }
+
+  get src() {
+    return this._src;
+  }
+
+  set src(value: string) {
+    this._src = value;
+    FakeImage.inFlight += 1;
+    if (FakeImage.inFlight > FakeImage.maxInFlight) {
+      FakeImage.maxInFlight = FakeImage.inFlight;
+    }
+  }
+
+  triggerLoad() {
+    if (!this.settled) {
+      this.settled = true;
+      FakeImage.inFlight -= 1;
+    }
+    this.onload?.();
+  }
+
+  triggerError() {
+    if (!this.settled) {
+      this.settled = true;
+      FakeImage.inFlight -= 1;
+    }
+    this.onerror?.();
+  }
+
+  static reset() {
+    FakeImage.instances = [];
+    FakeImage.inFlight = 0;
+    FakeImage.maxInFlight = 0;
+  }
+}
+
+async function flushMicrotasks(rounds = 8) {
+  for (let i = 0; i < rounds; i += 1) {
+    await Promise.resolve();
+  }
+}
+
+function makeTileInfo(channelName = "DAPI", frameCount = 12): ITileMeta {
+  return {
+    sizeX: 1024,
+    sizeY: 1024,
+    tileWidth: 256,
+    tileHeight: 256,
+    levels: 4,
+    magnification: 20,
+    mm_x: 0.001,
+    mm_y: 0.001,
+    IndexRange: {},
+    omeinfo: {} as ITileMeta["omeinfo"],
+    channels: [channelName],
+    frames: Array.from({ length: frameCount }, (_, i) => ({
+      Frame: i,
+      Channel: channelName,
+    })) as unknown as ITileMeta["frames"],
+  };
+}
+
+function makeLayer(
+  overrides: Partial<IGeoJSOsmLayer> = {},
+): IGeoJSOsmLayer & { draw: ReturnType<typeof vi.fn> } {
+  const draw = vi.fn();
+  return {
+    renderer: () => ({
+      _maxTextureSize: 8192,
+      constructor: { _maxTextureSize: 8192 },
+    }),
+    draw,
+    _options: { minLevel: 0, maxLevel: 5 },
+    ...overrides,
+  } as unknown as IGeoJSOsmLayer & { draw: ReturnType<typeof vi.fn> };
+}
+
+function makeQuadData(srcCount: number, quadsPerSrc = 1) {
+  const src = Array.from({ length: srcCount }, (_, idx) => ({
+    frames: `${idx * quadsPerSrc}`,
+    cache: true,
+    label: `atlas ${idx}`,
+  }));
+  const totalQuads = srcCount * quadsPerSrc;
+  const quads = Array.from({ length: totalQuads }, (_, qidx) => ({
+    ul: { x: 0, y: 0 },
+    lr: { x: 1024, y: 1024 },
+    crop: { x: qidx, y: 0, left: 0, right: 1, top: 0, bottom: 1 },
+  }));
+  const quadsToIdx = Array.from({ length: totalQuads }, (_, qidx) =>
+    Math.floor(qidx / quadsPerSrc),
+  );
+  const frames = Array.from({ length: Math.max(totalQuads, 1) }, (_, i) => i);
+  const framesToIdx: Record<number, number> = {};
+  for (let qidx = 0; qidx < totalQuads; qidx += 1) {
+    framesToIdx[qidx] = qidx;
+  }
+  return { src, quads, quadsToIdx, frames, framesToIdx };
+}
+
+function makeQuadInfo(
+  data: ReturnType<typeof makeQuadData>,
+  overrides: Partial<IQuadInformation> = {},
+): IQuadInformation {
+  return {
+    baseUrl: "http://localhost:8080/api/v1/item/item1/tiles",
+    restUrl: "item/item1/tiles",
+    restRequest: vi.fn().mockResolvedValue(data),
+    queryParameters: {
+      maxTextures: 32,
+      maxTextureSize: 4096,
+    },
+    ...overrides,
+  };
+}
+
+describe("setFrameQuad", () => {
+  beforeEach(() => {
+    FakeImage.reset();
+    vi.stubGlobal("Image", FakeImage);
+    mockProgressCreate.mockReset().mockResolvedValue("progress-1");
+    mockProgressUpdate.mockReset().mockResolvedValue(undefined);
+    mockProgressComplete.mockReset().mockResolvedValue(undefined);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("loads atlas images with bounded concurrency up to MAX_CONCURRENT_QUAD_LOADS", async () => {
+    const data = makeQuadData(8);
+    const layer = makeLayer();
+    const quadInfo = makeQuadInfo(data);
+
+    setFrameQuad(makeTileInfo(), layer, quadInfo, {});
+    await flushMicrotasks();
+
+    // First batch of MAX_CONCURRENT_QUAD_LOADS starts concurrently before any resolves
+    expect(MAX_CONCURRENT_QUAD_LOADS).toBe(4);
+    expect(FakeImage.instances).toHaveLength(MAX_CONCURRENT_QUAD_LOADS);
+    expect(FakeImage.inFlight).toBe(MAX_CONCURRENT_QUAD_LOADS);
+    expect(FakeImage.maxInFlight).toBe(MAX_CONCURRENT_QUAD_LOADS);
+    expect(layer.setFrameQuad!.status!.loaded).toBe(false);
+
+    // Resolve images one by one and verify pool stays bounded at MAX_CONCURRENT_QUAD_LOADS
+    for (let i = 0; i < 4; i += 1) {
+      FakeImage.instances[i].triggerLoad();
+      await flushMicrotasks();
+      expect(FakeImage.instances).toHaveLength(
+        MAX_CONCURRENT_QUAD_LOADS + i + 1,
+      );
+      expect(FakeImage.inFlight).toBe(MAX_CONCURRENT_QUAD_LOADS);
+      expect(FakeImage.maxInFlight).toBe(MAX_CONCURRENT_QUAD_LOADS);
+    }
+
+    // Drain remaining 4 images
+    for (let i = 4; i < 8; i += 1) {
+      FakeImage.instances[i].triggerLoad();
+      await flushMicrotasks();
+    }
+
+    expect(FakeImage.instances).toHaveLength(8);
+    expect(FakeImage.inFlight).toBe(0);
+    expect(FakeImage.maxInFlight).toBe(MAX_CONCURRENT_QUAD_LOADS);
+    expect(layer.setFrameQuad!.status!.loaded).toBe(true);
+    expect(layer.setFrameQuad!.status!.loadedCount).toBe(8);
+  });
+
+  it("preserves indices, quad assignments, progress order, and deferred frame draw under out-of-order completion", async () => {
+    const data = makeQuadData(6, 2); // 6 atlas images, 12 quads (2 per image)
+    const layer = makeLayer();
+    const quadInfo = makeQuadInfo(data);
+
+    const callOrder: string[] = [];
+    mockProgressCreate.mockImplementation(async () => {
+      callOrder.push("create");
+      return "progress-42";
+    });
+    mockProgressUpdate.mockImplementation(
+      async (payload: { progress: number; total: number }) => {
+        callOrder.push(`update:${payload.progress}/${payload.total}`);
+      },
+    );
+    mockProgressComplete.mockImplementation(async () => {
+      callOrder.push("complete");
+    });
+
+    setFrameQuad(makeTileInfo("GFP", 12), layer, quadInfo, {});
+    // Select frame 9 (which belongs to atlas idx 4) before loading finishes
+    layer.setFrameQuad!(9);
+    expect(layer.baseQuad).toBeUndefined();
+    expect(layer.draw).not.toHaveBeenCalled();
+
+    await flushMicrotasks();
+    const status = layer.setFrameQuad!.status!;
+
+    expect(mockProgressCreate).toHaveBeenCalledWith({
+      type: ProgressType.QUADTILE_CACHE,
+      title: "Optimizing GFP",
+    });
+
+    // Resolve the first 4 out of order: 3, 1 -> starts 4 and 5
+    status.images[3].onload!({} as Event);
+    await flushMicrotasks();
+    expect(status.loadedCount).toBe(1);
+    expect(status.loaded).toBe(false);
+    expect(layer.draw).not.toHaveBeenCalled();
+
+    status.images[1].onload!({} as Event);
+    await flushMicrotasks();
+    expect(status.loadedCount).toBe(2);
+    expect(FakeImage.instances).toHaveLength(6);
+
+    // Resolve remaining out of order: 5, 0, 4, 2
+    status.images[5].onload!({} as Event);
+    await flushMicrotasks();
+    status.images[0].onload!({} as Event);
+    await flushMicrotasks();
+    status.images[4].onload!({} as Event);
+    await flushMicrotasks();
+    expect(status.loadedCount).toBe(5);
+    expect(status.loaded).toBe(false);
+    expect(mockProgressComplete).not.toHaveBeenCalled();
+    expect(layer.baseQuad).toBeUndefined();
+
+    // Final image completes
+    status.images[2].onload!({} as Event);
+    await flushMicrotasks();
+
+    expect(status.loaded).toBe(true);
+    expect(status.loadedCount).toBe(6);
+    expect(status.totalToLoad).toBe(6);
+
+    // Verify exact index mapping for status.images, status.src, and status.quads[qidx].image
+    for (let idx = 0; idx < 6; idx += 1) {
+      const expectedSrc =
+        `http://localhost:8080/api/v1/item/item1/tiles/tile_frames?` +
+        `frames=${idx * 2}&cache=true&label=atlas%20${idx}`;
+      expect(status.src[idx]).toBe(expectedSrc);
+      expect(status.images[idx].src).toBe(expectedSrc);
+      expect(status.quads[idx * 2].image).toBe(status.images[idx]);
+      expect(status.quads[idx * 2 + 1].image).toBe(status.images[idx]);
+    }
+
+    // Verify progressStore.complete runs strictly after all updates
+    expect(callOrder).toEqual([
+      "create",
+      "update:0/6",
+      "update:1/6",
+      "update:2/6",
+      "update:3/6",
+      "update:4/6",
+      "update:5/6",
+      "update:6/6",
+      "complete",
+    ]);
+    expect(mockProgressComplete).toHaveBeenCalledWith("progress-42");
+
+    // Deferred setFrameQuad(9) and layer.draw() ran once all images finished
+    expect(layer.baseQuad).toEqual(status.quads[9]);
+    expect((layer.baseQuad as { image?: HTMLImageElement }).image).toBe(
+      status.images[4],
+    );
+    expect(layer.draw).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not hang remaining images when onerror fires on one or more images", async () => {
+    const data = makeQuadData(6);
+    const layer = makeLayer();
+    const quadInfo = makeQuadInfo(data);
+
+    setFrameQuad(makeTileInfo(), layer, quadInfo, {});
+    layer.setFrameQuad!(0);
+    await flushMicrotasks();
+
+    const status = layer.setFrameQuad!.status!;
+
+    // Trigger onerror on idx 1, onload on idx 0, 2, 3
+    (status.images[1] as unknown as FakeImage).triggerError();
+    await flushMicrotasks();
+    expect(FakeImage.instances).toHaveLength(5);
+
+    (status.images[0] as unknown as FakeImage).triggerLoad();
+    (status.images[2] as unknown as FakeImage).triggerLoad();
+    (status.images[3] as unknown as FakeImage).triggerLoad();
+    await flushMicrotasks();
+    expect(FakeImage.instances).toHaveLength(6);
+
+    // Trigger onerror on idx 4, onload on idx 5
+    (status.images[4] as unknown as FakeImage).triggerError();
+    (status.images[5] as unknown as FakeImage).triggerLoad();
+    await flushMicrotasks();
+
+    expect(status.loadedCount).toBe(6);
+    expect(status.loaded).toBe(true);
+    expect(mockProgressComplete).toHaveBeenCalledTimes(1);
+    expect(layer.baseQuad).toEqual(status.quads[0]);
+    expect(layer.draw).toHaveBeenCalledTimes(1);
+  });
+
+  it("applies crossOrigin only when baseUrl has a scheme with colon-slash", async () => {
+    const absData = makeQuadData(2);
+    const absLayer = makeLayer();
+    setFrameQuad(makeTileInfo(), absLayer, makeQuadInfo(absData), {
+      crossOrigin: "anonymous",
+    });
+    await flushMicrotasks();
+
+    expect(absLayer.setFrameQuad!.status!.images[0].crossOrigin).toBe(
+      "anonymous",
+    );
+    expect(absLayer.setFrameQuad!.status!.images[1].crossOrigin).toBe(
+      "anonymous",
+    );
+
+    FakeImage.reset();
+    const relData = makeQuadData(2);
+    const relLayer = makeLayer();
+    setFrameQuad(
+      makeTileInfo(),
+      relLayer,
+      makeQuadInfo(relData, { baseUrl: "/api/v1/item/item1/tiles" }),
+      {},
+    );
+    await flushMicrotasks();
+
+    expect(relLayer.setFrameQuad!.status!.images[0].crossOrigin).toBeNull();
+    expect(relLayer.setFrameQuad!.status!.images[1].crossOrigin).toBeNull();
+  });
+
+  it("waits for all progressStore.update calls to settle before calling progressStore.complete", async () => {
+    const data = makeQuadData(2);
+    const layer = makeLayer();
+    const quadInfo = makeQuadInfo(data);
+
+    const pendingUpdates: Array<() => void> = [];
+    mockProgressUpdate.mockImplementation(
+      (payload: { progress: number }) =>
+        new Promise<void>((resolve) => {
+          if (payload.progress === 0) {
+            resolve();
+          } else {
+            pendingUpdates.push(resolve);
+          }
+        }),
+    );
+
+    setFrameQuad(makeTileInfo(), layer, quadInfo, {});
+    await flushMicrotasks();
+
+    FakeImage.instances[0].triggerLoad();
+    FakeImage.instances[1].triggerLoad();
+    await flushMicrotasks();
+
+    expect(pendingUpdates).toHaveLength(2);
+    expect(mockProgressComplete).not.toHaveBeenCalled();
+    expect(layer.setFrameQuad!.status!.loaded).toBe(false);
+
+    // Resolve first update — still waiting for second
+    pendingUpdates[0]();
+    await flushMicrotasks();
+    expect(mockProgressComplete).not.toHaveBeenCalled();
+
+    // Resolve second update — now complete runs
+    pendingUpdates[1]();
+    await flushMicrotasks();
+    expect(layer.setFrameQuad!.status!.loaded).toBe(true);
+    expect(mockProgressComplete).toHaveBeenCalledWith("progress-1");
+  });
+
+  it("completes progress in finally and leaves loaded false if an error occurs while loading", async () => {
+    const data = makeQuadData(2);
+    const layer = makeLayer();
+    const quadInfo = makeQuadInfo(data);
+
+    mockProgressUpdate.mockRejectedValueOnce(new Error("store failure"));
+
+    await expect(
+      setFrameQuad(makeTileInfo(), layer, quadInfo, {}),
+    ).rejects.toThrow("store failure");
+
+    expect(layer.setFrameQuad!.status!.loaded).toBe(false);
+    expect(mockProgressComplete).toHaveBeenCalledWith("progress-1");
+  });
+
+  it("handles empty src list and respects redrawOnFirstLoad=false and adjustMinLevel", async () => {
+    const data = makeQuadData(0);
+    const layer = makeLayer({ _options: { minLevel: 1, maxLevel: 4 } });
+    const quadInfo = makeQuadInfo(data);
+    const options: Partial<ISetQuadStatusOptions> = {
+      redrawOnFirstLoad: false,
+      adjustMinLevel: true,
+    };
+
+    setFrameQuad(makeTileInfo(), layer, quadInfo, options);
+    const status = layer.setFrameQuad!.status!;
+    status.minLevel = 3;
+    layer.setFrameQuad!(0);
+    await flushMicrotasks();
+
+    expect(status.loaded).toBe(true);
+    expect(status.loadedCount).toBe(0);
+    expect(mockProgressComplete).toHaveBeenCalledWith("progress-1");
+    expect(layer._options!.minLevel).toBe(3);
+    expect(layer.draw).not.toHaveBeenCalled();
+  });
+
+  it("returns early without attaching setFrameQuad when tileinfo lacks dimensions", () => {
+    const layer = makeLayer();
+    const quadInfo = makeQuadInfo(makeQuadData(2));
+    setFrameQuad({ ...makeTileInfo(), sizeX: 0 }, layer, quadInfo, {});
+
+    expect(layer.setFrameQuad).toBeUndefined();
+    expect(quadInfo.restRequest).not.toHaveBeenCalled();
+  });
+});

@@ -7,6 +7,8 @@ import {
 } from "@/store/model";
 import progressStore from "@/store/progress";
 
+export const MAX_CONCURRENT_QUAD_LOADS = 4;
+
 export interface ISetQuadStatusOptions {
   progress: (status: ISetQuadStatus) => void;
   adjustMinLevel: boolean;
@@ -106,7 +108,7 @@ export default function setFrameQuad(
     status.frame = frame;
   };
   layer.setFrameQuad.status = status;
-  loadImages(options, maxTexQuadInformation, status, layer);
+  return loadImages(options, maxTexQuadInformation, status, layer);
 }
 
 async function loadImages(
@@ -126,20 +128,14 @@ async function loadImages(
   status.framesToIdx = data.framesToIdx;
   status.totalToLoad = data.src.length;
 
-  let progressId: string | null = null;
-  const channel = status.tileinfo.frames[status.frames[0]].Channel ?? "channel";
-  progressId = await progressStore.create({
+  const channel =
+    status.tileinfo.frames?.[status.frames[0]]?.Channel ?? "channel";
+  const progressId = await progressStore.create({
     type: ProgressType.QUADTILE_CACHE,
     title: `Optimizing ${channel}`,
   });
-  await progressStore.update({
-    id: progressId,
-    progress: 0,
-    total: data.src.length,
-  });
 
-  // Create an Image element for each src in the quad info
-  for (let idx = 0; idx < data.src.length; idx++) {
+  const loadSingleImage = async (idx: number) => {
     const img = new Image();
 
     // Set the created image in images array and quads array
@@ -167,13 +163,17 @@ async function loadImages(
       .join("&");
     const src = `${quadInformation.baseUrl}/tile_frames?` + params;
     status.src[idx] = src;
-    img.src = src;
 
     // Wait for the image to load
     await new Promise<void>((resolve) => {
-      const voidResolve = () => resolve();
-      img.onload = voidResolve;
-      img.onerror = voidResolve;
+      const finish = () => {
+        img.onload = null;
+        img.onerror = null;
+        resolve();
+      };
+      img.onload = finish;
+      img.onerror = finish;
+      img.src = src;
     });
     status.loadedCount += 1;
     await progressStore.update({
@@ -181,12 +181,39 @@ async function loadImages(
       progress: status.loadedCount,
       total: data.src.length,
     });
-  }
+  };
 
-  // Done loading all images
-  status.loaded = true;
-  if (progressId) {
-    await progressStore.complete(progressId);
+  try {
+    await progressStore.update({
+      id: progressId,
+      progress: 0,
+      total: data.src.length,
+    });
+
+    // Load texture atlas images with bounded concurrency
+    let aborted = false;
+    let nextIdx = 0;
+    const runWorker = async () => {
+      try {
+        while (!aborted && nextIdx < data.src.length) {
+          const idx = nextIdx;
+          nextIdx += 1;
+          await loadSingleImage(idx);
+        }
+      } catch (err) {
+        aborted = true;
+        throw err;
+      }
+    };
+    const workerCount = Math.min(MAX_CONCURRENT_QUAD_LOADS, data.src.length);
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+
+    // Done loading all images
+    status.loaded = true;
+  } finally {
+    if (progressId) {
+      await progressStore.complete(progressId);
+    }
   }
 
   // Adjust min level of the layer
