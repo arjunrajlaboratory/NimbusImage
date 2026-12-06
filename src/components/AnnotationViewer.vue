@@ -132,6 +132,7 @@ import type { TAnnotationOrStub, IAnnotationStub } from "@/store/model";
 import { isHydratedAnnotation } from "@/store/model";
 
 import { logError, logWarning } from "@/utils/log";
+import { createSequenceGuard } from "@/utils/sequenceGuard";
 
 import {
   pointDistance,
@@ -144,6 +145,7 @@ import {
   drawnFeatureUnchanged,
   geometryKeyForRender,
   shouldRetainFeature,
+  styleMatches,
 } from "@/utils/annotation";
 import {
   IUnrollLayout,
@@ -354,6 +356,13 @@ const displayWorkerPreview = computed(
 );
 const configuration = computed(() => store.configuration);
 const layers = computed(() => store.layers);
+const layersById = computed(() => {
+  const map = new Map<string, IDisplayLayer>();
+  for (const layer of layers.value) {
+    map.set(layer.id, layer);
+  }
+  return map;
+});
 const filteredAnnotations = computed(() => filterStore.filteredAnnotations);
 const annotationConnections = computed(
   () => annotationStore.annotationConnections,
@@ -578,6 +587,17 @@ const displayableAnnotationsByChannel = computed(() => {
   return annotationsByChannel;
 });
 
+// Cached Set of filtered annotation ids, evaluated only when stub-only mode
+// renders with an active client filter so pan/zoom/hydration waves check
+// membership in O(1) without rescanning filteredAnnotations.
+const filteredAnnotationIdSet = computed((): Set<string> => {
+  const ids = new Set<string>();
+  for (const annotation of filteredAnnotations.value) {
+    ids.add(annotation.id);
+  }
+  return ids;
+});
+
 const validLayers = computed(() =>
   layers.value.slice(props.lowestLayer, props.lowestLayer + props.layerCount),
 );
@@ -675,14 +695,120 @@ const layerAnnotations = computed(() => {
     return layerIdToAnnotationIds;
   }
 
-  const stubsSize = annotationStore.annotationStubs?.size ?? 0;
-  const { maxVisible, globalThreshold } = annotationStore.visibilityConfig;
   // Direct reads create reactive dependencies so layerAnnotations
   // recomputes when these change. The getter-returning-function pattern
   // (isVisible, getForRendering) defeats Vue's dependency tracking —
   // Vue tracks the getter reference, not the state the function reads.
   const hydratedAnnotations = annotationStore.hydratedAnnotations;
   const visibleAnnotationIds = annotationStore.visibleAnnotationIds;
+
+  // Stub-only fast path: instead of building the full-dataset channel map and
+  // scanning every annotation twice per layer (up to 709K entries per pan,
+  // zoom, or hydration wave), resolve active layers by channel once and
+  // iterate only visibleAnnotationIds (typically 500-50K).
+  if (annotationStore.stubOnlyMode) {
+    if (!props.annotationLayer || !shouldDrawAnnotations.value) {
+      return layerIdToAnnotationIds;
+    }
+
+    const showHidden = showAnnotationsFromHiddenLayers.value;
+    const unrollXY = store.unrollXY;
+    const unrollZ = store.unrollZ;
+    const unrollT = store.unrollT;
+    const activeLayersByChannel = new Map<
+      number,
+      {
+        targetMap: Map<string, TAnnotationOrStub>;
+        xyIndex: number | undefined;
+        zIndex: number | undefined;
+        tIndex: number | undefined;
+        allXY: boolean;
+        allZ: boolean;
+        allT: boolean;
+      }[]
+    >();
+    for (const layer of validLayers.value) {
+      if (layer.visible || showHidden) {
+        const sliceIndexes = store.layerSliceIndexes(layer);
+        const target = {
+          targetMap: layerIdToAnnotationIds.get(layer.id)!,
+          xyIndex: sliceIndexes?.xyIndex,
+          zIndex: sliceIndexes?.zIndex,
+          tIndex: sliceIndexes?.tIndex,
+          allXY: unrollXY || layer.xy.type === "max-merge",
+          allZ: unrollZ || layer.z.type === "max-merge",
+          allT: unrollT || layer.time.type === "max-merge",
+        };
+        const list = activeLayersByChannel.get(layer.channel);
+        if (list) {
+          list.push(target);
+        } else {
+          activeLayersByChannel.set(layer.channel, [target]);
+        }
+      }
+    }
+    if (activeLayersByChannel.size === 0) {
+      return layerIdToAnnotationIds;
+    }
+
+    const annotationStubs = annotationStore.annotationStubs;
+    const stubFreeHandoff = stubFreeRasterHandoff.value;
+    const allowedFilteredIds =
+      store.filteredDraw && filterStore.hasActiveAnnotationFilters
+        ? filteredAnnotationIdSet.value
+        : null;
+    if (allowedFilteredIds !== null && allowedFilteredIds.size === 0) {
+      return layerIdToAnnotationIds;
+    }
+    const passesTrackFilters = connectionListStore.trackFilterHidesObjects
+      ? annotationPassesTrackFilters.value
+      : null;
+
+    for (const annotationId of visibleAnnotationIds) {
+      if (
+        allowedFilteredIds !== null &&
+        !allowedFilteredIds.has(annotationId)
+      ) {
+        continue;
+      }
+      if (passesTrackFilters !== null && !passesTrackFilters(annotationId)) {
+        continue;
+      }
+      const stub = annotationStubs?.get(annotationId);
+      if (!stub) {
+        continue;
+      }
+      const renderData: TAnnotationOrStub =
+        hydratedAnnotations.get(annotationId) ?? stub;
+      // Same stub-free raster handoff contract as the non-stub-only path below:
+      // keep stubs driving visibility/hydration but skip approximate dots when
+      // a raster overview backs the frame.
+      if (stubFreeHandoff && !isHydratedAnnotation(renderData)) {
+        continue;
+      }
+      // Route by the stub's channel/location (matching visibility selection)
+      // while storing hydrated renderData when available.
+      const targets = activeLayersByChannel.get(stub.channel);
+      if (!targets) {
+        continue;
+      }
+      const loc = stub.location;
+      for (let i = 0; i < targets.length; i++) {
+        const target = targets[i];
+        if (
+          (target.allXY || loc.XY === target.xyIndex) &&
+          (target.allZ || loc.Z === target.zIndex) &&
+          (target.allT || loc.Time === target.tIndex)
+        ) {
+          target.targetMap.set(annotationId, renderData);
+        }
+      }
+    }
+    return layerIdToAnnotationIds;
+  }
+
+  const stubsSize = annotationStore.annotationStubs?.size ?? 0;
+  const { maxVisible, globalThreshold } = annotationStore.visibilityConfig;
 
   // First pass: collect frame annotations per layer
   const layerFrameAnnotations: Map<string, TAnnotationOrStub[]> = new Map();
@@ -718,11 +844,9 @@ const layerAnnotations = computed(() => {
     const frameAnnotations = layerFrameAnnotations.get(layer.id);
     if (!frameAnnotations) continue;
     const annotationIdsSet = layerIdToAnnotationIds.get(layer.id)!;
-    const needsStubSystem =
-      annotationStore.stubOnlyMode ||
-      (globalThreshold
-        ? globalNeedsStubSystem
-        : stubsSize > 0 && frameAnnotations.length > maxVisible);
+    const needsStubSystem = globalThreshold
+      ? globalNeedsStubSystem
+      : stubsSize > 0 && frameAnnotations.length > maxVisible;
     for (const annotation of frameAnnotations) {
       if (needsStubSystem && !visibleAnnotationIds.has(annotation.id)) {
         continue;
@@ -839,21 +963,28 @@ const unrollLayout = computed<IUnrollLayout>(() =>
 );
 
 const unrolledCentroidCoordinates = computed(() => {
-  const centroidMap: { [annotationId: string]: IGeoJSPosition } = {};
-  const annotationCentroids = annotationStore.annotationCentroids;
-
   // No sized frame yet ⇒ nothing is drawable, so don't build a map for it.
-  if (store.dataset?.anyImage()) {
-    const layout = unrollLayout.value;
-    for (const annotation of annotationStore.annotationsForIteration) {
-      centroidMap[annotation.id] = unrolledCoordinates(
-        [annotationCentroids[annotation.id]],
-        annotation.location,
-        layout,
-      )[0];
-    }
+  if (!store.dataset?.anyImage()) {
+    return {};
   }
-
+  const annotationCentroids = annotationStore.annotationCentroids;
+  const layout = unrollLayout.value;
+  // Common case (not unrolling): return the store's centroid map directly in
+  // O(1) without allocating a full-dataset copy.
+  if (!layout.unroll) {
+    return annotationCentroids;
+  }
+  const centroidMap: { [annotationId: string]: IGeoJSPosition } = {};
+  const annotations = annotationStore.stubOnlyMode
+    ? annotationStore.annotationStubs.values()
+    : annotationStore.annotationsForIteration;
+  for (const annotation of annotations) {
+    centroidMap[annotation.id] = unrolledCoordinates(
+      [annotationCentroids[annotation.id]],
+      annotation.location,
+      layout,
+    )[0];
+  }
   return centroidMap;
 });
 
@@ -1189,6 +1320,8 @@ function clearOldAnnotations(clearAll = false, redraw = true) {
     // are new. At high zoom the visible set is largely stable across a pan, so
     // most features are reused instead of torn down and rebuilt every refresh.
     const features = props.annotationLayer.annotations();
+    const layerMap = layersById.value;
+    const layerAnns = layerAnnotations.value;
     const toRemove: IGeoJSAnnotation[] = [];
     for (const geoJsAnnotation of features) {
       const {
@@ -1231,9 +1364,9 @@ function clearOldAnnotations(clearAll = false, redraw = true) {
         continue;
       }
 
-      const layerData = layerAnnotations.value.get(layerId)?.get(girderId);
+      const layerData = layerAnns.get(layerId)?.get(girderId);
       const unchanged = drawnFeatureUnchanged(
-        !!store.getLayerFromId(layerId),
+        layerMap.has(layerId),
         layerData,
         color,
         geoJsAnnotation.options("isStub"),
@@ -1278,8 +1411,9 @@ function drawNewAnnotations(
   if (reuseEnabled) {
     syncRetainedStyleToken();
   }
+  const layerMap = layersById.value;
   for (const [layerId, annotationMap] of layerAnnotations.value) {
-    const layer = store.getLayerFromId(layerId);
+    const layer = layerMap.get(layerId);
     if (layer) {
       // Freshly-created features hold ingcs (image-pixel) coordinates; reused
       // features were already converted to the map gcs on their first add.
@@ -1309,7 +1443,7 @@ function drawNewAnnotations(
           if (reused) {
             reusedAnnotations.push(reused);
           } else {
-            const created = createGeoJSAnnotation(annotation, layerId);
+            const created = createGeoJSAnnotation(annotation, layerId, layer);
             if (created) {
               freshAnnotations.push(created);
             }
@@ -1336,9 +1470,12 @@ function drawNewAnnotations(
     }
   }
   const stubScaled = getStubScaled();
+  const hoveredId = hoveredAnnotationId.value;
+  const isSelectedFn = isAnnotationSelected.value;
+  const annotationOpacity = store.annotationOpacity;
   for (const [annotationId, geoJSAnnotationList] of drawnGeoJSAnnotations) {
-    const isHoveredGT = annotationId === hoveredAnnotationId.value;
-    const isSelectedGT = isAnnotationSelected.value(annotationId);
+    const isHoveredGT = annotationId === hoveredId;
+    const isSelectedGT = isSelectedFn(annotationId);
     for (const geoJSAnnotation of geoJSAnnotationList) {
       const {
         layerId,
@@ -1361,7 +1498,7 @@ function drawNewAnnotations(
         continue;
       }
       if (isHovered != isHoveredGT || isSelected != isSelectedGT) {
-        const layer = store.getLayerFromId(layerId);
+        const layer = layerMap.get(layerId);
         const newStyle = drawnFeatureUsesDotStyle(isStub, annotationShape)
           ? getStubStyleFromBaseStyle(
               customColor || layer?.color,
@@ -1369,12 +1506,18 @@ function drawNewAnnotations(
               isSelectedGT,
               stubRadius,
               stubScaled,
-              store.annotationOpacity,
+              annotationOpacity,
             )
           : getAnnotationStyle(annotationId, customColor, layer?.color);
-        geoJSAnnotation.options("style", { ...style, ...newStyle });
-        geoJSAnnotation.options("isHovered", isHoveredGT);
-        geoJSAnnotation.options("isSelected", isSelectedGT);
+        if (!styleMatches(style, newStyle)) {
+          geoJSAnnotation.options("style", { ...style, ...newStyle });
+          if (isHovered !== isHoveredGT) {
+            geoJSAnnotation.options("isHovered", isHoveredGT);
+          }
+          if (isSelected !== isSelectedGT) {
+            geoJSAnnotation.options("isSelected", isSelectedGT);
+          }
+        }
       }
     }
   }
@@ -1383,11 +1526,14 @@ function drawNewAnnotations(
 function drawNewConnections(
   drawnGeoJSAnnotations: Map<string, IGeoJSAnnotation[]>,
 ) {
+  const connections = annotationConnections.value;
+  const len = connections.length;
+  if (len === 0) {
+    return;
+  }
   const dispAnnotationIds = displayedAnnotationIds.value;
   const unrolledCentroids = unrolledCentroidCoordinates.value;
   const passesTrackFilters = connectionPassesTrackFilters.value;
-  const connections = annotationConnections.value;
-  const len = connections.length;
   for (let i = 0; i < len; i++) {
     const connection = connections[i];
     if (
@@ -1477,8 +1623,10 @@ const timelapseRebuildCount = ref(0);
 // added here AND to timelapsePassInputsEqual, or a stale skip silently freezes
 // the overlay. Same discipline as the timelapse watch list — see the
 // regression checklist's "identical-pass skip" row. Comparisons are by
-// identity/value only (all these are replaced on change, and mutationCounter
-// covers in-place annotation edits); displayedIds is compared by content
+// identity/value only (all these are replaced on change; mutationCounter and
+// contentRevision cover in-place annotation/centroid edits, rollbacks, and
+// server readbacks where unrolledCentroidCoordinates returns the store's
+// annotationCentroids object by reference); displayedIds is compared by content
 // because the second wave replaces the array identity without changing it.
 interface ITimelapsePassInputs {
   // The OUTPUT layers, not just inputs: recreating a GeoJS map at an existing
@@ -1490,6 +1638,7 @@ interface ITimelapsePassInputs {
   displayedIds: Set<string>;
   connections: IAnnotationConnection[];
   mutationCounter: number;
+  contentRevision: number;
   currentTime: number;
   modeWindow: number;
   tags: string[];
@@ -1522,6 +1671,7 @@ function timelapsePassInputsEqual(
     a.textLayer !== b.textLayer ||
     a.connections !== b.connections ||
     a.mutationCounter !== b.mutationCounter ||
+    a.contentRevision !== b.contentRevision ||
     a.currentTime !== b.currentTime ||
     a.modeWindow !== b.modeWindow ||
     a.tags !== b.tags ||
@@ -1685,6 +1835,7 @@ function drawTimelapseConnectionsAndCentroids() {
     displayedIds: getDisplayedAnnotationIdsAcrossTime(),
     connections: annotationConnections.value,
     mutationCounter: annotationStore.mutationCounter,
+    contentRevision: annotationStore.contentRevision,
     currentTime: time.value,
     modeWindow: timelapseModeWindow.value,
     tags: timelapseStore.tags,
@@ -2223,6 +2374,7 @@ function drawTimelapseAnnotationCentroidsAndLabels(
 function createGeoJSAnnotation(
   annotation: TAnnotationOrStub,
   layerId?: string,
+  layerOverride?: IDisplayLayer,
 ) {
   // No sized frame ⇒ no tile size to place the shape against.
   if (!store.dataset?.anyImage()) {
@@ -2249,7 +2401,8 @@ function createGeoJSAnnotation(
     renderShape = AnnotationShape.Point;
   }
 
-  const layer = store.getLayerFromId(layerId);
+  const layer =
+    layerOverride ?? (layerId ? layersById.value.get(layerId) : undefined);
   const customColor = annotation.color;
   // Only meaningful for stubs (dots); for full annotations it stays the default
   // 5 and is never read on the shape path (Finding 18/20). The
@@ -2341,6 +2494,15 @@ function restyleAnnotations() {
   const annotations = props.annotationLayer.annotations();
   const len = annotations.length;
   const stubScaled = getStubScaled();
+  const layerMap = layersById.value;
+  const hoveredId = hoveredAnnotationId.value;
+  const toolHighlighted = toolHighlightedAnnotationIds.value;
+  const isSelectedFn = isAnnotationSelected.value;
+  const isConnectionSelectedFn = connectionListStore.isConnectionSelected;
+  const hoveredConnectionId = connectionListStore.hoveredConnectionId;
+  const annotationOpacity = store.annotationOpacity;
+  const currentBaseStyle = baseStyle.value;
+  let restyled = false;
   for (let i = 0; i < len; i++) {
     const geoJSAnnotation = annotations[i];
     const {
@@ -2352,38 +2514,55 @@ function restyleAnnotations() {
       isStub,
       annotationShape,
       stubRadius,
+      isHovered,
+      isSelected,
     } = geoJSAnnotation.options();
     if (girderId && !isConnection) {
-      const layer = store.getLayerFromId(layerId);
+      const layer = layerMap.get(layerId);
+      const isObjectHovered = girderId === hoveredId;
+      const isObjectSelected = isSelectedFn(girderId);
       const newStyle = drawnFeatureUsesDotStyle(isStub, annotationShape)
         ? getStubStyleFromBaseStyle(
             customColor || layer?.color,
-            girderId === hoveredAnnotationId.value,
-            isAnnotationSelected.value(girderId),
+            isObjectHovered,
+            isObjectSelected,
             stubRadius,
             stubScaled,
-            store.annotationOpacity,
+            annotationOpacity,
           )
-        : getAnnotationStyle(girderId, customColor, layer?.color);
-      geoJSAnnotation.options("style", Object.assign({}, style, newStyle));
+        : getAnnotationStyleFromBaseStyle(
+            currentBaseStyle,
+            customColor || layer?.color,
+            isObjectHovered || toolHighlighted.has(girderId),
+            isObjectSelected,
+          );
+      if (!styleMatches(style, newStyle)) {
+        geoJSAnnotation.options("style", Object.assign({}, style, newStyle));
+        if (isHovered !== isObjectHovered) {
+          geoJSAnnotation.options("isHovered", isObjectHovered);
+        }
+        if (isSelected !== isObjectSelected) {
+          geoJSAnnotation.options("isSelected", isObjectSelected);
+        }
+        restyled = true;
+      }
     } else if (girderId && isConnection) {
       // Normal-mode connection lines are restyled in place. (Timelapse track
       // lines are rebuilt on every draw instead, so they pick up the selection
       // at build time in drawTimelapseTrack.)
-      geoJSAnnotation.options(
-        "style",
-        Object.assign(
-          {},
-          style,
-          getConnectionStyle(
-            connectionListStore.isConnectionSelected(girderId),
-            girderId === connectionListStore.hoveredConnectionId,
-          ),
-        ),
+      const newStyle = getConnectionStyle(
+        isConnectionSelectedFn(girderId),
+        girderId === hoveredConnectionId,
       );
+      if (!styleMatches(style, newStyle)) {
+        geoJSAnnotation.options("style", Object.assign({}, style, newStyle));
+        restyled = true;
+      }
     }
   }
-  props.annotationLayer.draw();
+  if (restyled) {
+    props.annotationLayer.draw();
+  }
 }
 
 function getConnectionStyle(isSelected: boolean, isHovered: boolean) {
@@ -4584,7 +4763,21 @@ function unbindTimelapseEvents(layer: IGeoJSAnnotationLayer | undefined) {
   layer.geoOff(geojs.event.mouseclick, handleTimelapseAnnotationClick);
 }
 
+const hoverValueGuard = createSequenceGuard();
+// High-water mark of applied or invalidated hover-value tokens. Checking
+// `token > lastAppliedHoverValueToken` (rather than `isCurrent(token)`) lets
+// in-order responses update the readout during a sustained sweep even when
+// request latency exceeds the 100ms `maxWait`, while still dropping out-of-order
+// responses and anything started before disable / dataset switch / unmount.
+let lastAppliedHoverValueToken = 0;
+
+function invalidateHoverValueRequests() {
+  lastAppliedHoverValueToken = hoverValueGuard.next();
+}
+
 function updateValueOnHover() {
+  handleValueOnMouseMoveDebounce.cancel();
+  invalidateHoverValueRequests();
   store.setHoverValue(null);
   if (valueOnHover.value) {
     props.annotationLayer.geoOn(geojs.event.mousemove, handleValueOnMouseMove);
@@ -4598,7 +4791,10 @@ function handleValueOnMouseMove(e: any) {
 }
 
 async function handleValueOnMouseMoveNoDebounce(e: any) {
-  if (!dataset.value) {
+  const token = hoverValueGuard.next();
+  const requestDatasetId = dataset.value?.id;
+  if (!requestDatasetId || !valueOnHover.value) {
+    lastAppliedHoverValueToken = token;
     return;
   }
 
@@ -4614,11 +4810,13 @@ async function handleValueOnMouseMoveNoDebounce(e: any) {
   }
 
   if (frameIndices.length === 0) {
+    lastAppliedHoverValueToken = token;
     return;
   }
 
   const firstImage = store.getImagesFromLayer(validLayers.value[0])[0];
   if (!firstImage) {
+    lastAppliedHoverValueToken = token;
     return;
   }
 
@@ -4631,6 +4829,15 @@ async function handleValueOnMouseMoveNoDebounce(e: any) {
       e.geo.y,
       frameIndices,
     );
+
+    if (
+      token <= lastAppliedHoverValueToken ||
+      !valueOnHover.value ||
+      dataset.value?.id !== requestDatasetId
+    ) {
+      return;
+    }
+    lastAppliedHoverValueToken = token;
 
     const values: { [layerId: string]: number[] } = {};
     for (const pixel of pixelData) {
@@ -4646,13 +4853,20 @@ async function handleValueOnMouseMoveNoDebounce(e: any) {
       store.setHoverValue(values);
     }
   } catch (error) {
-    logError("Error fetching pixel values:", error);
+    if (
+      hoverValueGuard.isCurrent(token) &&
+      valueOnHover.value &&
+      dataset.value?.id === requestDatasetId
+    ) {
+      logError("Error fetching pixel values:", error);
+    }
   }
 }
 
 const handleValueOnMouseMoveDebounce = debounce(
   handleValueOnMouseMoveNoDebounce,
-  15,
+  THROTTLE,
+  { maxWait: THROTTLE },
 );
 
 function addHoverCallback() {
@@ -5114,7 +5328,9 @@ watch(
   [
     showTooltips,
     filteredAnnotationTooltips,
-    filteredAnnotations,
+    // Gate filteredAnnotations behind showTooltips so stub loads/edits do not
+    // materialize Array.from(annotationStubs.values()) while tooltips are off.
+    () => (showTooltips.value ? filteredAnnotations.value : null),
     properties,
     propertyValues,
     displayedPropertyPaths,
@@ -5167,13 +5383,11 @@ let lastCameraEvent: { zoom: number; center: IGeoJSPosition } | null = null;
 // path then discards and leave the HUD counting hidden objects.
 const visibilityFilteredIds = computed<ReadonlySet<string> | undefined>(() => {
   const trackNarrowing = connectionListStore.trackFilterHidesObjects;
-  // `store.filteredDraw` defaults to true, so without checking
-  // `activeConstraintCount` we would retain a ~700K-entry Set (~20 MiB per
-  // mounted viewer) even when no filter or gate is active. Using `!== 0`
-  // (rather than `> 0`) preserves unit-test mocks that stub
-  // `filteredAnnotations` without setting `activeConstraintCount`.
+  // `store.filteredDraw` defaults to true, so check `hasActiveAnnotationFilters`
+  // before touching `filteredAnnotations` or retaining a ~700K-entry Set
+  // (~20 MiB per mounted viewer) when no filter or gate is active.
   const filtersNarrow =
-    store.filteredDraw && filterStore.activeConstraintCount !== 0;
+    store.filteredDraw && filterStore.hasActiveAnnotationFilters;
   if (!filtersNarrow && !trackNarrowing) {
     return undefined;
   }
@@ -5288,8 +5502,28 @@ watch(
 // set (see updateVisibility), so toggling it — or a metric changing under an
 // active bound — must refresh visibility like any filter change. A stable
 // constant while the opt-in is off, so no extra firing in the common case.
-watch([filteredAnnotations, xy, z, time, annotationPassesTrackFilters], () =>
-  updateVisibility(),
+watch(
+  [
+    // Watch the raw population directly for loads/edits without evaluating
+    // filteredAnnotations (which materializes Array.from(annotationStubs.values())
+    // in stub-only mode). Only read filteredAnnotations when filteredDraw and an
+    // active filter actually narrow the visibility set.
+    () =>
+      annotationStore.stubOnlyMode
+        ? annotationStore.annotationStubs
+        : annotationStore.annotations,
+    () =>
+      store.filteredDraw && filterStore.hasActiveAnnotationFilters
+        ? filteredAnnotations.value
+        : null,
+    () => store.filteredDraw,
+    () => filterStore.hasActiveAnnotationFilters,
+    xy,
+    z,
+    time,
+    annotationPassesTrackFilters,
+  ],
+  () => updateVisibility(),
 );
 
 // Camera changes (pan/zoom) are debounced since they fire rapidly. Pan refreshes
@@ -5524,6 +5758,17 @@ watch([() => props.annotationLayer, valueOnHover], () => {
   updateValueOnHover();
 });
 
+// Switching datasets invalidates any pending or in-flight pixel readout from
+// the outgoing dataset and clears the displayed hover value.
+watch(
+  () => dataset.value?.id,
+  () => {
+    handleValueOnMouseMoveDebounce.cancel();
+    invalidateHoverValueRequests();
+    store.setHoverValue(null);
+  },
+);
+
 // Interaction layer
 watch(
   () => props.interactionLayer,
@@ -5582,6 +5827,7 @@ onBeforeUnmount(() => {
   drawAnnotations.cancel();
   drawTooltips.cancel();
   handleValueOnMouseMoveDebounce.cancel();
+  invalidateHoverValueRequests();
   handleLineScanMouseMove.cancel();
   // Other viewers may still be showing the linescan tool and this line
   lineScanStore.viewerUnmounted(lineScanViewerId);

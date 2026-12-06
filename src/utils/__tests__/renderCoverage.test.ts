@@ -180,4 +180,100 @@ describe("computeRenderCoverage", () => {
     });
     expect(over.fraction).toBe(1);
   });
+
+  it("reports raster overview with a full bar when vector visibility is suppressed", () => {
+    // Zoomed out with Annotation Overview Raster active: vector visibility is
+    // suppressed so viewport counts are 0/0, yet all objects in view are drawn
+    // via the raster tiles.
+    const c = computeRenderCoverage({
+      stubMode: true,
+      viewportShown: 0,
+      viewportTotal: 0,
+      loaded: 708983,
+      rasterOverview: true,
+    });
+    expect(c.show).toBe(true);
+    expect(c.rasterOverview).toBe(true);
+    expect(c.fraction).toBe(1);
+    expect(c.shownLabel).toBe("Raster overview");
+    expect(c.totalLabel).toBe(`${(708983).toLocaleString()} total annotations`);
+    expect(c.constraintLabel).toBeNull();
+    expect(c.passingLabel).toBeNull();
+  });
+
+  it("shows the indicator in raster overview mode even outside stub mode", () => {
+    const c = computeRenderCoverage({
+      stubMode: false,
+      viewportShown: 0,
+      viewportTotal: 0,
+      loaded: 25000,
+      rasterOverview: true,
+    });
+    expect(c.show).toBe(true);
+    expect(c.rasterOverview).toBe(true);
+    expect(c.fraction).toBe(1);
+    expect(c.shownLabel).toBe("Raster overview");
+  });
+
+  it("preserves active constraint and passing labels in raster overview mode", () => {
+    const c = computeRenderCoverage({
+      stubMode: true,
+      viewportShown: 0,
+      viewportTotal: 0,
+      loaded: 708983,
+      constraintCount: 1,
+      passingCount: 289469,
+      rasterOverview: true,
+    });
+    expect(c.show).toBe(true);
+    expect(c.rasterOverview).toBe(true);
+    expect(c.fraction).toBe(1);
+    expect(c.shownLabel).toBe("Raster overview");
+    expect(c.constraintLabel).toBe("(1 filter applied)");
+    expect(c.passingLabel).toBe(
+      `(${(289469).toLocaleString()} passing filters)`,
+    );
+  });
+
+  it("does not enter raster overview presentation when no annotations are loaded", () => {
+    // Empty dataset or pre-load window before stubs arrive: must not show a
+    // 100%-full "Raster overview" HUD next to "0 total annotations".
+    const nonStub = computeRenderCoverage({
+      stubMode: false,
+      viewportShown: 0,
+      viewportTotal: 0,
+      loaded: 0,
+      rasterOverview: true,
+    });
+    expect(nonStub.show).toBe(false);
+    expect(nonStub.rasterOverview).toBe(false);
+    expect(nonStub.fraction).toBe(0);
+    expect(nonStub.shownLabel).toBe("No annotations in view");
+
+    const stub = computeRenderCoverage({
+      stubMode: true,
+      viewportShown: 0,
+      viewportTotal: 0,
+      loaded: 0,
+      rasterOverview: true,
+    });
+    expect(stub.show).toBe(true);
+    expect(stub.rasterOverview).toBe(false);
+    expect(stub.fraction).toBe(0);
+    expect(stub.shownLabel).toBe("No annotations in view");
+  });
+
+  it("keeps empty-viewport behavior when rasterOverview is explicitly false", () => {
+    const c = computeRenderCoverage({
+      stubMode: true,
+      viewportShown: 0,
+      viewportTotal: 0,
+      loaded: 708983,
+      rasterOverview: false,
+    });
+    expect(c.show).toBe(true);
+    expect(c.rasterOverview).toBe(false);
+    expect(c.fraction).toBe(0);
+    expect(c.shownLabel).toBe("No annotations in view");
+  });
 });

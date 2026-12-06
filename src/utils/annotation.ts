@@ -354,26 +354,46 @@ export function drawnFeatureUnchanged(
   return geometryKeyForRender(layerData) === drawnGeometryKey;
 }
 
+const coordinatesFingerprintCache = new WeakMap<IGeoJSPosition[], number>();
+
+function foldNumber(h: number, value: number): number {
+  const v = Math.round(value * 1000) | 0;
+  h = Math.imul(h ^ (v & 0xffff), 0x01000193);
+  return Math.imul(h ^ (v >>> 16), 0x01000193);
+}
+
+function foldPosition(h: number, c: IGeoJSPosition): number {
+  h = foldNumber(h, c.x);
+  h = foldNumber(h, c.y);
+  if (c.z !== undefined) {
+    h = foldNumber(h, c.z);
+  }
+  return h;
+}
+
 /**
  * Order-sensitive, float-safe fingerprint of a coordinate list. Folds each
  * vertex (x, y, and z when present) into a 32-bit FNV-1a-style hash, scaling by
  * 1000 first so sub-pixel edits are still detected. Used by the incremental
  * draw path to tell whether a feature's geometry changed since it was drawn.
+ *
+ * Cached by array identity in a WeakMap: annotation coordinate arrays are
+ * replaced rather than mutated in place (see `updateAnnotationsPerId` in
+ * `src/store/annotation.ts`), so repeated pan/redraw passes reuse the
+ * previously computed hash in O(1) without re-walking every polygon vertex.
  */
 export function coordinatesFingerprint(coordinates: IGeoJSPosition[]): number {
-  let h = 0x811c9dc5 ^ coordinates.length;
-  const fold = (value: number): void => {
-    const v = Math.round(value * 1000) | 0;
-    h = Math.imul(h ^ (v & 0xffff), 0x01000193);
-    h = Math.imul(h ^ (v >>> 16), 0x01000193);
-  };
-  for (let i = 0; i < coordinates.length; i++) {
-    const c = coordinates[i];
-    fold(c.x);
-    fold(c.y);
-    if (c.z !== undefined) fold(c.z);
+  const cached = coordinatesFingerprintCache.get(coordinates);
+  if (cached !== undefined) {
+    return cached;
   }
-  return h >>> 0;
+  let h = 0x811c9dc5 ^ coordinates.length;
+  for (let i = 0; i < coordinates.length; i++) {
+    h = foldPosition(h, coordinates[i]);
+  }
+  const result = h >>> 0;
+  coordinatesFingerprintCache.set(coordinates, result);
+  return result;
 }
 
 /**
@@ -382,9 +402,84 @@ export function coordinatesFingerprint(coordinates: IGeoJSPosition[]): number {
  * stub (drawn as a dot) is keyed off its centroid.
  */
 export function geometryKeyForRender(data: TAnnotationOrStub): number {
-  return isHydratedAnnotation(data)
-    ? coordinatesFingerprint(data.coordinates)
-    : coordinatesFingerprint([data.centroid]);
+  if (isHydratedAnnotation(data)) {
+    return coordinatesFingerprint(data.coordinates);
+  }
+  // Equivalent to coordinatesFingerprint([data.centroid]) without allocating a
+  // throwaway 1-element array per stub on every incremental redraw.
+  return foldPosition(0x811c9dc5 ^ 1, data.centroid) >>> 0;
+}
+
+/**
+ * Value equality for GeoJS feature style entries. Style values are mostly
+ * primitives (strings, numbers, booleans), plus `{ r, g, b }` (or
+ * `{ r, g, b, a }`) color objects from `geojs.util.convertColor` and optional
+ * numeric arrays (e.g. `lineDash`). Comparing fresh `{ r, g, b }` objects by
+ * `===` would always be false and defeat style diffing.
+ */
+export function styleValuesEqual(a: unknown, b: unknown): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (
+    a === null ||
+    b === null ||
+    typeof a !== "object" ||
+    typeof b !== "object"
+  ) {
+    return false;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
+      return false;
+    }
+    for (let i = 0; i < a.length; i++) {
+      if (a[i] !== b[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+  const objA = a as Record<string, unknown>;
+  const objB = b as Record<string, unknown>;
+  if ("r" in objA && "g" in objA && "b" in objA) {
+    return (
+      "r" in objB &&
+      "g" in objB &&
+      "b" in objB &&
+      objA.r === objB.r &&
+      objA.g === objB.g &&
+      objA.b === objB.b &&
+      objA.a === objB.a
+    );
+  }
+  return false;
+}
+
+/**
+ * Whether every key in `nextStyle` already has an equal value in
+ * `currentStyle`. Used by `restyleAnnotations` to skip `options("style", ...)`
+ * (which marks the feature modified and triggers a GeoJS WebGL rebuild) on
+ * unchanged features.
+ */
+export function styleMatches(
+  currentStyle: object | undefined | null,
+  nextStyle: object,
+): boolean {
+  if (!currentStyle) {
+    return false;
+  }
+  const current = currentStyle as Record<string, unknown>;
+  const next = nextStyle as Record<string, unknown>;
+  for (const key in next) {
+    if (!Object.prototype.hasOwnProperty.call(next, key)) {
+      continue;
+    }
+    if (!styleValuesEqual(current[key], next[key])) {
+      return false;
+    }
+  }
+  return true;
 }
 
 // Fields read off a drawn GeoJS feature to decide whether it may be stashed in

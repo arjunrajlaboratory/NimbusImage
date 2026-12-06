@@ -5,6 +5,8 @@
  * lasso gate once made it read "Showing 826 of 826 in view" in a viewport that
  * visibly held thousands, with the only cue a badge on a far-away palette icon.
  */
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { shallowMount } from "@vue/test-utils";
 import { IActiveConstraint } from "@/utils/activeConstraints";
@@ -12,11 +14,14 @@ import { IActiveConstraint } from "@/utils/activeConstraints";
 const mocks = vi.hoisted(() => ({
   requestPaletteOpen: vi.fn(),
   openAnnotationBrowserTab: vi.fn(),
+  drawAnnotations: true,
   constraints: [] as IActiveConstraint[],
   stubs: new Map<string, unknown>(),
   viewportRenderedCount: 826,
   viewportAnnotationCount: 826,
   stubOnlyMode: true,
+  visibilitySuppressed: false,
+  overviewOpacity: 1,
   // The lens-aware count the HUD prints (connectionList.displayedPassingCount)
   // — NOT filteredAnnotations.length, which ignores the track-object lens.
   displayedPassingCount: 289469,
@@ -26,6 +31,9 @@ vi.mock("@/store", () => ({
   default: {
     requestPaletteOpen: mocks.requestPaletteOpen,
     openAnnotationBrowserTab: mocks.openAnnotationBrowserTab,
+    get drawAnnotations() {
+      return mocks.drawAnnotations;
+    },
   },
 }));
 
@@ -42,6 +50,12 @@ vi.mock("@/store/annotation", () => ({
     },
     get viewportAnnotationCount() {
       return mocks.viewportAnnotationCount;
+    },
+    get visibilitySuppressed() {
+      return mocks.visibilitySuppressed;
+    },
+    get overviewConfig() {
+      return { opacity: mocks.overviewOpacity };
     },
     visibilityConfig: { stubThreshold: 50000 },
   },
@@ -107,8 +121,12 @@ describe("RenderCoverageIndicator", () => {
     // so a fresh vi.fn() here would leave the component calling the old one.
     mocks.requestPaletteOpen.mockClear();
     mocks.openAnnotationBrowserTab.mockClear();
+    mocks.drawAnnotations = true;
     mocks.constraints = [];
+    mocks.stubs = new Map();
     mocks.stubOnlyMode = true;
+    mocks.visibilitySuppressed = false;
+    mocks.overviewOpacity = 1;
     mocks.viewportRenderedCount = 826;
     mocks.viewportAnnotationCount = 826;
   });
@@ -244,5 +262,117 @@ describe("RenderCoverageIndicator", () => {
     expect(wrapper.find(".render-coverage__constraints").text()).toBe(
       "(1 filter applied)",
     );
+  });
+
+  it("displays Raster overview with a full bar when visibility is suppressed", () => {
+    mocks.stubs = new Map([
+      ["a1", {}],
+      ["a2", {}],
+    ]);
+    mocks.visibilitySuppressed = true;
+    mocks.viewportRenderedCount = 0;
+    mocks.viewportAnnotationCount = 0;
+    const wrapper = mountIndicator();
+    const label = wrapper.find(".render-coverage__label");
+    expect(label.text()).toBe("Raster overview");
+    expect(wrapper.find(".render-coverage__fill").attributes("style")).toBe(
+      "width: 100.0%;",
+    );
+    const title = label.attributes("title");
+    expect(title).toContain("raster overview");
+    expect(title).not.toContain("only a subset is drawn");
+    expect(
+      wrapper.find(".render-coverage").attributes("title"),
+    ).toBeUndefined();
+  });
+
+  it("keeps the label hoverable for its tooltip while the container stays click-through", () => {
+    const source = readFileSync(
+      resolve(__dirname, "./RenderCoverageIndicator.vue"),
+      "utf8",
+    );
+    const containerRule = source.match(/\.render-coverage\s*\{[^}]*\}/)?.[0];
+    const labelRule = source.match(/\.render-coverage__label\s*\{[^}]*\}/)?.[0];
+    expect(containerRule).toContain("pointer-events: none;");
+    expect(labelRule).toContain("pointer-events: auto;");
+
+    const wrapper = mountIndicator();
+    expect(
+      wrapper.find(".render-coverage__label").attributes("title"),
+    ).toContain("Annotation rendering coverage");
+  });
+
+  it("displays Raster overview outside stub mode when annotations are loaded", () => {
+    mocks.stubOnlyMode = false;
+    mocks.stubs = new Map([["a1", {}]]);
+    mocks.visibilitySuppressed = true;
+    mocks.viewportRenderedCount = 0;
+    mocks.viewportAnnotationCount = 0;
+    const wrapper = mountIndicator();
+    expect(wrapper.find(".render-coverage").exists()).toBe(true);
+    const label = wrapper.find(".render-coverage__label");
+    expect(label.text()).toBe("Raster overview");
+    expect(wrapper.find(".render-coverage__fill").attributes("style")).toBe(
+      "width: 100.0%;",
+    );
+    expect(label.attributes("title")).toContain("raster overview");
+  });
+
+  it("hides the HUD outside stub mode when visibility is suppressed before annotations load", () => {
+    mocks.stubOnlyMode = false;
+    mocks.stubs = new Map();
+    mocks.visibilitySuppressed = true;
+    mocks.viewportRenderedCount = 0;
+    mocks.viewportAnnotationCount = 0;
+    const wrapper = mountIndicator();
+    expect(wrapper.find(".render-coverage").exists()).toBe(false);
+  });
+
+  it("keeps constraint and passing labels alongside Raster overview", () => {
+    mocks.stubs = new Map([
+      ["a1", {}],
+      ["a2", {}],
+    ]);
+    mocks.visibilitySuppressed = true;
+    mocks.viewportRenderedCount = 0;
+    mocks.viewportAnnotationCount = 0;
+    mocks.constraints = [GATE_CONSTRAINT];
+    const wrapper = mountIndicator();
+    expect(wrapper.find(".render-coverage__label").text()).toBe(
+      "Raster overview (1 filter applied)",
+    );
+    expect(wrapper.find(".render-coverage__suffix").text()).toBe(
+      `2 total annotations (${(289469).toLocaleString()} passing filters)`,
+    );
+  });
+
+  it("does not display Raster overview when drawAnnotations is false", () => {
+    mocks.stubs = new Map([["a1", {}]]);
+    mocks.visibilitySuppressed = true;
+    mocks.drawAnnotations = false;
+    mocks.viewportRenderedCount = 0;
+    mocks.viewportAnnotationCount = 0;
+    const wrapper = mountIndicator();
+    const label = wrapper.find(".render-coverage__label");
+    expect(label.text()).toBe("No annotations in view");
+    expect(wrapper.find(".render-coverage__fill").attributes("style")).toBe(
+      "width: 0.0%;",
+    );
+    expect(label.attributes("title")).toContain("only a subset is drawn");
+  });
+
+  it("does not display Raster overview when raster opacity is 0", () => {
+    mocks.stubs = new Map([["a1", {}]]);
+    mocks.visibilitySuppressed = true;
+    mocks.overviewOpacity = 0;
+    mocks.viewportRenderedCount = 0;
+    mocks.viewportAnnotationCount = 0;
+    const wrapper = mountIndicator();
+    const label = wrapper.find(".render-coverage__label");
+    expect(label.text()).toBe("No annotations in view");
+    expect(wrapper.find(".render-coverage__fill").attributes("style")).toBe(
+      "width: 0.0%;",
+    );
+    expect(label.attributes("title")).toContain("only a subset is drawn");
   });
 });

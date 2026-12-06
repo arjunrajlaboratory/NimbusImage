@@ -36,64 +36,116 @@ vi.mock("@/pipelines/computePipeline", () => ({
   NoOutput: Symbol("NoOutput"),
 }));
 
-vi.mock("@/utils/annotation", () => ({
-  pointDistance: vi.fn(),
-  getAnnotationStyleFromBaseStyle: vi.fn().mockReturnValue({
-    fillColor: "red",
-    fillOpacity: 0.5,
-    strokeColor: "red",
-    strokeWidth: 2,
-    radius: 5,
-  }),
-  unrollIndexFromImages: vi.fn().mockReturnValue(0),
-  geojsAnnotationFactory: vi.fn(),
-  tagFilterFunction: vi.fn().mockReturnValue(true),
-  ellipseToPolygonCoordinates: vi.fn((coords) => coords),
-  // Faithful copy of the real keep-decision (unit-tested in
-  // annotationStubUtils.test.ts). Importing the real module here pulls in its
-  // heavy transitive graph and OOMs this large test file, so mirror the small
-  // pure logic instead — stub ⇔ no `coordinates` field.
-  drawnFeatureUnchanged: (
-    layerExists: boolean,
-    layerData: any,
-    drawnColor: string | null,
-    drawnIsStub: boolean,
-    drawnGeometryKey: number,
-  ) =>
-    !!layerExists &&
-    !!layerData &&
-    layerData.color === drawnColor &&
-    !("coordinates" in layerData) === drawnIsStub &&
-    // Mirror geometryKeyForRender: hydrated keys off coordinates length, stub
-    // off centroid — enough fidelity for the viewer test's keep-decision.
-    (drawnGeometryKey === undefined ||
-      drawnGeometryKey === (layerData.coordinates?.length ?? -1)),
-  geometryKeyForRender: (data: any) =>
-    "coordinates" in data ? data.coordinates?.length ?? -1 : -1,
-  // Faithful copy of the real predicate (unit-tested in Task 1). Point stubs
-  // use the regular point style (false); polygon/line/rectangle stubs use the
-  // dot style (true).
-  drawnFeatureUsesDotStyle: vi.fn(
-    (isStub: boolean, shape: string) => isStub && shape !== "point",
-  ),
-  getStubStyleFromBaseStyle: vi.fn().mockReturnValue({
-    fillColor: "blue",
-    fillOpacity: 0.3,
-    strokeColor: "blue",
-    strokeWidth: 1,
-    radius: 5,
-  }),
-  // Faithful copy of the real retained-feature skip predicate (unit-tested in
-  // annotationStubUtils.test.ts). Retainable only with a stable (layer,
-  // annotation) identity and not a connection / special feature.
-  shouldRetainFeature: (options: any) =>
-    !!(
-      options.girderId &&
-      options.layerId &&
-      !options.isConnection &&
-      !options.specialAnnotation
+vi.mock("@/utils/annotation", () => {
+  // Faithful copy of the real style-diff helpers (unit-tested in
+  // annotationStubUtils.test.ts).
+  const styleValuesEqual = (a: unknown, b: unknown): boolean => {
+    if (a === b) return true;
+    if (
+      a === null ||
+      b === null ||
+      typeof a !== "object" ||
+      typeof b !== "object"
+    ) {
+      return false;
+    }
+    if (Array.isArray(a) || Array.isArray(b)) {
+      return (
+        Array.isArray(a) &&
+        Array.isArray(b) &&
+        a.length === b.length &&
+        a.every((v, i) => v === b[i])
+      );
+    }
+    const objA = a as Record<string, unknown>;
+    const objB = b as Record<string, unknown>;
+    return (
+      "r" in objA &&
+      "g" in objA &&
+      "b" in objA &&
+      "r" in objB &&
+      "g" in objB &&
+      "b" in objB &&
+      objA.r === objB.r &&
+      objA.g === objB.g &&
+      objA.b === objB.b &&
+      objA.a === objB.a
+    );
+  };
+
+  return {
+    pointDistance: vi.fn(),
+    getAnnotationStyleFromBaseStyle: vi.fn().mockReturnValue({
+      fillColor: "red",
+      fillOpacity: 0.5,
+      strokeColor: "red",
+      strokeWidth: 2,
+      radius: 5,
+    }),
+    unrollIndexFromImages: vi.fn().mockReturnValue(0),
+    geojsAnnotationFactory: vi.fn(),
+    tagFilterFunction: vi.fn().mockReturnValue(true),
+    ellipseToPolygonCoordinates: vi.fn((coords) => coords),
+    // Faithful copy of the real keep-decision (unit-tested in
+    // annotationStubUtils.test.ts). Importing the real module here pulls in its
+    // heavy transitive graph and OOMs this large test file, so mirror the small
+    // pure logic instead — stub ⇔ no `coordinates` field.
+    drawnFeatureUnchanged: (
+      layerExists: boolean,
+      layerData: any,
+      drawnColor: string | null,
+      drawnIsStub: boolean,
+      drawnGeometryKey: number,
+    ) =>
+      !!layerExists &&
+      !!layerData &&
+      layerData.color === drawnColor &&
+      !("coordinates" in layerData) === drawnIsStub &&
+      // Mirror geometryKeyForRender: hydrated keys off coordinates length, stub
+      // off centroid — enough fidelity for the viewer test's keep-decision.
+      (drawnGeometryKey === undefined ||
+        drawnGeometryKey === (layerData.coordinates?.length ?? -1)),
+    geometryKeyForRender: (data: any) =>
+      "coordinates" in data ? data.coordinates?.length ?? -1 : -1,
+    // Faithful copy of the real predicate (unit-tested in Task 1). Point stubs
+    // use the regular point style (false); polygon/line/rectangle stubs use the
+    // dot style (true).
+    drawnFeatureUsesDotStyle: vi.fn(
+      (isStub: boolean, shape: string) => isStub && shape !== "point",
     ),
-}));
+    getStubStyleFromBaseStyle: vi.fn().mockReturnValue({
+      fillColor: "blue",
+      fillOpacity: 0.3,
+      strokeColor: "blue",
+      strokeWidth: 1,
+      radius: 5,
+    }),
+    // Faithful copy of the real retained-feature skip predicate (unit-tested in
+    // annotationStubUtils.test.ts). Retainable only with a stable (layer,
+    // annotation) identity and not a connection / special feature.
+    shouldRetainFeature: (options: any) =>
+      !!(
+        options.girderId &&
+        options.layerId &&
+        !options.isConnection &&
+        !options.specialAnnotation
+      ),
+    styleValuesEqual,
+    styleMatches: (
+      currentStyle: object | undefined | null,
+      nextStyle: object,
+    ) => {
+      if (!currentStyle) return false;
+      const current = currentStyle as Record<string, unknown>;
+      const next = nextStyle as Record<string, unknown>;
+      for (const key in next) {
+        if (!Object.prototype.hasOwnProperty.call(next, key)) continue;
+        if (!styleValuesEqual(current[key], next[key])) return false;
+      }
+      return true;
+    },
+  };
+});
 
 // Real geometry throughout — only `unrollLayoutFor` is wrapped, so a test can
 // count how many layouts a draw builds. It must be ONE per draw: building one
@@ -373,6 +425,8 @@ vi.mock("@/store/annotation", () => {
     hoveredAnnotationId: null as string | null,
     pendingAnnotation: null as any,
     stubOnlyMode: false,
+    mutationCounter: 0,
+    contentRevision: 0,
     overviewConfig: {
       enabled: false,
       mode: "shapes",
@@ -437,6 +491,7 @@ vi.mock("@/store/filters", () => {
   return {
     default: reactive({
       filteredAnnotations: [] as any[],
+      hasActiveAnnotationFilters: false,
       roiFilters: [] as any[],
       emptyROIFilter: null as any,
       validateNewROIFilter: vi.fn(),
@@ -668,6 +723,8 @@ describe("AnnotationViewer", () => {
     mockedAnnotationStore.pendingAnnotation = null;
     mockedAnnotationStore.annotationIdToIdx = {};
     mockedAnnotationStore.stubOnlyMode = false;
+    mockedAnnotationStore.mutationCounter = 0;
+    mockedAnnotationStore.contentRevision = 0;
     mockedAnnotationStore.overviewConfig = {
       enabled: false,
       mode: "shapes",
@@ -701,6 +758,7 @@ describe("AnnotationViewer", () => {
     mockedPropertiesStore.propertyValues = {};
 
     mockedFilterStore.filteredAnnotations = [];
+    mockedFilterStore.hasActiveAnnotationFilters = false;
     mockedFilterStore.roiFilters = [];
     mockedFilterStore.emptyROIFilter = null;
     delete (mockedFilterStore as any).activeConstraintCount;
@@ -1357,6 +1415,236 @@ describe("AnnotationViewer", () => {
         const result = (wrapper.vm as any).layerAnnotations;
         expect(result.get("l1")?.has("a1")).toBe(true);
       });
+
+      describe("stub-only mode fast path", () => {
+        function makeStub(overrides: Record<string, any> = {}): any {
+          return {
+            id: "s1",
+            centroid: { x: 10, y: 20 },
+            location: { XY: 0, Z: 0, Time: 0 },
+            shape: "polygon",
+            channel: 0,
+            tags: [],
+            color: null,
+            estimatedRadius: 5,
+            ...overrides,
+          };
+        }
+
+        it("resolves visibleAnnotationIds directly from stubs/hydrated without reading annotationsForIteration", () => {
+          const l1 = makeLayer({ id: "l1", channel: 0, visible: true });
+          const l2 = makeLayer({ id: "l2", channel: 1, visible: true });
+          const lHidden = makeLayer({
+            id: "l-hidden",
+            channel: 0,
+            visible: false,
+          });
+          mockedStore.layers = [l1, l2, lHidden];
+          mockedStore.showAnnotationsFromHiddenLayers = false;
+          (mockedStore.layerSliceIndexes as any).mockReturnValue({
+            xyIndex: 0,
+            zIndex: 0,
+            tIndex: 0,
+          });
+
+          const s1 = makeStub({ id: "s1", channel: 0 });
+          const s2 = makeStub({ id: "s2", channel: 1 });
+          const sOffSlice = makeStub({
+            id: "s-off",
+            channel: 0,
+            location: { XY: 0, Z: 2, Time: 0 },
+          });
+          const sInvisible = makeStub({ id: "s-invis", channel: 0 });
+          const h2 = makeAnnotation({ id: "s2", channel: 1 });
+
+          mockedAnnotationStore.stubOnlyMode = true;
+          mockedAnnotationStore.annotationStubs = new Map([
+            [s1.id, s1],
+            [s2.id, s2],
+            [sOffSlice.id, sOffSlice],
+            [sInvisible.id, sInvisible],
+          ]) as any;
+          mockedAnnotationStore.hydratedAnnotations = new Map([[h2.id, h2]]);
+          mockedAnnotationStore.visibleAnnotationIds = new Set([
+            "s1",
+            "s2",
+            "s-off",
+            "missing-id",
+          ]);
+          // Intentionally leave mockedAnnotationStore.annotations empty: if
+          // layerAnnotations fell back to displayableAnnotationsByChannel, it
+          // would see zero annotations.
+          mockedAnnotationStore.annotations = [];
+
+          wrapper = mountComponent({ lowestLayer: 0, layerCount: 3 });
+          const result = (wrapper.vm as any).layerAnnotations;
+          expect([...result.get("l1")!.keys()]).toEqual(["s1"]);
+          expect(result.get("l1")!.get("s1")).toStrictEqual(s1);
+          expect([...result.get("l2")!.keys()]).toEqual(["s2"]);
+          // Prefers hydrated annotation over raw stub.
+          expect(result.get("l2")!.get("s2")).toStrictEqual(h2);
+          // Hidden layer stays empty when showAnnotationsFromHiddenLayers is false.
+          expect(result.get("l-hidden")!.size).toBe(0);
+        });
+
+        it("routes by stub.channel and stub.location while storing hydrated renderData", () => {
+          const l0 = makeLayer({ id: "l0", channel: 0, visible: true });
+          const l1 = makeLayer({ id: "l1", channel: 1, visible: true });
+          mockedStore.layers = [l0, l1];
+          (mockedStore.layerSliceIndexes as any).mockReturnValue({
+            xyIndex: 0,
+            zIndex: 0,
+            tIndex: 0,
+          });
+
+          const stub = makeStub({
+            id: "s-route",
+            channel: 0,
+            location: { XY: 0, Z: 0, Time: 0 },
+          });
+          // Hydrated payload carries a different channel/location than the stub.
+          const hydrated = makeAnnotation({
+            id: "s-route",
+            channel: 1,
+            location: { XY: 0, Z: 9, Time: 0 },
+          });
+
+          mockedAnnotationStore.stubOnlyMode = true;
+          mockedAnnotationStore.annotationStubs = new Map([
+            [stub.id, stub],
+          ]) as any;
+          mockedAnnotationStore.hydratedAnnotations = new Map([
+            [hydrated.id, hydrated],
+          ]);
+          mockedAnnotationStore.visibleAnnotationIds = new Set([stub.id]);
+
+          wrapper = mountComponent({ lowestLayer: 0, layerCount: 2 });
+          const result = (wrapper.vm as any).layerAnnotations;
+          expect([...result.get("l0")!.keys()]).toEqual(["s-route"]);
+          expect(result.get("l0")!.get("s-route")).toStrictEqual(hydrated);
+          expect(result.get("l1")!.size).toBe(0);
+        });
+
+        it("includes hidden layers, max-merge, and multiple layers on the same channel in stub-only mode", () => {
+          const l1 = makeLayer({ id: "l1", channel: 0, visible: false });
+          const l2 = makeLayer({
+            id: "l2",
+            channel: 0,
+            visible: true,
+            z: { type: "max-merge", value: 0 },
+          });
+          mockedStore.layers = [l1, l2];
+          mockedStore.showAnnotationsFromHiddenLayers = true;
+          (mockedStore.layerSliceIndexes as any).mockReturnValue({
+            xyIndex: 0,
+            zIndex: 0,
+            tIndex: 0,
+          });
+
+          const sZ0 = makeStub({
+            id: "z0",
+            channel: 0,
+            location: { XY: 0, Z: 0, Time: 0 },
+          });
+          const sZ5 = makeStub({
+            id: "z5",
+            channel: 0,
+            location: { XY: 0, Z: 5, Time: 0 },
+          });
+          mockedAnnotationStore.stubOnlyMode = true;
+          mockedAnnotationStore.annotationStubs = new Map([
+            ["z0", sZ0],
+            ["z5", sZ5],
+          ]) as any;
+          mockedAnnotationStore.visibleAnnotationIds = new Set(["z0", "z5"]);
+
+          wrapper = mountComponent({ lowestLayer: 0, layerCount: 2 });
+          const result = (wrapper.vm as any).layerAnnotations;
+          expect([...result.get("l1")!.keys()]).toEqual(["z0"]);
+          expect([...result.get("l2")!.keys()]).toEqual(["z0", "z5"]);
+        });
+
+        it("respects active client filters and zero-match filters in stub-only mode even when visibleAnnotationIds is broader", async () => {
+          const l1 = makeLayer({ id: "l1", channel: 0, visible: true });
+          mockedStore.layers = [l1];
+          mockedStore.filteredDraw = true;
+          (mockedStore.layerSliceIndexes as any).mockReturnValue({
+            xyIndex: 0,
+            zIndex: 0,
+            tIndex: 0,
+          });
+
+          const s1 = makeStub({ id: "s1", channel: 0 });
+          const s2 = makeStub({ id: "s2", channel: 0 });
+          mockedAnnotationStore.stubOnlyMode = true;
+          mockedAnnotationStore.annotationStubs = new Map([
+            ["s1", s1],
+            ["s2", s2],
+          ]) as any;
+          mockedAnnotationStore.visibleAnnotationIds = new Set(["s1", "s2"]);
+          mockedFilterStore.hasActiveAnnotationFilters = true;
+          mockedFilterStore.filteredAnnotations = [s1];
+
+          wrapper = mountComponent({ lowestLayer: 0, layerCount: 1 });
+          expect([
+            ...(wrapper.vm as any).layerAnnotations.get("l1")!.keys(),
+          ]).toEqual(["s1"]);
+
+          // Active filter matching 0 objects hides everything immediately.
+          mockedFilterStore.filteredAnnotations = [];
+          await wrapper.vm.$nextTick();
+          expect((wrapper.vm as any).layerAnnotations.get("l1")!.size).toBe(0);
+
+          // Turning off active filters reveals all visible stubs again.
+          mockedFilterStore.hasActiveAnnotationFilters = false;
+          await wrapper.vm.$nextTick();
+          expect([
+            ...(wrapper.vm as any).layerAnnotations.get("l1")!.keys(),
+          ]).toEqual(["s1", "s2"]);
+        });
+
+        it("respects drawAnnotations=false and trackFilterHidesObjects in stub-only mode", async () => {
+          const l1 = makeLayer({ id: "l1", channel: 0, visible: true });
+          mockedStore.layers = [l1];
+          (mockedStore.layerSliceIndexes as any).mockReturnValue({
+            xyIndex: 0,
+            zIndex: 0,
+            tIndex: 0,
+          });
+
+          const s1 = makeStub({ id: "a1", channel: 0 });
+          const s2 = makeStub({ id: "a2", channel: 0 });
+          const solo = makeStub({ id: "solo", channel: 0 });
+          mockedAnnotationStore.stubOnlyMode = true;
+          mockedAnnotationStore.annotationStubs = new Map([
+            ["a1", s1],
+            ["a2", s2],
+            ["solo", solo],
+          ]) as any;
+          mockedAnnotationStore.visibleAnnotationIds = new Set([
+            "a1",
+            "a2",
+            "solo",
+          ]);
+          mockedAnnotationStore.annotationConnections = [
+            makeConnection({ id: "c1", parentId: "a1", childId: "a2" }),
+          ];
+          connectionListStore.setTrackFilters({
+            ...createEmptyTrackFilters(),
+            connectionCount: { min: 2, max: null },
+          });
+          connectionListStore.setHideFilteredTrackObjects(true);
+
+          wrapper = mountComponent({ lowestLayer: 0, layerCount: 1 });
+          expect([
+            ...(wrapper.vm as any).layerAnnotations.get("l1")!.keys(),
+          ]).toEqual(["solo"]);
+
+          mockedStore.drawAnnotations = false;
+          await wrapper.vm.$nextTick();
+          expect((wrapper.vm as any).layerAnnotations.get("l1")!.size).toBe(0);
+        });
+      });
     });
 
     // --- validLayers ---
@@ -1624,6 +1912,169 @@ describe("AnnotationViewer", () => {
         expect(calls[calls.length - 1][0].filteredIds).toEqual(
           new Set(["solo"]),
         );
+      });
+
+      // Three-state filteredIds contract: undefined when no filter is active
+      // (avoids allocating a 700K id array on every pan/zoom/frame change),
+      // [] when an active filter matches 0 objects, and [ids...] when it
+      // matches a subset.
+      it("obeys the three-state filteredIds contract in updateVisibility", async () => {
+        setupTwoDisplayedAnnotations();
+        mockedStore.filteredDraw = true;
+        mockedFilterStore.hasActiveAnnotationFilters = false;
+        mockedFilterStore.filteredAnnotations = [];
+
+        wrapper = mountComponent({ lowestLayer: 0, layerCount: 1 });
+        (mockedAnnotationStore.updateVisibilityAndHydration as any).mockClear();
+
+        // No active filter (even with filteredDraw=true) => omit filteredIds.
+        mockedStore.z = 1;
+        await wrapper.vm.$nextTick();
+        let calls = (mockedAnnotationStore.updateVisibilityAndHydration as any)
+          .mock.calls;
+        expect(calls.length).toBeGreaterThan(0);
+        expect(calls[calls.length - 1][0]).not.toHaveProperty("filteredIds");
+
+        // Active filter matching 0 objects => pass empty Set (NOT undefined).
+        (mockedAnnotationStore.updateVisibilityAndHydration as any).mockClear();
+        mockedFilterStore.hasActiveAnnotationFilters = true;
+        mockedFilterStore.filteredAnnotations = [];
+        await wrapper.vm.$nextTick();
+        calls = (mockedAnnotationStore.updateVisibilityAndHydration as any).mock
+          .calls;
+        expect(calls.length).toBeGreaterThan(0);
+        expect(calls[calls.length - 1][0].filteredIds).toEqual(new Set());
+
+        // Active filter matching a subset => pass those ids.
+        (mockedAnnotationStore.updateVisibilityAndHydration as any).mockClear();
+        mockedFilterStore.filteredAnnotations = [makeAnnotation({ id: "a1" })];
+        await wrapper.vm.$nextTick();
+        calls = (mockedAnnotationStore.updateVisibilityAndHydration as any).mock
+          .calls;
+        expect(calls.length).toBeGreaterThan(0);
+        expect(calls[calls.length - 1][0].filteredIds).toEqual(new Set(["a1"]));
+
+        // Turning filteredDraw off omits filteredIds again immediately.
+        (mockedAnnotationStore.updateVisibilityAndHydration as any).mockClear();
+        mockedStore.filteredDraw = false;
+        await wrapper.vm.$nextTick();
+        calls = (mockedAnnotationStore.updateVisibilityAndHydration as any).mock
+          .calls;
+        expect(calls.length).toBeGreaterThan(0);
+        expect(calls[calls.length - 1][0]).not.toHaveProperty("filteredIds");
+      });
+
+      it("does not evaluate filteredAnnotations on stub updates when unfiltered and tooltips are off, while still triggering updateVisibility", async () => {
+        mockedStore.layers = [makeLayer({ id: "l1", channel: 0 })];
+        mockedStore.filteredDraw = true;
+        mockedStore.showTooltips = false;
+        mockedAnnotationStore.stubOnlyMode = true;
+        mockedAnnotationStore.annotationStubs = new Map() as any;
+        mockedFilterStore.hasActiveAnnotationFilters = false;
+
+        let filteredReads = 0;
+        const originalDescriptor = Object.getOwnPropertyDescriptor(
+          mockedFilterStore,
+          "filteredAnnotations",
+        );
+        Object.defineProperty(mockedFilterStore, "filteredAnnotations", {
+          configurable: true,
+          get() {
+            filteredReads++;
+            return [];
+          },
+        });
+        try {
+          wrapper = mountComponent({ lowestLayer: 0, layerCount: 1 });
+          await wrapper.vm.$nextTick();
+          expect(filteredReads).toBe(0);
+
+          (
+            mockedAnnotationStore.updateVisibilityAndHydration as any
+          ).mockClear();
+          mockedAnnotationStore.annotationStubs = new Map([
+            [
+              "s1",
+              {
+                id: "s1",
+                centroid: { x: 10, y: 20 },
+                location: { XY: 0, Z: 0, Time: 0 },
+                shape: "polygon",
+                channel: 0,
+                tags: [],
+                color: null,
+                estimatedRadius: 5,
+              },
+            ],
+          ]) as any;
+          await wrapper.vm.$nextTick();
+
+          expect(filteredReads).toBe(0);
+          const calls = (
+            mockedAnnotationStore.updateVisibilityAndHydration as any
+          ).mock.calls;
+          expect(calls.length).toBeGreaterThan(0);
+          expect(calls[calls.length - 1][0]).not.toHaveProperty("filteredIds");
+        } finally {
+          if (originalDescriptor) {
+            Object.defineProperty(
+              mockedFilterStore,
+              "filteredAnnotations",
+              originalDescriptor,
+            );
+          } else {
+            Object.defineProperty(mockedFilterStore, "filteredAnnotations", {
+              configurable: true,
+              writable: true,
+              value: [],
+            });
+          }
+        }
+      });
+
+      it("returns early from drawNewConnections without reading centroids when there are no connections", () => {
+        const layer = makeLayer({ id: "l1", channel: 0, visible: true });
+        mockedStore.layers = [layer];
+        mockedAnnotationStore.annotationConnections = [];
+        let centroidGetterRead = false;
+        const originalDescriptor = Object.getOwnPropertyDescriptor(
+          mockedAnnotationStore,
+          "annotationCentroids",
+        );
+        Object.defineProperty(mockedAnnotationStore, "annotationCentroids", {
+          configurable: true,
+          get() {
+            centroidGetterRead = true;
+            return {};
+          },
+        });
+        try {
+          wrapper = mountComponent({ lowestLayer: 0, layerCount: 1 });
+          const aLayer = (wrapper.vm as any).annotationLayer;
+          aLayer.addAnnotation.mockClear();
+          centroidGetterRead = false;
+          (wrapper.vm as any).drawNewConnections(new Map());
+          expect(centroidGetterRead).toBe(false);
+          expect(aLayer.addAnnotation).not.toHaveBeenCalled();
+        } finally {
+          if (originalDescriptor) {
+            Object.defineProperty(
+              mockedAnnotationStore,
+              "annotationCentroids",
+              originalDescriptor,
+            );
+          } else {
+            Object.defineProperty(
+              mockedAnnotationStore,
+              "annotationCentroids",
+              {
+                configurable: true,
+                writable: true,
+                value: {},
+              },
+            );
+          }
+        }
       });
 
       it("styles a selected connection at construction, not only on restyle", () => {
@@ -2446,6 +2897,42 @@ describe("AnnotationViewer", () => {
 
         // Should update the style since isHovered changed
         expect(geoAnn.options).toHaveBeenCalledWith("isHovered", true);
+      });
+
+      it("skips options writes when hover masks a selection change and rendered style is unchanged", () => {
+        const hoverStyle = {
+          fillColor: "red",
+          fillOpacity: 0.5,
+          strokeColor: "red",
+          strokeWidth: 2,
+          radius: 5,
+        };
+        const geoAnn = mockGeoJSAnnotation("point");
+        geoAnn.options({
+          girderId: "a1",
+          layerId: "l1",
+          isHovered: true,
+          isSelected: false,
+          style: { ...hoverStyle },
+          customColor: null,
+          isStub: false,
+          annotationShape: "point",
+        });
+
+        mockedAnnotationStore.hoveredAnnotationId = "a1";
+        (mockedAnnotationStore.isAnnotationSelected as any).mockReturnValue(
+          true,
+        );
+        wrapper = mountComponent();
+        geoAnn.options.mockClear();
+
+        const drawnMap = new Map([["a1", [geoAnn]]]);
+        (wrapper.vm as any).drawNewAnnotations(drawnMap);
+
+        const writes = geoAnn.options.mock.calls.filter(
+          (call: any[]) => call.length > 1,
+        );
+        expect(writes).toHaveLength(0);
       });
     });
 
@@ -4523,6 +5010,73 @@ describe("AnnotationViewer", () => {
         expect(mountWithOneAnnotation(100, 2)).toEqual({ x: 10, y: 20 });
       });
 
+      it("returns annotationCentroids directly in O(1) without copying when not unrolling", () => {
+        const centroids = { a1: { x: 10, y: 20 } };
+        mockedStore.dataset = {
+          ...mockedStore.dataset,
+          anyImage: () => ({ sizeX: 100, sizeY: 100 }),
+          images: () => [],
+        } as any;
+        mockedAnnotationStore.annotations = [];
+        mockedAnnotationStore.annotationCentroids = centroids;
+
+        wrapper = mountComponent({ unrollW: 2 });
+        expect((wrapper.vm as any).unrolledCentroidCoordinates).toStrictEqual(
+          centroids,
+        );
+        // Same reference as the store's reactive proxy (no per-annotation copy).
+        expect((wrapper.vm as any).unrolledCentroidCoordinates).toBe(
+          mockedAnnotationStore.annotationCentroids,
+        );
+      });
+
+      it("returns empty object when dataset has no sized image", () => {
+        mockedStore.dataset = {
+          ...mockedStore.dataset,
+          anyImage: () => null,
+          images: () => [],
+        } as any;
+        mockedAnnotationStore.annotationCentroids = { a1: { x: 10, y: 20 } };
+
+        wrapper = mountComponent({ unrollW: 2 });
+        expect((wrapper.vm as any).unrolledCentroidCoordinates).toEqual({});
+      });
+
+      it("offsets stubs from annotationStubs when unrolling in stubOnlyMode", () => {
+        mockedStore.unroll = true;
+        (unrollIndexFromImages as any).mockReturnValue(1);
+        mockedStore.dataset = {
+          ...mockedStore.dataset,
+          anyImage: () => ({ sizeX: 100, sizeY: 100 }),
+          images: () => [],
+        } as any;
+        mockedAnnotationStore.stubOnlyMode = true;
+        mockedAnnotationStore.annotations = [];
+        mockedAnnotationStore.annotationStubs = new Map([
+          [
+            "s1",
+            {
+              id: "s1",
+              centroid: { x: 10, y: 20 },
+              location: { XY: 0, Z: 0, Time: 1 },
+              shape: "polygon",
+              channel: 0,
+              tags: [],
+              color: null,
+              estimatedRadius: 5,
+            },
+          ],
+        ]) as any;
+        mockedAnnotationStore.annotationCentroids = { s1: { x: 10, y: 20 } };
+
+        wrapper = mountComponent({ unrollW: 2 });
+        expect((wrapper.vm as any).unrolledCentroidCoordinates.s1).toEqual({
+          x: 110,
+          y: 20,
+          z: undefined,
+        });
+      });
+
       it("offsets a centroid by its frame's grid cell", () => {
         mockedStore.unroll = true;
         // cell 1 in a 2-wide grid ⇒ column 1, row 0
@@ -5279,6 +5833,12 @@ describe("AnnotationViewer", () => {
               (mockedAnnotationStore.mutationCounter ?? 0) + 1),
         ],
         [
+          "contentRevision",
+          () =>
+            (mockedAnnotationStore.contentRevision =
+              (mockedAnnotationStore.contentRevision ?? 0) + 1),
+        ],
+        [
           "connection selection",
           () => connectionListStore.setSelectedConnectionIds(["c1"]),
         ],
@@ -5338,6 +5898,27 @@ describe("AnnotationViewer", () => {
         (wrapper.vm as any).drawTimelapseConnectionsAndCentroids();
 
         expect((wrapper.vm as any).timelapseRebuildCount).toBe(afterFirst + 1);
+      });
+
+      it("rebuilds timelapse features when annotationCentroids is mutated in place with contentRevision++", () => {
+        setupTwoTimepointTrack();
+        mockedStore.time = 0;
+        wrapper = mountComponent({ lowestLayer: 0, layerCount: 1 });
+        (wrapper.vm as any).drawTimelapseConnectionsAndCentroids();
+        const afterFirst = (wrapper.vm as any).timelapseRebuildCount;
+
+        // Mutate the centroid entry in place (same annotationCentroids object
+        // identity, unchanged mutationCounter) and bump contentRevision,
+        // matching setAnnotationsAtIndices / rollback / server readback.
+        mockedAnnotationStore.annotationCentroids.a1 = { x: 99, y: 88 };
+        mockedAnnotationStore.contentRevision += 1;
+        (wrapper.vm as any).drawTimelapseConnectionsAndCentroids();
+
+        expect((wrapper.vm as any).timelapseRebuildCount).toBe(afterFirst + 1);
+        const segment = (wrapper.vm as any).timelapseLayer
+          .annotations()
+          .find((f: any) => f.options().isConnection);
+        expect(segment?.options().tlGeom).toEqual([30, 40, 99, 88]);
       });
 
       // --- hover highlighting on the timelapse layer ---
@@ -7537,12 +8118,296 @@ describe("AnnotationViewer", () => {
     describe("onRestyleNeeded", () => {
       it("calls restyleAnnotations", () => {
         wrapper = mountComponent();
+        const aLayer = (wrapper.vm as any).annotationLayer;
+        const feature = mockGeoJSAnnotation("point");
+        feature.options({
+          girderId: "a1",
+          layerId: "l1",
+          style: { fillColor: "stale" },
+          customColor: null,
+          isStub: false,
+          annotationShape: "point",
+        });
+        aLayer.addAnnotation(feature);
         // In Vue 3 <script setup>, can't spy on closure functions.
         // Verify restyleAnnotations runs by checking annotationLayer.draw was called.
-        const drawSpy = (wrapper.vm as any).annotationLayer.draw;
+        const drawSpy = aLayer.draw;
         drawSpy.mockClear();
         (wrapper.vm as any).onRestyleNeeded();
         expect(drawSpy).toHaveBeenCalled();
+      });
+    });
+
+    describe("restyleAnnotations diffing", () => {
+      it("skips options('style', ...) and draw() when all features already match their style (including RGB objects)", () => {
+        const layer = makeLayer({ id: "l1", channel: 0, color: "#ff0000" });
+        mockedStore.layers = [layer];
+        (getAnnotationStyleFromBaseStyle as any).mockImplementation(
+          (
+            _base: any,
+            color: string,
+            isHovered: boolean,
+            isSelected: boolean,
+          ) => ({
+            stroke: true,
+            strokeColor: isHovered
+              ? { r: 1, g: 0.9, b: 0.9 }
+              : { r: 0.75, g: 0, b: 0 },
+            strokeWidth: isHovered ? 5 : isSelected ? 6 : 4,
+            fillColor: color ?? "white",
+            fillOpacity: isHovered ? 0 : 0.5,
+          }),
+        );
+
+        wrapper = mountComponent({ lowestLayer: 0, layerCount: 1 });
+        const aLayer = (wrapper.vm as any).annotationLayer;
+        aLayer.removeAllAnnotations();
+
+        const f1 = mockGeoJSAnnotation("polygon");
+        f1.options({
+          girderId: "a1",
+          layerId: "l1",
+          customColor: null,
+          isStub: false,
+          annotationShape: "polygon",
+          isHovered: false,
+          isSelected: false,
+          // Fresh RGB object reference with equal field values
+          style: {
+            stroke: true,
+            strokeColor: { r: 0.75, g: 0, b: 0 },
+            strokeWidth: 4,
+            fillColor: "#ff0000",
+            fillOpacity: 0.5,
+          },
+        });
+        aLayer.addAnnotation(f1);
+
+        f1.options.mockClear();
+        aLayer.draw.mockClear();
+
+        (wrapper.vm as any).restyleAnnotations();
+
+        // Read calls (0 args) happen, but zero write calls for "style"
+        const styleWrites = f1.options.mock.calls.filter(
+          (call: any[]) => call[0] === "style" && call.length > 1,
+        );
+        expect(styleWrites).toHaveLength(0);
+        expect(aLayer.draw).not.toHaveBeenCalled();
+      });
+
+      it("only restyles affected features on hover/selection and keeps isHovered/isSelected in sync", () => {
+        const layer = makeLayer({ id: "l1", channel: 0, color: "#ff0000" });
+        mockedStore.layers = [layer];
+        (getAnnotationStyleFromBaseStyle as any).mockImplementation(
+          (
+            _base: any,
+            color: string,
+            isHovered: boolean,
+            isSelected: boolean,
+          ) => ({
+            stroke: true,
+            strokeColor: isHovered
+              ? { r: 1, g: 0.9, b: 0.9 }
+              : { r: 0.75, g: 0, b: 0 },
+            strokeWidth: isHovered ? 5 : isSelected ? 6 : 4,
+            fillColor: color ?? "white",
+            fillOpacity: isHovered ? 0 : 0.5,
+          }),
+        );
+
+        wrapper = mountComponent({ lowestLayer: 0, layerCount: 1 });
+        const aLayer = (wrapper.vm as any).annotationLayer;
+        aLayer.removeAllAnnotations();
+
+        const baseFeatureStyle = () => ({
+          stroke: true,
+          strokeColor: { r: 0.75, g: 0, b: 0 },
+          strokeWidth: 4,
+          fillColor: "#ff0000",
+          fillOpacity: 0.5,
+        });
+
+        const f1 = mockGeoJSAnnotation("polygon");
+        f1.options({
+          girderId: "a1",
+          layerId: "l1",
+          customColor: null,
+          isStub: false,
+          annotationShape: "polygon",
+          isHovered: false,
+          isSelected: false,
+          style: baseFeatureStyle(),
+        });
+        const f2 = mockGeoJSAnnotation("polygon");
+        f2.options({
+          girderId: "a2",
+          layerId: "l1",
+          customColor: null,
+          isStub: false,
+          annotationShape: "polygon",
+          isHovered: false,
+          isSelected: false,
+          style: baseFeatureStyle(),
+        });
+        aLayer.addAnnotation(f1);
+        aLayer.addAnnotation(f2);
+
+        // Hover a1 only
+        mockedAnnotationStore.hoveredAnnotationId = "a1";
+        f1.options.mockClear();
+        f2.options.mockClear();
+        aLayer.draw.mockClear();
+
+        (wrapper.vm as any).restyleAnnotations();
+
+        expect(
+          f1.options.mock.calls.filter(
+            (c: any[]) => c[0] === "style" && c.length > 1,
+          ),
+        ).toHaveLength(1);
+        expect(f1.options("isHovered")).toBe(true);
+        expect(
+          f2.options.mock.calls.filter(
+            (c: any[]) => c[0] === "style" && c.length > 1,
+          ),
+        ).toHaveLength(0);
+        expect(aLayer.draw).toHaveBeenCalledTimes(1);
+      });
+
+      it("repaints affected features when opacity or layer color changes", () => {
+        const layer1 = makeLayer({ id: "l1", channel: 0, color: "#00ff00" });
+        const layer2 = makeLayer({ id: "l2", channel: 1, color: "#0000ff" });
+        mockedStore.layers = [layer1, layer2];
+        mockedStore.annotationOpacity = 0.8;
+        (getAnnotationStyleFromBaseStyle as any).mockImplementation(
+          (base: any, color: string) => ({
+            stroke: true,
+            strokeColor: color,
+            strokeWidth: 4,
+            fillColor: color,
+            fillOpacity: base.fillOpacity,
+          }),
+        );
+
+        wrapper = mountComponent({ lowestLayer: 0, layerCount: 2 });
+        const aLayer = (wrapper.vm as any).annotationLayer;
+        aLayer.removeAllAnnotations();
+
+        // f1 still has old layer1 color (#ff0000) and old opacity (0.5)
+        const f1 = mockGeoJSAnnotation("polygon");
+        f1.options({
+          girderId: "a1",
+          layerId: "l1",
+          customColor: null,
+          isStub: false,
+          annotationShape: "polygon",
+          isHovered: false,
+          isSelected: false,
+          style: {
+            stroke: true,
+            strokeColor: "#ff0000",
+            strokeWidth: 4,
+            fillColor: "#ff0000",
+            fillOpacity: 0.5,
+          },
+        });
+        // f2 already matches layer2 color and current opacity
+        const f2 = mockGeoJSAnnotation("polygon");
+        f2.options({
+          girderId: "a2",
+          layerId: "l2",
+          customColor: null,
+          isStub: false,
+          annotationShape: "polygon",
+          isHovered: false,
+          isSelected: false,
+          style: {
+            stroke: true,
+            strokeColor: "#0000ff",
+            strokeWidth: 4,
+            fillColor: "#0000ff",
+            fillOpacity: 0.8,
+          },
+        });
+        aLayer.addAnnotation(f1);
+        aLayer.addAnnotation(f2);
+
+        f1.options.mockClear();
+        f2.options.mockClear();
+        aLayer.draw.mockClear();
+
+        (wrapper.vm as any).restyleAnnotations();
+
+        expect(
+          f1.options.mock.calls.filter(
+            (c: any[]) => c[0] === "style" && c.length > 1,
+          ),
+        ).toHaveLength(1);
+        expect(f1.options("style").fillColor).toBe("#00ff00");
+        expect(f1.options("style").fillOpacity).toBe(0.8);
+        expect(
+          f2.options.mock.calls.filter(
+            (c: any[]) => c[0] === "style" && c.length > 1,
+          ),
+        ).toHaveLength(0);
+        expect(aLayer.draw).toHaveBeenCalledTimes(1);
+      });
+
+      it("skips draw() on an empty layer and only restyles changed connections", () => {
+        wrapper = mountComponent({ lowestLayer: 0, layerCount: 1 });
+        const aLayer = (wrapper.vm as any).annotationLayer;
+        aLayer.removeAllAnnotations();
+        aLayer.draw.mockClear();
+
+        (wrapper.vm as any).restyleAnnotations();
+        expect(aLayer.draw).not.toHaveBeenCalled();
+
+        // Add two connections: c1 already styled unhovered/unselected, c2 becomes hovered
+        const c1 = mockGeoJSAnnotation("line");
+        c1.options({
+          girderId: "c1",
+          isConnection: true,
+          style: {
+            stroke: true,
+            strokeColor: "#0000ff",
+            strokeWidth: 3,
+            strokeOpacity: 1,
+          },
+        });
+        const c2 = mockGeoJSAnnotation("line");
+        c2.options({
+          girderId: "c2",
+          isConnection: true,
+          style: {
+            stroke: true,
+            strokeColor: "#0000ff",
+            strokeWidth: 3,
+            strokeOpacity: 1,
+          },
+        });
+        aLayer.addAnnotation(c1);
+        aLayer.addAnnotation(c2);
+
+        connectionListStore.setHoveredConnectionId("c2");
+        c1.options.mockClear();
+        c2.options.mockClear();
+        aLayer.draw.mockClear();
+
+        (wrapper.vm as any).restyleAnnotations();
+        connectionListStore.setHoveredConnectionId(null);
+
+        expect(
+          c1.options.mock.calls.filter(
+            (c: any[]) => c[0] === "style" && c.length > 1,
+          ),
+        ).toHaveLength(0);
+        expect(
+          c2.options.mock.calls.filter(
+            (c: any[]) => c[0] === "style" && c.length > 1,
+          ),
+        ).toHaveLength(1);
+        expect(aLayer.draw).toHaveBeenCalledTimes(1);
       });
     });
 
@@ -8282,6 +9147,7 @@ describe("AnnotationViewer", () => {
 
       it("memoizes filteredIds as a ReadonlySet and reuses its identity across pans", async () => {
         mockedStore.filteredDraw = true;
+        mockedFilterStore.hasActiveAnnotationFilters = true;
         mockedFilterStore.filteredAnnotations = [
           makeAnnotation({ id: "f1" }),
           makeAnnotation({ id: "f2" }),
@@ -8322,9 +9188,9 @@ describe("AnnotationViewer", () => {
         expect(secondFilteredIds).toBe(firstFilteredIds);
       });
 
-      it("omits filteredIds when filteredDraw is true but activeConstraintCount is 0", async () => {
+      it("omits filteredIds when filteredDraw is true but no annotation filters are active", async () => {
         mockedStore.filteredDraw = true;
-        (mockedFilterStore as any).activeConstraintCount = 0;
+        mockedFilterStore.hasActiveAnnotationFilters = false;
         mockedFilterStore.filteredAnnotations = [
           makeAnnotation({ id: "f1" }),
           makeAnnotation({ id: "f2" }),
@@ -8338,9 +9204,9 @@ describe("AnnotationViewer", () => {
         expect(calls.length).toBeGreaterThan(0);
         expect(calls[calls.length - 1][0].filteredIds).toBeUndefined();
 
-        // Once a constraint activates, visibilityFilteredIds populates a Set.
+        // Once a filter activates, visibilityFilteredIds populates a Set.
         (mockedAnnotationStore.updateVisibilityAndHydration as any).mockClear();
-        (mockedFilterStore as any).activeConstraintCount = 1;
+        mockedFilterStore.hasActiveAnnotationFilters = true;
         mockedStore.z = mockedStore.z + 1;
         await wrapper.vm.$nextTick();
         const activeCalls = (
@@ -8350,6 +9216,330 @@ describe("AnnotationViewer", () => {
         expect(activeCalls[activeCalls.length - 1][0].filteredIds).toEqual(
           new Set(["f1", "f2"]),
         );
+      });
+    });
+
+    describe("valueOnHover debounce and stale-response guard", () => {
+      const getPixelValuesMock = () =>
+        vi.mocked(mockedStore.api.getPixelValuesForAllLayers);
+
+      function setupHoverPixelFetch() {
+        mockedStore.dataset = {
+          id: "ds1",
+          channels: [0],
+          xy: [0],
+          z: [0],
+          time: [0],
+          anyImage: vi.fn().mockReturnValue(null),
+        } as any;
+        mockedStore.layers = [
+          {
+            id: "layer1",
+            channel: 0,
+            visible: true,
+            xy: { type: "current", value: null },
+            z: { type: "current", value: null },
+            time: { type: "current", value: null },
+          } as any,
+        ];
+        mockedStore.valueOnHover = true;
+        mockedStore.getImagesFromLayer.mockReturnValue([
+          { frameIndex: 0, item: { _id: "item1" } },
+        ] as any);
+        mockedStore.setHoverValue.mockClear();
+        getPixelValuesMock().mockClear();
+      }
+
+      it("debounces hover pixel requests by 100ms instead of 15ms", async () => {
+        setupHoverPixelFetch();
+        getPixelValuesMock().mockResolvedValue([{ frame: 0, value: [42] }]);
+        wrapper = mountComponent();
+        mockedStore.setHoverValue.mockClear();
+        const vm = wrapper.vm as any;
+
+        vm.handleValueOnMouseMove({ geo: { x: 10, y: 20 } });
+        vi.advanceTimersByTime(50);
+        expect(getPixelValuesMock()).not.toHaveBeenCalled();
+
+        // Another move within the 100ms window coalesces into a single request
+        // that fires at maxWait (100ms from the first move) with the latest coords.
+        vm.handleValueOnMouseMove({ geo: { x: 30, y: 40 } });
+        vi.advanceTimersByTime(49);
+        expect(getPixelValuesMock()).not.toHaveBeenCalled();
+
+        vi.advanceTimersByTime(1);
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(getPixelValuesMock()).toHaveBeenCalledTimes(1);
+        expect(getPixelValuesMock()).toHaveBeenCalledWith("item1", 30, 40, [0]);
+        expect(mockedStore.setHoverValue).toHaveBeenCalledWith({
+          layer1: [42],
+        });
+      });
+
+      it("keeps sampling at maxWait (100ms) during a sustained cursor sweep", async () => {
+        setupHoverPixelFetch();
+        getPixelValuesMock().mockResolvedValue([{ frame: 0, value: [12] }]);
+        wrapper = mountComponent();
+        mockedStore.setHoverValue.mockClear();
+        const vm = wrapper.vm as any;
+
+        // Continuous 25ms mousemoves (40 Hz) for 250ms: without maxWait a
+        // trailing-only 100ms debounce would fire 0 times until the cursor stops.
+        for (let step = 0; step < 10; step++) {
+          vm.handleValueOnMouseMove({ geo: { x: step * 10, y: step * 5 } });
+          vi.advanceTimersByTime(25);
+        }
+        await Promise.resolve();
+        await Promise.resolve();
+
+        // Fires at 100ms and 200ms during the sweep (<= 10 req/s)
+        expect(getPixelValuesMock()).toHaveBeenCalledTimes(2);
+        expect(getPixelValuesMock()).toHaveBeenNthCalledWith(
+          1,
+          "item1",
+          30,
+          15,
+          [0],
+        );
+        expect(getPixelValuesMock()).toHaveBeenNthCalledWith(
+          2,
+          "item1",
+          70,
+          35,
+          [0],
+        );
+
+        // Once the cursor pauses, the final trailing sample lands
+        vi.advanceTimersByTime(100);
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(getPixelValuesMock()).toHaveBeenCalledTimes(3);
+        expect(getPixelValuesMock()).toHaveBeenLastCalledWith("item1", 90, 45, [
+          0,
+        ]);
+      });
+
+      it("drops out-of-order stale responses so older pixels never overwrite newer ones", async () => {
+        setupHoverPixelFetch();
+        let resolveFirst!: (val: any) => void;
+        let resolveSecond!: (val: any) => void;
+        getPixelValuesMock()
+          .mockImplementationOnce(
+            () =>
+              new Promise((r) => {
+                resolveFirst = r;
+              }),
+          )
+          .mockImplementationOnce(
+            () =>
+              new Promise((r) => {
+                resolveSecond = r;
+              }),
+          );
+
+        wrapper = mountComponent();
+        mockedStore.setHoverValue.mockClear();
+        const vm = wrapper.vm as any;
+
+        const p1 = vm.handleValueOnMouseMoveNoDebounce({
+          geo: { x: 1, y: 1 },
+        });
+        const p2 = vm.handleValueOnMouseMoveNoDebounce({
+          geo: { x: 2, y: 2 },
+        });
+
+        resolveSecond([{ frame: 0, value: [200] }]);
+        await p2;
+        expect(mockedStore.setHoverValue).toHaveBeenCalledWith({
+          layer1: [200],
+        });
+
+        mockedStore.setHoverValue.mockClear();
+        resolveFirst([{ frame: 0, value: [100] }]);
+        await p1;
+        expect(mockedStore.setHoverValue).not.toHaveBeenCalled();
+      });
+
+      it("applies in-order responses during a slow (>100ms) sweep without starving the readout", async () => {
+        setupHoverPixelFetch();
+        let resolveFirst!: (val: any) => void;
+        let resolveSecond!: (val: any) => void;
+        getPixelValuesMock()
+          .mockImplementationOnce(
+            () =>
+              new Promise((r) => {
+                resolveFirst = r;
+              }),
+          )
+          .mockImplementationOnce(
+            () =>
+              new Promise((r) => {
+                resolveSecond = r;
+              }),
+          );
+
+        wrapper = mountComponent();
+        mockedStore.setHoverValue.mockClear();
+        const vm = wrapper.vm as any;
+
+        // Sweep triggers Request 1 at t=100 and Request 2 at t=200 while Request 1 is still in flight
+        for (let step = 0; step < 8; step++) {
+          vm.handleValueOnMouseMove({ geo: { x: step * 10, y: step * 5 } });
+          vi.advanceTimersByTime(25);
+        }
+        expect(getPixelValuesMock()).toHaveBeenCalledTimes(2);
+
+        // Request 1 resolves first (in order) even though Request 2 has already started:
+        // it must still update the readout rather than being starved.
+        resolveFirst([{ frame: 0, value: [111] }]);
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(mockedStore.setHoverValue).toHaveBeenCalledWith({
+          layer1: [111],
+        });
+
+        // Request 2 then resolves and updates the readout again.
+        mockedStore.setHoverValue.mockClear();
+        resolveSecond([{ frame: 0, value: [222] }]);
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(mockedStore.setHoverValue).toHaveBeenCalledWith({
+          layer1: [222],
+        });
+      });
+
+      it("drops an in-flight response and cancels pending debounce when valueOnHover is turned off", async () => {
+        setupHoverPixelFetch();
+        let resolveReq!: (val: any) => void;
+        getPixelValuesMock().mockImplementationOnce(
+          () =>
+            new Promise((r) => {
+              resolveReq = r;
+            }),
+        );
+
+        wrapper = mountComponent();
+        const vm = wrapper.vm as any;
+
+        const inFlight = vm.handleValueOnMouseMoveNoDebounce({
+          geo: { x: 5, y: 5 },
+        });
+        vm.handleValueOnMouseMove({ geo: { x: 6, y: 6 } });
+
+        mockedStore.valueOnHover = false;
+        await wrapper.vm.$nextTick();
+        mockedStore.setHoverValue.mockClear();
+        getPixelValuesMock().mockClear();
+
+        // Pending debounce was canceled
+        vi.advanceTimersByTime(150);
+        expect(getPixelValuesMock()).not.toHaveBeenCalled();
+
+        // Late in-flight response is dropped
+        resolveReq([{ frame: 0, value: [99] }]);
+        await inFlight;
+        expect(mockedStore.setHoverValue).not.toHaveBeenCalled();
+      });
+
+      it("drops an in-flight response that resolves after unmount", async () => {
+        setupHoverPixelFetch();
+        let resolveReq!: (val: any) => void;
+        getPixelValuesMock().mockImplementationOnce(
+          () =>
+            new Promise((r) => {
+              resolveReq = r;
+            }),
+        );
+
+        wrapper = mountComponent();
+        mockedStore.setHoverValue.mockClear();
+        const vm = wrapper.vm as any;
+
+        const inFlight = vm.handleValueOnMouseMoveNoDebounce({
+          geo: { x: 7, y: 8 },
+        });
+
+        wrapper.unmount();
+        wrapper = undefined as any;
+
+        resolveReq([{ frame: 0, value: [77] }]);
+        await inFlight;
+        expect(mockedStore.setHoverValue).not.toHaveBeenCalled();
+      });
+
+      it("invalidates an in-flight hover fetch when a subsequent call returns early (e.g. layers cleared)", async () => {
+        setupHoverPixelFetch();
+        let resolveFirst!: (val: any) => void;
+        getPixelValuesMock().mockImplementationOnce(
+          () =>
+            new Promise((r) => {
+              resolveFirst = r;
+            }),
+        );
+
+        wrapper = mountComponent();
+        mockedStore.setHoverValue.mockClear();
+        const vm = wrapper.vm as any;
+
+        const inFlight = vm.handleValueOnMouseMoveNoDebounce({
+          geo: { x: 10, y: 10 },
+        });
+
+        // Layers disappear -> second call exits early at frameIndices.length === 0
+        // but must still advance hoverValueGuard so the earlier fetch is dropped.
+        mockedStore.getImagesFromLayer.mockReturnValue([]);
+        await vm.handleValueOnMouseMoveNoDebounce({ geo: { x: 12, y: 12 } });
+        expect(getPixelValuesMock()).toHaveBeenCalledTimes(1);
+
+        resolveFirst([{ frame: 0, value: [55] }]);
+        await inFlight;
+        expect(mockedStore.setHoverValue).not.toHaveBeenCalled();
+      });
+
+      it("cancels pending debounce, clears readout, and drops in-flight response on dataset switch", async () => {
+        setupHoverPixelFetch();
+        let resolveOldDataset!: (val: any) => void;
+        getPixelValuesMock().mockImplementationOnce(
+          () =>
+            new Promise((r) => {
+              resolveOldDataset = r;
+            }),
+        );
+
+        wrapper = mountComponent();
+        mockedStore.setHoverValue.mockClear();
+        const vm = wrapper.vm as any;
+
+        const inFlight = vm.handleValueOnMouseMoveNoDebounce({
+          geo: { x: 1, y: 2 },
+        });
+        vm.handleValueOnMouseMove({ geo: { x: 3, y: 4 } });
+
+        // Switch to another dataset mid-flight
+        mockedStore.dataset = {
+          id: "ds2",
+          channels: [0],
+          xy: [0],
+          z: [0],
+          time: [0],
+          anyImage: vi.fn().mockReturnValue(null),
+        } as any;
+        await wrapper.vm.$nextTick();
+
+        expect(mockedStore.setHoverValue).toHaveBeenCalledWith(null);
+        mockedStore.setHoverValue.mockClear();
+        getPixelValuesMock().mockClear();
+
+        // Pending debounce from ds1 was canceled
+        vi.advanceTimersByTime(150);
+        expect(getPixelValuesMock()).not.toHaveBeenCalled();
+
+        // Late response from ds1 is dropped
+        resolveOldDataset([{ frame: 0, value: [88] }]);
+        await inFlight;
+        expect(mockedStore.setHoverValue).not.toHaveBeenCalled();
       });
     });
   });

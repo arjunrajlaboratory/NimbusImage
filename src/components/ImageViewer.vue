@@ -286,11 +286,15 @@ import {
   ISamAnnotationToolState,
   IObjectSegmentationToolState,
   IGeoJSMap,
+  IGeoJSOsmLayer,
   ProgressType,
   IGeoJSActionRecord,
   TToolState,
 } from "../store/model";
-import setFrameQuad, { ISetQuadStatus } from "@/utils/setFrameQuad";
+import setFrameQuad, {
+  cancelFrameQuad,
+  ISetQuadStatus,
+} from "@/utils/setFrameQuad";
 
 import AnnotationViewer from "@/components/AnnotationViewer.vue";
 import ConnectionActionPanel from "@/components/ConnectionActionPanel.vue";
@@ -442,6 +446,23 @@ const samToolActive = computed(
 const objectSegmentationToolActive = computed(
   () => selectedToolType.value === ObjectSegmentationToolStateSymbol,
 );
+// Only SAM and object-segmentation click/box modes consume hover coordinate
+// previews (1-point `isMouseMovePreviewState` mouseState). Every other tool
+// — including no tool (Quick Lasso) and object-segmentation circle mode —
+// only consumes shift-drag captures started in `mouseDown`.
+const needsHoverPreview = computed(() => {
+  const toolState = selectedTool.value?.state;
+  if (!toolState) {
+    return false;
+  }
+  if (toolState.type === SamAnnotationToolStateSymbol) {
+    return true;
+  }
+  if (toolState.type === ObjectSegmentationToolStateSymbol) {
+    return toolState.selectionMode !== "circle";
+  }
+  return false;
+});
 // The status area hosts the loading overlay for both SAM-family tools (the
 // SAM annotation tool and the unified object-segmentation tool); the help
 // banner inside it is variant per tool.
@@ -1168,7 +1189,7 @@ function mouseDown(evt: MouseEvent, mapIdx: number) {
 }
 
 function mouseLeave() {
-  if (!mouseState.value || mouseState.value.isMouseMovePreviewState) {
+  if (mouseState.value?.isMouseMovePreviewState) {
     mouseState.value = null;
   }
 }
@@ -1217,6 +1238,21 @@ function mouseMove(evt: MouseEvent, mapIdx: number) {
     endMouseCapture("cancel");
   }
   if (!mouseState.value || mouseState.value.isMouseMovePreviewState) {
+    if (!needsHoverPreview.value) {
+      if (mouseState.value) {
+        mouseState.value = null;
+      }
+      // Object-segmentation circle mode still takes geoJSMap input even though
+      // it does not consume hover coordinate previews; keep samMapEntry aligned
+      // with the hovered map in unroll mode without DOM reads or mouseState churn.
+      if (hasGeoJSMapInput(selectedTool.value?.state)) {
+        const mapEntry = maps.value?.[mapIdx] ?? null;
+        if (mapEntry && samMapEntry.value !== mapEntry) {
+          samMapEntry.value = mapEntry;
+        }
+      }
+      return;
+    }
     // Create a preview mouse state
     const mapEntry = maps.value?.[mapIdx];
     const target = evt.target;
@@ -1252,10 +1288,16 @@ function mouseUp(evt: MouseEvent) {
   endMouseCapture("commit");
 }
 
+// Records the cameraInfo object written by synchronizeCameraFromMap alongside
+// its originating map so applyCameraInfo skips re-applying zoom/rotation/center
+// right back onto that source map (while still syncing sibling maps in
+// multi-map unroll mode, and still applying programmatic store.setCameraInfo
+// updates to every map).
+let lastSyncedCamera: { info: ICameraInfo; sourceMap: IGeoJSMap } | null = null;
+
 function synchronizeCameraFromMap(map: IGeoJSMap) {
   const size = map.size();
-  // Setting camera info will apply to all maps thanks to applyCameraInfo
-  cameraInfo.value = {
+  const info: ICameraInfo = {
     zoom: map.zoom(),
     rotate: map.rotation(),
     center: map.center(),
@@ -1266,6 +1308,9 @@ function synchronizeCameraFromMap(map: IGeoJSMap) {
       map.displayToGcs({ x: 0, y: size.height }),
     ],
   };
+  lastSyncedCamera = { info, sourceMap: toRaw(map) };
+  // Setting camera info will apply to all other maps thanks to applyCameraInfo
+  cameraInfo.value = info;
 }
 
 function setCenter(center: IGeoJSPosition) {
@@ -1323,8 +1368,15 @@ function setCorners(evt: any) {
 }
 
 function applyCameraInfo() {
+  const synced = lastSyncedCamera;
+  lastSyncedCamera = null;
+  const skipSourceMap =
+    synced && toRaw(cameraInfo.value) === synced.info ? synced.sourceMap : null;
   maps.value.forEach((mapentry) => {
     const map = mapentry.map;
+    if (skipSourceMap && toRaw(map) === skipSourceMap) {
+      return;
+    }
     synchronizationEnabled = false;
     try {
       map.zoom(cameraInfo.value.zoom, undefined, true, true);
@@ -1572,6 +1624,10 @@ function updateUnrollLabels() {
   });
 }
 
+function cancelMapImageLayerQuads(mapentry: IMapEntry | undefined) {
+  mapentry?.imageLayers?.forEach((layer) => cancelFrameQuad(layer));
+}
+
 function _setupMap(
   mllidx: number,
   someImage: IImage,
@@ -1613,6 +1669,7 @@ function _setupMap(
   const needReset =
     forceReset || (maps.value[mllidx] && !mapElement.firstChild);
   if (needReset) {
+    cancelMapImageLayerQuads(maps.value[mllidx]);
     maps.value[mllidx]?.map.exit();
   }
 
@@ -1891,7 +1948,9 @@ function _setupTileLayers(
     mapentry.imageLayers.length > mll.length * 2 ||
     (mapentry.baseLayerIndex !== baseLayerIndex && mapentry.imageLayers.length)
   ) {
-    map.deleteLayer(mapentry.imageLayers.pop()!);
+    const removedLayer = mapentry.imageLayers.pop()!;
+    cancelFrameQuad(removedLayer);
+    map.deleteLayer(removedLayer);
   }
   mapentry.baseLayerIndex = baseLayerIndex;
   while (mapentry.imageLayers.length < mll.length * 2) {
@@ -2038,6 +2097,15 @@ function _setTileUrls(
   baseLayerIndex: number,
 ) {
   const mapentry = maps.value[mllidx];
+  const pendingLayers: {
+    layer: ILayerStackImage["layer"];
+    fullLayer: IGeoJSOsmLayer;
+    adjLayer: IGeoJSOsmLayer;
+    fullUrls: (string | undefined)[];
+    urls: (string | undefined)[];
+    adjUrlsChanged: boolean;
+  }[] = [];
+
   mll.forEach(
     (
       { layer, images, urls, fullUrls, hist, singleFrame, baseQuadOptions },
@@ -2097,35 +2165,63 @@ function _setTileUrls(
         }
       }
       const adjImageUrls = adjLayer._imageUrls;
-      if (
+      const adjUrlsChanged =
         !adjImageUrls ||
         urls.length !== adjImageUrls.length ||
-        urls.some((url, idx) => url !== adjImageUrls[idx])
-      ) {
+        urls.some((url, idx) => url !== adjImageUrls[idx]);
+      if (adjUrlsChanged) {
         adjLayer._imageUrls = urls;
         adjLayer.reset();
-        adjLayer.map().draw();
-        adjLayer.onIdle(() => {
-          if (
-            fullUrls.every((url, idx) => url === fullLayer._imageUrls?.[idx]) &&
-            urls.every((url, idx) => url === adjLayer._imageUrls?.[idx])
-          ) {
-            fullLayer.node().css("visibility", "hidden");
-            adjLayer
-              .node()
-              .css("visibility", layer.visible ? "visible" : "hidden");
-          }
-        });
       }
-      const idle = adjLayer.idle;
-      fullLayer
-        .node()
-        .css("visibility", !idle && layer.visible ? "visible" : "hidden");
-      adjLayer
-        .node()
-        .css("visibility", idle && layer.visible ? "visible" : "hidden");
+      pendingLayers.push({
+        layer,
+        fullLayer,
+        adjLayer,
+        fullUrls,
+        urls,
+        adjUrlsChanged,
+      });
     },
   );
+
+  // Draw the map ONCE after all layer URLs and resets are applied, instead of
+  // once per changed adjLayer plus a final map.draw() in draw(). GeoJS
+  // tileLayer.reset() clears cached tiles without clearing `idle`
+  // (m_promiseCount stays 0 until draw() queues tile fetches), so this draw
+  // MUST precede the onIdle() registrations and `adjLayer.idle` reads below —
+  // otherwise onIdle() fires synchronously and hides fullLayer before adjLayer
+  // finishes loading.
+  mapentry.map.draw();
+
+  for (const {
+    layer,
+    fullLayer,
+    adjLayer,
+    fullUrls,
+    urls,
+    adjUrlsChanged,
+  } of pendingLayers) {
+    if (adjUrlsChanged) {
+      adjLayer.onIdle(() => {
+        if (
+          fullUrls.every((url, idx) => url === fullLayer._imageUrls?.[idx]) &&
+          urls.every((url, idx) => url === adjLayer._imageUrls?.[idx])
+        ) {
+          fullLayer.node().css("visibility", "hidden");
+          adjLayer
+            .node()
+            .css("visibility", layer.visible ? "visible" : "hidden");
+        }
+      });
+    }
+    const idle = adjLayer.idle;
+    fullLayer
+      .node()
+      .css("visibility", !idle && layer.visible ? "visible" : "hidden");
+    adjLayer
+      .node()
+      .css("visibility", idle && layer.visible ? "visible" : "hidden");
+  }
 }
 
 function draw() {
@@ -2169,7 +2265,9 @@ function draw() {
 
   const currentMapLayerList = mapLayerList.value;
   while (maps.value.length > currentMapLayerList.length) {
-    maps.value.at(-1)?.map.exit();
+    const removedMap = maps.value.at(-1);
+    cancelMapImageLayerQuads(removedMap);
+    removedMap?.map.exit();
     store.popMap();
   }
   let baseLayerIndex = 0;
@@ -2207,9 +2305,10 @@ function draw() {
       mapentry.interactionLayer,
       mapentry.uiLayer,
     ]);
+    // _setTileUrls calls map.draw() once after updating all layers and before
+    // registering adjLayer.onIdle / visibility handlers.
     _setTileUrls(mll, mllidx, someImage, baseLayerIndex);
     baseLayerIndex += mll.length;
-    map.draw();
   });
 
   updateUnrollLabels();
@@ -2320,6 +2419,12 @@ watch(
 watch(selectedToolType, () => {
   showSamToolHelpAlert.value =
     selectedToolType.value === SamAnnotationToolStateSymbol;
+});
+
+watch(needsHoverPreview, (needed) => {
+  if (!needed && mouseState.value?.isMouseMovePreviewState) {
+    mouseState.value = null;
+  }
 });
 
 watch([readyLayersCount, readyLayersTotal], () => {
@@ -2605,7 +2710,10 @@ onBeforeUnmount(() => {
     resizeObserver = null;
   }
   if (maps.value) {
-    maps.value.forEach((mapentry) => mapentry.map.exit());
+    maps.value.forEach((mapentry) => {
+      cancelMapImageLayerQuads(mapentry);
+      mapentry.map.exit();
+    });
     store.clearMaps();
   }
 });
@@ -2670,6 +2778,7 @@ defineExpose({
   },
   showSamToolHelpAlert,
   samToolActive,
+  needsHoverPreview,
   samLoadingMessages,
   samMapEntry,
   mouseState,
@@ -2688,6 +2797,8 @@ defineExpose({
   resetRotation,
   resetView,
   setCorners,
+  synchronizeCameraFromMap,
+  applyCameraInfo,
   draw,
   toggleViewLock,
   navigateToUnrolledCell,
