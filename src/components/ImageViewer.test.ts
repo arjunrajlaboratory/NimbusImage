@@ -28,6 +28,9 @@ const mockMap = () => {
       .mockReturnValue({ left: 0, top: 0, right: 1000, bottom: 800 }),
     bounds: vi.fn().mockReturnThis(),
     zoomRange: vi.fn().mockReturnThis(),
+    clampBoundsX: vi.fn().mockReturnThis(),
+    clampBoundsY: vi.fn().mockReturnThis(),
+    clampZoom: vi.fn().mockReturnThis(),
     draw: vi.fn().mockReturnThis(),
     exit: vi.fn(),
     node: vi.fn().mockReturnValue({
@@ -2423,7 +2426,7 @@ describe("ImageViewer", () => {
       expect(mockedStore.maps).toHaveLength(1);
     });
 
-    it("draws the map only once per draw() pass across 4 changed channels", () => {
+    it("draws the map only once per draw() pass across 4 changed channels", async () => {
       const makeStack = (slice: number) =>
         Array.from({ length: 4 }, (_unused, i) =>
           createLayerStackImage({
@@ -2442,20 +2445,90 @@ describe("ImageViewer", () => {
           }),
         );
 
-      mockedStore.layerStackImages = makeStack(0);
-      wrapper = mountComponent();
-      // Mount ran draw() once with 4 newly-configured channels.
-      expect(mockedStore.maps[0].map.draw as any).toHaveBeenCalledTimes(1);
+      // Model real GeoJS map & tileLayer contracts so this test reuses the
+      // existing map and 4 tile-layer pairs across a Z/T slice step and would
+      // fail (5 draws instead of 1) if per-layer adjLayer.map().draw() +
+      // trailing map.draw() were restored:
+      // 1. geojs.map appends a child node to its container so _setupMap sees a
+      //    populated element and reuses the existing map on subsequent draw().
+      // 2. Each created tile layer's map() returns the owning map, and
+      //    layer.url(cb) triggers map.draw() when installing a URL callback
+      //    (matching geojs tileLayer.url in _setupTileLayers).
+      const mapSpy = geojs.map as ReturnType<typeof vi.fn>;
+      const paramsSpy = geojs.util.pixelCoordinateParams as ReturnType<
+        typeof vi.fn
+      >;
+      const defaultMapImpl = mapSpy.getMockImplementation();
+      const defaultParamsImpl = paramsSpy.getMockImplementation() as
+        | ((...args: any[]) => any)
+        | undefined;
+      paramsSpy.mockImplementation((el: any, sizeX: number, sizeY: number) => {
+        const res = defaultParamsImpl!(el, sizeX, sizeY);
+        res.map.node = el;
+        return res;
+      });
+      mapSpy.mockImplementation((opts?: any) => {
+        if (opts?.node && !opts.node.firstChild) {
+          opts.node.appendChild(document.createElement("canvas"));
+        }
+        const m = mockMap();
+        m.createLayer.mockImplementation(() => {
+          const layer = mockLayer();
+          layer.map.mockReturnValue(m);
+          layer.url.mockImplementation((arg?: unknown) => {
+            if (arg !== undefined) {
+              m.draw();
+            }
+            return layer;
+          });
+          return layer;
+        });
+        return m;
+      });
 
-      // Step Z/T so all 4 channels get fresh URLs and run draw() again.
-      // Re-acquire the active map entry after draw() because _setupMap may
-      // recreate the map in jsdom when the mocked geojs.map leaves the
-      // container empty.
-      mockedStore.layerStackImages = makeStack(1);
-      (mockedStore.maps[0].map.draw as any).mockClear();
-      (wrapper.vm as any).draw();
+      try {
+        mockedStore.layerStackImages = makeStack(0);
+        wrapper = mountComponent();
+        const initialMap = mockedStore.maps[0].map;
+        const initialLayers = [...mockedStore.maps[0].imageLayers];
+        expect(initialLayers).toHaveLength(8);
+        // Initial mount runs _setupTileLayers (8 url() installs -> 8 draws)
+        // plus 1 batched draw in _setTileUrls.
+        expect(initialMap.draw as any).toHaveBeenCalledTimes(9);
 
-      expect(mockedStore.maps[0].map.draw as any).toHaveBeenCalledTimes(1);
+        // Step Z/T so all 4 channels get fresh URLs while reusing the existing
+        // map and 8 tile layers (4 full + 4 adjusted).
+        (initialMap.draw as any).mockClear();
+        (initialMap.createLayer as any).mockClear();
+        for (const layer of initialLayers) {
+          (layer.reset as any).mockClear();
+          (layer.url as any).mockClear();
+        }
+
+        mockedStore.layerStackImages = makeStack(1);
+        // Let watch(mapLayerList) -> nextTick(() => draw()) flush once.
+        await nextTick();
+        await nextTick();
+
+        // Existing map and all 8 tile layers were reused (not recreated).
+        expect(mockedStore.maps[0].map).toBe(initialMap);
+        expect(initialMap.createLayer).not.toHaveBeenCalled();
+        for (const layer of initialLayers) {
+          expect(layer.reset).toHaveBeenCalledTimes(1);
+          expect(layer.url).not.toHaveBeenCalled();
+        }
+        // Only 1 batched map.draw() ran across all 4 updated channels (not 5).
+        expect(initialMap.draw as any).toHaveBeenCalledTimes(1);
+      } finally {
+        if (defaultMapImpl) {
+          mapSpy.mockImplementation(defaultMapImpl);
+        } else {
+          mapSpy.mockImplementation(() => mockMap());
+        }
+        if (defaultParamsImpl) {
+          paramsSpy.mockImplementation(defaultParamsImpl);
+        }
+      }
     });
   });
 

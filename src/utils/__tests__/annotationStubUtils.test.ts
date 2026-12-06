@@ -228,19 +228,40 @@ describe("coordinatesFingerprint", () => {
   });
 
   it("caches the fingerprint by array identity and recomputes for a new array", () => {
-    const coords = [
-      { x: 10, y: 20 },
-      { x: 30, y: 40 },
-    ];
-    const first = coordinatesFingerprint(coords);
-    const second = coordinatesFingerprint(coords);
-    expect(second).toBe(first);
+    let xReads = 0;
+    const v0 = { x: 10, y: 20 };
+    Object.defineProperty(v0, "x", {
+      enumerable: true,
+      get() {
+        xReads++;
+        return 10;
+      },
+    });
+    const coords = [v0, { x: 30, y: 40 }];
 
-    const replaced = [
-      { x: 10, y: 20 },
-      { x: 30, y: 41 },
-    ];
-    expect(coordinatesFingerprint(replaced)).not.toBe(first);
+    const first = coordinatesFingerprint(coords);
+    expect(xReads).toBe(1);
+
+    // Repeat call with the same array reference must hit the WeakMap cache
+    // without reading vertices again.
+    expect(coordinatesFingerprint(coords)).toBe(first);
+    expect(xReads).toBe(1);
+
+    // geometryKeyForRender on a hydrated annotation sharing that coordinates
+    // array must also hit the cache with zero additional vertex reads.
+    const hydrated = {
+      id: "h1",
+      color: "red",
+      coordinates: coords,
+    } as any;
+    expect(geometryKeyForRender(hydrated)).toBe(first);
+    expect(xReads).toBe(1);
+
+    // Replacing the coordinates array misses the cache and re-reads vertices.
+    const replaced = [v0, { x: 30, y: 41 }];
+    const updated = coordinatesFingerprint(replaced);
+    expect(xReads).toBe(2);
+    expect(updated).not.toBe(first);
   });
 });
 
@@ -265,7 +286,7 @@ describe("geometryKeyForRender", () => {
     expect(geometryKeyForRender(before)).not.toBe(geometryKeyForRender(after));
   });
 
-  it("matches coordinatesFingerprint([stub.centroid]) for 2D and 3D stubs without allocating", () => {
+  it("produces the same key for 2D and 3D stubs as coordinatesFingerprint([stub.centroid])", () => {
     const stub2d = {
       id: "s2",
       color: "red",
