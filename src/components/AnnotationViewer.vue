@@ -5371,8 +5371,49 @@ let lastRefreshCamera: { zoom: number; center: IGeoJSPosition } | null = null;
 // event) from a zoom, independently of the refresh baseline.
 let lastCameraEvent: { zoom: number; center: IGeoJSPosition } | null = null;
 
+// Memoized client-filtered id set for visibility/hydration. Returns undefined
+// when no client filter is active so the store uses its stub map directly
+// (Finding 15). Memoizing as a ReadonlySet<string> avoids re-mapping and
+// re-hashing up to ~700K ids into a fresh Set on every pan/zoom.
+//
+// The track-filter object opt-in composes here exactly as it does in
+// displayableAnnotations — the two are twins: this id set drives the
+// stub-mode visibility budget, hydration, and the HUD's viewport counts, so
+// narrowing only the drawn set would spend budget slots on objects the draw
+// path then discards and leave the HUD counting hidden objects.
+const visibilityFilteredIds = computed<ReadonlySet<string> | undefined>(() => {
+  const trackNarrowing = connectionListStore.trackFilterHidesObjects;
+  // `store.filteredDraw` defaults to true, so check `hasActiveAnnotationFilters`
+  // before touching `filteredAnnotations` or retaining a ~700K-entry Set
+  // (~20 MiB per mounted viewer) when no filter or gate is active.
+  const filtersNarrow =
+    store.filteredDraw && filterStore.hasActiveAnnotationFilters;
+  if (!filtersNarrow && !trackNarrowing) {
+    return undefined;
+  }
+  const passesTrackFilters = annotationPassesTrackFilters.value;
+  const ids = new Set<string>();
+  if (filtersNarrow) {
+    for (const annotation of filteredAnnotations.value) {
+      if (!trackNarrowing || passesTrackFilters(annotation.id)) {
+        ids.add(annotation.id);
+      }
+    }
+  } else {
+    const source = annotationStore.stubOnlyMode
+      ? annotationStore.annotationStubs.values()
+      : annotationStore.annotations;
+    for (const annotation of source) {
+      if (passesTrackFilters(annotation.id)) {
+        ids.add(annotation.id);
+      }
+    }
+  }
+  return markRaw(ids);
+});
+
 // Visibility and hydration updates
-function updateVisibility() {
+function updateVisibility(options?: { immediateHydration?: boolean }) {
   if (rasterActive.value && props.allowSharedVisibilitySuppression) {
     annotationStore.updateVisibilityAndHydration({
       currentFrameLocation: { XY: xy.value, Z: z.value, Time: time.value },
@@ -5384,40 +5425,7 @@ function updateVisibility() {
     };
     return;
   }
-  // Only materialize an id array when a client filter is active. Without one,
-  // omit it and let the store derive ids from its own stub map, avoiding a
-  // full-dataset id array allocation per frame change (Finding 15).
-  //
-  // The track-filter object opt-in composes here exactly as it does in
-  // displayableAnnotations — the two are twins: this id set drives the
-  // stub-mode visibility budget, hydration, and the HUD's viewport counts, so
-  // narrowing only the drawn set would spend budget slots on objects the draw
-  // path then discards and leave the HUD counting hidden objects. The
-  // full-array materialization in the opt-in-only branch is the same
-  // filteredDraw tradeoff, paid only while the opt-in narrows.
-  const passesTrackFilters = annotationPassesTrackFilters.value;
-  const trackNarrowing = connectionListStore.trackFilterHidesObjects;
-  const filterNarrowing =
-    store.filteredDraw && filterStore.hasActiveAnnotationFilters;
-  let ids: string[] | undefined;
-  if (filterNarrowing) {
-    const filtered = filteredAnnotations.value;
-    ids = (
-      trackNarrowing
-        ? filtered.filter((a: TAnnotationOrStub) => passesTrackFilters(a.id))
-        : filtered
-    ).map((a: TAnnotationOrStub) => a.id);
-  } else if (trackNarrowing) {
-    ids = [];
-    const source = annotationStore.stubOnlyMode
-      ? annotationStore.annotationStubs.values()
-      : annotationStore.annotationsForIteration;
-    for (const annotation of source) {
-      if (passesTrackFilters(annotation.id)) {
-        ids.push(annotation.id);
-      }
-    }
-  }
+  const ids = visibilityFilteredIds.value;
   // Zoom-adaptive budget (C4): render fewer objects when zoomed out (where they
   // overlap into noise and the heavy redraw briefly locks the UI), ramping up to
   // the full configured cap as the user zooms in. The zoomed-out floor is
@@ -5446,6 +5454,7 @@ function updateVisibility() {
     currentFrameLocation: { XY: xy.value, Z: z.value, Time: time.value },
     maxVisible: budget.maxVisible,
     maxHydrated: budget.maxHydrated,
+    ...(options?.immediateHydration ? { immediateHydration: true } : {}),
   });
   // Record the hysteresis baseline so the camera watcher can skip sub-threshold
   // centered-zoom changes until the next genuine refresh.
@@ -5460,10 +5469,19 @@ function updateVisibility() {
     propertiesStore.ensureVisiblePropertyValues();
   }
 }
-const updateVisibilityDebounced = debounce(updateVisibility, 250);
+// Pan/zoom already waits 250 ms here for the gesture to settle, so pass
+// immediateHydration to fire /hydrate right away instead of stacking the
+// store's 200 ms hydration debounce on top (~450 ms total dead wait).
+const updateVisibilityDebounced = debounce(
+  () => updateVisibility({ immediateHydration: true }),
+  250,
+);
 
-watch(rasterActive, updateVisibility);
-watch(() => props.allowSharedVisibilitySuppression, updateVisibility);
+watch(rasterActive, () => updateVisibility());
+watch(
+  () => props.allowSharedVisibilitySuppression,
+  () => updateVisibility(),
+);
 
 watch(
   [
@@ -5505,7 +5523,7 @@ watch(
     time,
     annotationPassesTrackFilters,
   ],
-  updateVisibility,
+  () => updateVisibility(),
 );
 
 // Camera changes (pan/zoom) are debounced since they fire rapidly. Pan refreshes
@@ -5541,7 +5559,10 @@ watch(
 // the config object, so a reference watch fires on any field change.
 // (stubThreshold gates stub-only mode at load time and is intentionally not
 // re-evaluated here — crossing it still needs a dataset reload.)
-watch(() => annotationStore.visibilityConfig, updateVisibility);
+watch(
+  () => annotationStore.visibilityConfig,
+  () => updateVisibility(),
+);
 
 // Hydrate-on-selection (C3): a selected stub that isn't in the hydration cache
 // renders as a dot and can't show its real shape. Selection happens through

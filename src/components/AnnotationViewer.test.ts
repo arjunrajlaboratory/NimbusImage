@@ -761,6 +761,7 @@ describe("AnnotationViewer", () => {
     mockedFilterStore.hasActiveAnnotationFilters = false;
     mockedFilterStore.roiFilters = [];
     mockedFilterStore.emptyROIFilter = null;
+    delete (mockedFilterStore as any).activeConstraintCount;
 
     vi.clearAllMocks();
   });
@@ -1908,7 +1909,9 @@ describe("AnnotationViewer", () => {
           mockedAnnotationStore.updateVisibilityAndHydration as any
         ).mock.calls;
         expect(calls.length).toBeGreaterThan(0);
-        expect(calls[calls.length - 1][0].filteredIds).toEqual(["solo"]);
+        expect(calls[calls.length - 1][0].filteredIds).toEqual(
+          new Set(["solo"]),
+        );
       });
 
       // Three-state filteredIds contract: undefined when no filter is active
@@ -1932,7 +1935,7 @@ describe("AnnotationViewer", () => {
         expect(calls.length).toBeGreaterThan(0);
         expect(calls[calls.length - 1][0]).not.toHaveProperty("filteredIds");
 
-        // Active filter matching 0 objects => pass filteredIds: [] (NOT undefined).
+        // Active filter matching 0 objects => pass empty Set (NOT undefined).
         (mockedAnnotationStore.updateVisibilityAndHydration as any).mockClear();
         mockedFilterStore.hasActiveAnnotationFilters = true;
         mockedFilterStore.filteredAnnotations = [];
@@ -1940,7 +1943,7 @@ describe("AnnotationViewer", () => {
         calls = (mockedAnnotationStore.updateVisibilityAndHydration as any).mock
           .calls;
         expect(calls.length).toBeGreaterThan(0);
-        expect(calls[calls.length - 1][0].filteredIds).toEqual([]);
+        expect(calls[calls.length - 1][0].filteredIds).toEqual(new Set());
 
         // Active filter matching a subset => pass those ids.
         (mockedAnnotationStore.updateVisibilityAndHydration as any).mockClear();
@@ -1949,7 +1952,7 @@ describe("AnnotationViewer", () => {
         calls = (mockedAnnotationStore.updateVisibilityAndHydration as any).mock
           .calls;
         expect(calls.length).toBeGreaterThan(0);
-        expect(calls[calls.length - 1][0].filteredIds).toEqual(["a1"]);
+        expect(calls[calls.length - 1][0].filteredIds).toEqual(new Set(["a1"]));
 
         // Turning filteredDraw off omits filteredIds again immediately.
         (mockedAnnotationStore.updateVisibilityAndHydration as any).mockClear();
@@ -9094,6 +9097,125 @@ describe("AnnotationViewer", () => {
 
         expect(lineScanStore.points).toBeNull();
         expect(lineScanStore.toolLineType).toBe("freehand");
+      });
+    });
+
+    describe("visibility hydration debounce collapse", () => {
+      it("passes immediateHydration: true after the 250 ms camera debounce, but keeps debounced hydration on frame scrub", async () => {
+        wrapper = mountComponent();
+        await wrapper.vm.$nextTick();
+        // Flush the initial onMounted updateVisibilityDebounced call.
+        vi.advanceTimersByTime(300);
+        (mockedAnnotationStore.updateVisibilityAndHydration as any).mockClear();
+
+        // Pure pan triggers updateVisibilityDebounced (250 ms) → must pass
+        // immediateHydration: true so the store doesn't stack another 200 ms.
+        mockedStore.cameraInfo = {
+          ...mockedStore.cameraInfo,
+          center: { x: 250, y: 250 },
+        };
+        await wrapper.vm.$nextTick();
+        expect(
+          mockedAnnotationStore.updateVisibilityAndHydration,
+        ).not.toHaveBeenCalled();
+
+        vi.advanceTimersByTime(250);
+        const panCalls = (
+          mockedAnnotationStore.updateVisibilityAndHydration as any
+        ).mock.calls;
+        expect(panCalls.length).toBeGreaterThan(0);
+        expect(
+          panCalls.every(([arg]: any[]) => arg.immediateHydration === true),
+        ).toBe(true);
+
+        // Frame scrub calls updateVisibility directly (no 250 ms debounce) →
+        // must NOT pass immediateHydration so rapid scrubbing keeps the store's
+        // 200 ms hydration debounce.
+        (mockedAnnotationStore.updateVisibilityAndHydration as any).mockClear();
+        mockedStore.z = mockedStore.z + 1;
+        await wrapper.vm.$nextTick();
+        const scrubCalls = (
+          mockedAnnotationStore.updateVisibilityAndHydration as any
+        ).mock.calls;
+        expect(scrubCalls.length).toBeGreaterThan(0);
+        expect(
+          scrubCalls.every(
+            ([arg]: any[]) => arg.immediateHydration === undefined,
+          ),
+        ).toBe(true);
+      });
+
+      it("memoizes filteredIds as a ReadonlySet and reuses its identity across pans", async () => {
+        mockedStore.filteredDraw = true;
+        mockedFilterStore.hasActiveAnnotationFilters = true;
+        mockedFilterStore.filteredAnnotations = [
+          makeAnnotation({ id: "f1" }),
+          makeAnnotation({ id: "f2" }),
+        ];
+        wrapper = mountComponent();
+        await wrapper.vm.$nextTick();
+        vi.advanceTimersByTime(300);
+        (mockedAnnotationStore.updateVisibilityAndHydration as any).mockClear();
+
+        // First pan
+        mockedStore.cameraInfo = {
+          ...mockedStore.cameraInfo,
+          center: { x: 120, y: 120 },
+        };
+        await wrapper.vm.$nextTick();
+        vi.advanceTimersByTime(250);
+        const firstCalls = (
+          mockedAnnotationStore.updateVisibilityAndHydration as any
+        ).mock.calls;
+        const firstFilteredIds =
+          firstCalls[firstCalls.length - 1][0].filteredIds;
+        expect(firstFilteredIds).toBeInstanceOf(Set);
+        expect(firstFilteredIds).toEqual(new Set(["f1", "f2"]));
+
+        // Second pan without changing filters — must reuse exact same Set identity.
+        (mockedAnnotationStore.updateVisibilityAndHydration as any).mockClear();
+        mockedStore.cameraInfo = {
+          ...mockedStore.cameraInfo,
+          center: { x: 240, y: 240 },
+        };
+        await wrapper.vm.$nextTick();
+        vi.advanceTimersByTime(250);
+        const secondCalls = (
+          mockedAnnotationStore.updateVisibilityAndHydration as any
+        ).mock.calls;
+        const secondFilteredIds =
+          secondCalls[secondCalls.length - 1][0].filteredIds;
+        expect(secondFilteredIds).toBe(firstFilteredIds);
+      });
+
+      it("omits filteredIds when filteredDraw is true but no annotation filters are active", async () => {
+        mockedStore.filteredDraw = true;
+        mockedFilterStore.hasActiveAnnotationFilters = false;
+        mockedFilterStore.filteredAnnotations = [
+          makeAnnotation({ id: "f1" }),
+          makeAnnotation({ id: "f2" }),
+        ];
+        wrapper = mountComponent();
+        await wrapper.vm.$nextTick();
+        vi.advanceTimersByTime(300);
+        const calls = (
+          mockedAnnotationStore.updateVisibilityAndHydration as any
+        ).mock.calls;
+        expect(calls.length).toBeGreaterThan(0);
+        expect(calls[calls.length - 1][0].filteredIds).toBeUndefined();
+
+        // Once a filter activates, visibilityFilteredIds populates a Set.
+        (mockedAnnotationStore.updateVisibilityAndHydration as any).mockClear();
+        mockedFilterStore.hasActiveAnnotationFilters = true;
+        mockedStore.z = mockedStore.z + 1;
+        await wrapper.vm.$nextTick();
+        const activeCalls = (
+          mockedAnnotationStore.updateVisibilityAndHydration as any
+        ).mock.calls;
+        expect(activeCalls.length).toBeGreaterThan(0);
+        expect(activeCalls[activeCalls.length - 1][0].filteredIds).toEqual(
+          new Set(["f1", "f2"]),
+        );
       });
     });
 
