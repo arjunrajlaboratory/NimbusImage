@@ -1,11 +1,6 @@
 <template>
-  <div
-    v-if="coverage.show"
-    class="render-coverage"
-    aria-live="polite"
-    :title="`Annotation rendering coverage for the current view. When large, only a subset is drawn at a time for performance — zoom in or filter to see more. ${coverage.totalLabel} in this dataset.`"
-  >
-    <span class="render-coverage__label">
+  <div v-if="coverage.show" class="render-coverage" aria-live="polite">
+    <span class="render-coverage__label" :title="coverageTooltip">
       {{ coverage.shownLabel }}
       <!-- Both counts above are computed AFTER filters and analysis gates, so
            a restored gate can make the HUD read "826 of 826" in a viewport
@@ -108,7 +103,21 @@ const coverage = computed(() =>
     // length would claim they all "pass filters" while they are hidden. A
     // plain cached length read while the lens is off.
     passingCount: connectionListStore.displayedPassingCount,
+    // Vector visibility is suppressed only while the annotation overview raster
+    // is active across all viewers. Gate on store.drawAnnotations and positive
+    // raster opacity too so hiding annotations or dragging opacity to 0% never
+    // claims the raster overview is being shown.
+    rasterOverview:
+      annotationStore.visibilitySuppressed &&
+      store.drawAnnotations &&
+      (annotationStore.overviewConfig?.opacity ?? 1) > 0,
   }),
+);
+
+const coverageTooltip = computed(() =>
+  coverage.value.rasterOverview
+    ? `Annotations in the current view are drawn as a raster overview for performance — zoom in to switch to individual vector annotations. ${coverage.value.totalLabel} in this dataset.`
+    : `Annotation rendering coverage for the current view. When large, only a subset is drawn at a time for performance — zoom in or filter to see more. ${coverage.value.totalLabel} in this dataset.`,
 );
 
 // The palettes that hold a constraint's controls.
@@ -191,7 +200,8 @@ function openConstraintPanels() {
   background: rgba(0, 0, 0, 0.7);
   color: white;
   // Purely informational — never intercept clicks/drags on the canvas beneath.
-  // The gear opts back in to pointer events (below) so it stays clickable.
+  // The label (for its hover tooltip), constraint button, and gear opt back in
+  // to pointer events below.
   pointer-events: none;
   user-select: none;
 }
@@ -201,6 +211,9 @@ function openConstraintPanels() {
   font-weight: 600;
   letter-spacing: 0.02em;
   white-space: nowrap;
+  // Opt the label back in so hovering reveals its native coverage tooltip
+  // while the surrounding HUD stays click-through.
+  pointer-events: auto;
 }
 
 .render-coverage__constraints {

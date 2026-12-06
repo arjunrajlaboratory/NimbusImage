@@ -786,6 +786,22 @@ Per `CLAUDE.md`, every item names its test:
 - **Transparent edge padding**: geometry outside `sizeX`/`sizeY` cannot paint
   into the rightmost or bottommost tile padding —
   _"testTileBoundaryAndTransparentPadding"_.
+- **Render-coverage HUD in raster mode**: while vector visibility is suppressed
+  for the overview raster (with `drawAnnotations` enabled, positive raster
+  opacity, and loaded annotations), the HUD shows `"Raster overview"` with a
+  full bar, hoverable tooltip on the label, and active filter/passing cues
+  instead of `"No annotations in view"` from the zeroed vector counts, and
+  stays out of raster presentation when no annotations are loaded, annotations
+  are hidden, or raster opacity is `0` —
+  _"reports raster overview with a full bar when vector visibility is suppressed"_,
+  _"does not enter raster overview presentation when no annotations are loaded"_,
+  _"displays Raster overview with a full bar when visibility is suppressed"_,
+  _"keeps the label hoverable for its tooltip while the container stays click-through"_,
+  _"displays Raster overview outside stub mode when annotations are loaded"_,
+  _"hides the HUD outside stub mode when visibility is suppressed before annotations load"_,
+  _"keeps constraint and passing labels alongside Raster overview"_,
+  _"does not display Raster overview when drawAnnotations is false"_, and
+  _"does not display Raster overview when raster opacity is 0"_.
 
 ## 8a. Coupling to the viewer's filters
 

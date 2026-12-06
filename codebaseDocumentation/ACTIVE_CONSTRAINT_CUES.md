@@ -62,7 +62,8 @@ told their numbers are narrowed, and the tooltip names what did it.
   Analysis; the other order would close the one just opened.
 - **Not gated on stub mode.** The counts are filtered in client mode too, so
   the suffix appears wherever the HUD appears. It does not change *when* the
-  HUD appears: the show rule is still stub mode or active downsampling.
+  HUD appears: the show rule is stub mode, active raster overview (with loaded
+  annotations), or active downsampling.
 
 **The passing count.** The HUD's second line grows the narrowed population:
 `"708,983 total annotations (289,469 passing filters)"`. `computeRenderCoverage`
