@@ -587,6 +587,17 @@ const displayableAnnotationsByChannel = computed(() => {
   return annotationsByChannel;
 });
 
+// Cached Set of filtered annotation ids, evaluated only when stub-only mode
+// renders with an active client filter so pan/zoom/hydration waves check
+// membership in O(1) without rescanning filteredAnnotations.
+const filteredAnnotationIdSet = computed((): Set<string> => {
+  const ids = new Set<string>();
+  for (const annotation of filteredAnnotations.value) {
+    ids.add(annotation.id);
+  }
+  return ids;
+});
+
 const validLayers = computed(() =>
   layers.value.slice(props.lowestLayer, props.lowestLayer + props.layerCount),
 );
@@ -684,14 +695,120 @@ const layerAnnotations = computed(() => {
     return layerIdToAnnotationIds;
   }
 
-  const stubsSize = annotationStore.annotationStubs?.size ?? 0;
-  const { maxVisible, globalThreshold } = annotationStore.visibilityConfig;
   // Direct reads create reactive dependencies so layerAnnotations
   // recomputes when these change. The getter-returning-function pattern
   // (isVisible, getForRendering) defeats Vue's dependency tracking —
   // Vue tracks the getter reference, not the state the function reads.
   const hydratedAnnotations = annotationStore.hydratedAnnotations;
   const visibleAnnotationIds = annotationStore.visibleAnnotationIds;
+
+  // Stub-only fast path: instead of building the full-dataset channel map and
+  // scanning every annotation twice per layer (up to 709K entries per pan,
+  // zoom, or hydration wave), resolve active layers by channel once and
+  // iterate only visibleAnnotationIds (typically 500-50K).
+  if (annotationStore.stubOnlyMode) {
+    if (!props.annotationLayer || !shouldDrawAnnotations.value) {
+      return layerIdToAnnotationIds;
+    }
+
+    const showHidden = showAnnotationsFromHiddenLayers.value;
+    const unrollXY = store.unrollXY;
+    const unrollZ = store.unrollZ;
+    const unrollT = store.unrollT;
+    const activeLayersByChannel = new Map<
+      number,
+      {
+        targetMap: Map<string, TAnnotationOrStub>;
+        xyIndex: number | undefined;
+        zIndex: number | undefined;
+        tIndex: number | undefined;
+        allXY: boolean;
+        allZ: boolean;
+        allT: boolean;
+      }[]
+    >();
+    for (const layer of validLayers.value) {
+      if (layer.visible || showHidden) {
+        const sliceIndexes = store.layerSliceIndexes(layer);
+        const target = {
+          targetMap: layerIdToAnnotationIds.get(layer.id)!,
+          xyIndex: sliceIndexes?.xyIndex,
+          zIndex: sliceIndexes?.zIndex,
+          tIndex: sliceIndexes?.tIndex,
+          allXY: unrollXY || layer.xy.type === "max-merge",
+          allZ: unrollZ || layer.z.type === "max-merge",
+          allT: unrollT || layer.time.type === "max-merge",
+        };
+        const list = activeLayersByChannel.get(layer.channel);
+        if (list) {
+          list.push(target);
+        } else {
+          activeLayersByChannel.set(layer.channel, [target]);
+        }
+      }
+    }
+    if (activeLayersByChannel.size === 0) {
+      return layerIdToAnnotationIds;
+    }
+
+    const annotationStubs = annotationStore.annotationStubs;
+    const stubFreeHandoff = stubFreeRasterHandoff.value;
+    const allowedFilteredIds =
+      store.filteredDraw && filterStore.hasActiveAnnotationFilters
+        ? filteredAnnotationIdSet.value
+        : null;
+    if (allowedFilteredIds !== null && allowedFilteredIds.size === 0) {
+      return layerIdToAnnotationIds;
+    }
+    const passesTrackFilters = connectionListStore.trackFilterHidesObjects
+      ? annotationPassesTrackFilters.value
+      : null;
+
+    for (const annotationId of visibleAnnotationIds) {
+      if (
+        allowedFilteredIds !== null &&
+        !allowedFilteredIds.has(annotationId)
+      ) {
+        continue;
+      }
+      if (passesTrackFilters !== null && !passesTrackFilters(annotationId)) {
+        continue;
+      }
+      const stub = annotationStubs?.get(annotationId);
+      if (!stub) {
+        continue;
+      }
+      const renderData: TAnnotationOrStub =
+        hydratedAnnotations.get(annotationId) ?? stub;
+      // Same stub-free raster handoff contract as the non-stub-only path below:
+      // keep stubs driving visibility/hydration but skip approximate dots when
+      // a raster overview backs the frame.
+      if (stubFreeHandoff && !isHydratedAnnotation(renderData)) {
+        continue;
+      }
+      // Route by the stub's channel/location (matching visibility selection)
+      // while storing hydrated renderData when available.
+      const targets = activeLayersByChannel.get(stub.channel);
+      if (!targets) {
+        continue;
+      }
+      const loc = stub.location;
+      for (let i = 0; i < targets.length; i++) {
+        const target = targets[i];
+        if (
+          (target.allXY || loc.XY === target.xyIndex) &&
+          (target.allZ || loc.Z === target.zIndex) &&
+          (target.allT || loc.Time === target.tIndex)
+        ) {
+          target.targetMap.set(annotationId, renderData);
+        }
+      }
+    }
+    return layerIdToAnnotationIds;
+  }
+
+  const stubsSize = annotationStore.annotationStubs?.size ?? 0;
+  const { maxVisible, globalThreshold } = annotationStore.visibilityConfig;
 
   // First pass: collect frame annotations per layer
   const layerFrameAnnotations: Map<string, TAnnotationOrStub[]> = new Map();
@@ -727,11 +844,9 @@ const layerAnnotations = computed(() => {
     const frameAnnotations = layerFrameAnnotations.get(layer.id);
     if (!frameAnnotations) continue;
     const annotationIdsSet = layerIdToAnnotationIds.get(layer.id)!;
-    const needsStubSystem =
-      annotationStore.stubOnlyMode ||
-      (globalThreshold
-        ? globalNeedsStubSystem
-        : stubsSize > 0 && frameAnnotations.length > maxVisible);
+    const needsStubSystem = globalThreshold
+      ? globalNeedsStubSystem
+      : stubsSize > 0 && frameAnnotations.length > maxVisible;
     for (const annotation of frameAnnotations) {
       if (needsStubSystem && !visibleAnnotationIds.has(annotation.id)) {
         continue;
@@ -848,21 +963,28 @@ const unrollLayout = computed<IUnrollLayout>(() =>
 );
 
 const unrolledCentroidCoordinates = computed(() => {
-  const centroidMap: { [annotationId: string]: IGeoJSPosition } = {};
-  const annotationCentroids = annotationStore.annotationCentroids;
-
   // No sized frame yet ⇒ nothing is drawable, so don't build a map for it.
-  if (store.dataset?.anyImage()) {
-    const layout = unrollLayout.value;
-    for (const annotation of annotationStore.annotationsForIteration) {
-      centroidMap[annotation.id] = unrolledCoordinates(
-        [annotationCentroids[annotation.id]],
-        annotation.location,
-        layout,
-      )[0];
-    }
+  if (!store.dataset?.anyImage()) {
+    return {};
   }
-
+  const annotationCentroids = annotationStore.annotationCentroids;
+  const layout = unrollLayout.value;
+  // Common case (not unrolling): return the store's centroid map directly in
+  // O(1) without allocating a full-dataset copy.
+  if (!layout.unroll) {
+    return annotationCentroids;
+  }
+  const centroidMap: { [annotationId: string]: IGeoJSPosition } = {};
+  const annotations = annotationStore.stubOnlyMode
+    ? annotationStore.annotationStubs.values()
+    : annotationStore.annotationsForIteration;
+  for (const annotation of annotations) {
+    centroidMap[annotation.id] = unrolledCoordinates(
+      [annotationCentroids[annotation.id]],
+      annotation.location,
+      layout,
+    )[0];
+  }
   return centroidMap;
 });
 
@@ -1404,11 +1526,14 @@ function drawNewAnnotations(
 function drawNewConnections(
   drawnGeoJSAnnotations: Map<string, IGeoJSAnnotation[]>,
 ) {
+  const connections = annotationConnections.value;
+  const len = connections.length;
+  if (len === 0) {
+    return;
+  }
   const dispAnnotationIds = displayedAnnotationIds.value;
   const unrolledCentroids = unrolledCentroidCoordinates.value;
   const passesTrackFilters = connectionPassesTrackFilters.value;
-  const connections = annotationConnections.value;
-  const len = connections.length;
   for (let i = 0; i < len; i++) {
     const connection = connections[i];
     if (
@@ -1498,8 +1623,10 @@ const timelapseRebuildCount = ref(0);
 // added here AND to timelapsePassInputsEqual, or a stale skip silently freezes
 // the overlay. Same discipline as the timelapse watch list — see the
 // regression checklist's "identical-pass skip" row. Comparisons are by
-// identity/value only (all these are replaced on change, and mutationCounter
-// covers in-place annotation edits); displayedIds is compared by content
+// identity/value only (all these are replaced on change; mutationCounter and
+// contentRevision cover in-place annotation/centroid edits, rollbacks, and
+// server readbacks where unrolledCentroidCoordinates returns the store's
+// annotationCentroids object by reference); displayedIds is compared by content
 // because the second wave replaces the array identity without changing it.
 interface ITimelapsePassInputs {
   // The OUTPUT layers, not just inputs: recreating a GeoJS map at an existing
@@ -1511,6 +1638,7 @@ interface ITimelapsePassInputs {
   displayedIds: Set<string>;
   connections: IAnnotationConnection[];
   mutationCounter: number;
+  contentRevision: number;
   currentTime: number;
   modeWindow: number;
   tags: string[];
@@ -1543,6 +1671,7 @@ function timelapsePassInputsEqual(
     a.textLayer !== b.textLayer ||
     a.connections !== b.connections ||
     a.mutationCounter !== b.mutationCounter ||
+    a.contentRevision !== b.contentRevision ||
     a.currentTime !== b.currentTime ||
     a.modeWindow !== b.modeWindow ||
     a.tags !== b.tags ||
@@ -1706,6 +1835,7 @@ function drawTimelapseConnectionsAndCentroids() {
     displayedIds: getDisplayedAnnotationIdsAcrossTime(),
     connections: annotationConnections.value,
     mutationCounter: annotationStore.mutationCounter,
+    contentRevision: annotationStore.contentRevision,
     currentTime: time.value,
     modeWindow: timelapseModeWindow.value,
     tags: timelapseStore.tags,
@@ -5198,7 +5328,9 @@ watch(
   [
     showTooltips,
     filteredAnnotationTooltips,
-    filteredAnnotations,
+    // Gate filteredAnnotations behind showTooltips so stub loads/edits do not
+    // materialize Array.from(annotationStubs.values()) while tooltips are off.
+    () => (showTooltips.value ? filteredAnnotations.value : null),
     properties,
     propertyValues,
     displayedPropertyPaths,
@@ -5265,8 +5397,10 @@ function updateVisibility() {
   // filteredDraw tradeoff, paid only while the opt-in narrows.
   const passesTrackFilters = annotationPassesTrackFilters.value;
   const trackNarrowing = connectionListStore.trackFilterHidesObjects;
+  const filterNarrowing =
+    store.filteredDraw && filterStore.hasActiveAnnotationFilters;
   let ids: string[] | undefined;
-  if (store.filteredDraw) {
+  if (filterNarrowing) {
     const filtered = filteredAnnotations.value;
     ids = (
       trackNarrowing
@@ -5275,7 +5409,10 @@ function updateVisibility() {
     ).map((a: TAnnotationOrStub) => a.id);
   } else if (trackNarrowing) {
     ids = [];
-    for (const annotation of annotationStore.annotationsForIteration) {
+    const source = annotationStore.stubOnlyMode
+      ? annotationStore.annotationStubs.values()
+      : annotationStore.annotationsForIteration;
+    for (const annotation of source) {
       if (passesTrackFilters(annotation.id)) {
         ids.push(annotation.id);
       }
@@ -5348,7 +5485,26 @@ watch(
 // active bound — must refresh visibility like any filter change. A stable
 // constant while the opt-in is off, so no extra firing in the common case.
 watch(
-  [filteredAnnotations, xy, z, time, annotationPassesTrackFilters],
+  [
+    // Watch the raw population directly for loads/edits without evaluating
+    // filteredAnnotations (which materializes Array.from(annotationStubs.values())
+    // in stub-only mode). Only read filteredAnnotations when filteredDraw and an
+    // active filter actually narrow the visibility set.
+    () =>
+      annotationStore.stubOnlyMode
+        ? annotationStore.annotationStubs
+        : annotationStore.annotations,
+    () =>
+      store.filteredDraw && filterStore.hasActiveAnnotationFilters
+        ? filteredAnnotations.value
+        : null,
+    () => store.filteredDraw,
+    () => filterStore.hasActiveAnnotationFilters,
+    xy,
+    z,
+    time,
+    annotationPassesTrackFilters,
+  ],
   updateVisibility,
 );
 

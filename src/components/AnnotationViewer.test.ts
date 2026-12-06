@@ -425,6 +425,8 @@ vi.mock("@/store/annotation", () => {
     hoveredAnnotationId: null as string | null,
     pendingAnnotation: null as any,
     stubOnlyMode: false,
+    mutationCounter: 0,
+    contentRevision: 0,
     overviewConfig: {
       enabled: false,
       mode: "shapes",
@@ -489,6 +491,7 @@ vi.mock("@/store/filters", () => {
   return {
     default: reactive({
       filteredAnnotations: [] as any[],
+      hasActiveAnnotationFilters: false,
       roiFilters: [] as any[],
       emptyROIFilter: null as any,
       validateNewROIFilter: vi.fn(),
@@ -720,6 +723,8 @@ describe("AnnotationViewer", () => {
     mockedAnnotationStore.pendingAnnotation = null;
     mockedAnnotationStore.annotationIdToIdx = {};
     mockedAnnotationStore.stubOnlyMode = false;
+    mockedAnnotationStore.mutationCounter = 0;
+    mockedAnnotationStore.contentRevision = 0;
     mockedAnnotationStore.overviewConfig = {
       enabled: false,
       mode: "shapes",
@@ -753,6 +758,7 @@ describe("AnnotationViewer", () => {
     mockedPropertiesStore.propertyValues = {};
 
     mockedFilterStore.filteredAnnotations = [];
+    mockedFilterStore.hasActiveAnnotationFilters = false;
     mockedFilterStore.roiFilters = [];
     mockedFilterStore.emptyROIFilter = null;
 
@@ -1408,6 +1414,236 @@ describe("AnnotationViewer", () => {
         const result = (wrapper.vm as any).layerAnnotations;
         expect(result.get("l1")?.has("a1")).toBe(true);
       });
+
+      describe("stub-only mode fast path", () => {
+        function makeStub(overrides: Record<string, any> = {}): any {
+          return {
+            id: "s1",
+            centroid: { x: 10, y: 20 },
+            location: { XY: 0, Z: 0, Time: 0 },
+            shape: "polygon",
+            channel: 0,
+            tags: [],
+            color: null,
+            estimatedRadius: 5,
+            ...overrides,
+          };
+        }
+
+        it("resolves visibleAnnotationIds directly from stubs/hydrated without reading annotationsForIteration", () => {
+          const l1 = makeLayer({ id: "l1", channel: 0, visible: true });
+          const l2 = makeLayer({ id: "l2", channel: 1, visible: true });
+          const lHidden = makeLayer({
+            id: "l-hidden",
+            channel: 0,
+            visible: false,
+          });
+          mockedStore.layers = [l1, l2, lHidden];
+          mockedStore.showAnnotationsFromHiddenLayers = false;
+          (mockedStore.layerSliceIndexes as any).mockReturnValue({
+            xyIndex: 0,
+            zIndex: 0,
+            tIndex: 0,
+          });
+
+          const s1 = makeStub({ id: "s1", channel: 0 });
+          const s2 = makeStub({ id: "s2", channel: 1 });
+          const sOffSlice = makeStub({
+            id: "s-off",
+            channel: 0,
+            location: { XY: 0, Z: 2, Time: 0 },
+          });
+          const sInvisible = makeStub({ id: "s-invis", channel: 0 });
+          const h2 = makeAnnotation({ id: "s2", channel: 1 });
+
+          mockedAnnotationStore.stubOnlyMode = true;
+          mockedAnnotationStore.annotationStubs = new Map([
+            [s1.id, s1],
+            [s2.id, s2],
+            [sOffSlice.id, sOffSlice],
+            [sInvisible.id, sInvisible],
+          ]) as any;
+          mockedAnnotationStore.hydratedAnnotations = new Map([[h2.id, h2]]);
+          mockedAnnotationStore.visibleAnnotationIds = new Set([
+            "s1",
+            "s2",
+            "s-off",
+            "missing-id",
+          ]);
+          // Intentionally leave mockedAnnotationStore.annotations empty: if
+          // layerAnnotations fell back to displayableAnnotationsByChannel, it
+          // would see zero annotations.
+          mockedAnnotationStore.annotations = [];
+
+          wrapper = mountComponent({ lowestLayer: 0, layerCount: 3 });
+          const result = (wrapper.vm as any).layerAnnotations;
+          expect([...result.get("l1")!.keys()]).toEqual(["s1"]);
+          expect(result.get("l1")!.get("s1")).toStrictEqual(s1);
+          expect([...result.get("l2")!.keys()]).toEqual(["s2"]);
+          // Prefers hydrated annotation over raw stub.
+          expect(result.get("l2")!.get("s2")).toStrictEqual(h2);
+          // Hidden layer stays empty when showAnnotationsFromHiddenLayers is false.
+          expect(result.get("l-hidden")!.size).toBe(0);
+        });
+
+        it("routes by stub.channel and stub.location while storing hydrated renderData", () => {
+          const l0 = makeLayer({ id: "l0", channel: 0, visible: true });
+          const l1 = makeLayer({ id: "l1", channel: 1, visible: true });
+          mockedStore.layers = [l0, l1];
+          (mockedStore.layerSliceIndexes as any).mockReturnValue({
+            xyIndex: 0,
+            zIndex: 0,
+            tIndex: 0,
+          });
+
+          const stub = makeStub({
+            id: "s-route",
+            channel: 0,
+            location: { XY: 0, Z: 0, Time: 0 },
+          });
+          // Hydrated payload carries a different channel/location than the stub.
+          const hydrated = makeAnnotation({
+            id: "s-route",
+            channel: 1,
+            location: { XY: 0, Z: 9, Time: 0 },
+          });
+
+          mockedAnnotationStore.stubOnlyMode = true;
+          mockedAnnotationStore.annotationStubs = new Map([
+            [stub.id, stub],
+          ]) as any;
+          mockedAnnotationStore.hydratedAnnotations = new Map([
+            [hydrated.id, hydrated],
+          ]);
+          mockedAnnotationStore.visibleAnnotationIds = new Set([stub.id]);
+
+          wrapper = mountComponent({ lowestLayer: 0, layerCount: 2 });
+          const result = (wrapper.vm as any).layerAnnotations;
+          expect([...result.get("l0")!.keys()]).toEqual(["s-route"]);
+          expect(result.get("l0")!.get("s-route")).toStrictEqual(hydrated);
+          expect(result.get("l1")!.size).toBe(0);
+        });
+
+        it("includes hidden layers, max-merge, and multiple layers on the same channel in stub-only mode", () => {
+          const l1 = makeLayer({ id: "l1", channel: 0, visible: false });
+          const l2 = makeLayer({
+            id: "l2",
+            channel: 0,
+            visible: true,
+            z: { type: "max-merge", value: 0 },
+          });
+          mockedStore.layers = [l1, l2];
+          mockedStore.showAnnotationsFromHiddenLayers = true;
+          (mockedStore.layerSliceIndexes as any).mockReturnValue({
+            xyIndex: 0,
+            zIndex: 0,
+            tIndex: 0,
+          });
+
+          const sZ0 = makeStub({
+            id: "z0",
+            channel: 0,
+            location: { XY: 0, Z: 0, Time: 0 },
+          });
+          const sZ5 = makeStub({
+            id: "z5",
+            channel: 0,
+            location: { XY: 0, Z: 5, Time: 0 },
+          });
+          mockedAnnotationStore.stubOnlyMode = true;
+          mockedAnnotationStore.annotationStubs = new Map([
+            ["z0", sZ0],
+            ["z5", sZ5],
+          ]) as any;
+          mockedAnnotationStore.visibleAnnotationIds = new Set(["z0", "z5"]);
+
+          wrapper = mountComponent({ lowestLayer: 0, layerCount: 2 });
+          const result = (wrapper.vm as any).layerAnnotations;
+          expect([...result.get("l1")!.keys()]).toEqual(["z0"]);
+          expect([...result.get("l2")!.keys()]).toEqual(["z0", "z5"]);
+        });
+
+        it("respects active client filters and zero-match filters in stub-only mode even when visibleAnnotationIds is broader", async () => {
+          const l1 = makeLayer({ id: "l1", channel: 0, visible: true });
+          mockedStore.layers = [l1];
+          mockedStore.filteredDraw = true;
+          (mockedStore.layerSliceIndexes as any).mockReturnValue({
+            xyIndex: 0,
+            zIndex: 0,
+            tIndex: 0,
+          });
+
+          const s1 = makeStub({ id: "s1", channel: 0 });
+          const s2 = makeStub({ id: "s2", channel: 0 });
+          mockedAnnotationStore.stubOnlyMode = true;
+          mockedAnnotationStore.annotationStubs = new Map([
+            ["s1", s1],
+            ["s2", s2],
+          ]) as any;
+          mockedAnnotationStore.visibleAnnotationIds = new Set(["s1", "s2"]);
+          mockedFilterStore.hasActiveAnnotationFilters = true;
+          mockedFilterStore.filteredAnnotations = [s1];
+
+          wrapper = mountComponent({ lowestLayer: 0, layerCount: 1 });
+          expect([
+            ...(wrapper.vm as any).layerAnnotations.get("l1")!.keys(),
+          ]).toEqual(["s1"]);
+
+          // Active filter matching 0 objects hides everything immediately.
+          mockedFilterStore.filteredAnnotations = [];
+          await wrapper.vm.$nextTick();
+          expect((wrapper.vm as any).layerAnnotations.get("l1")!.size).toBe(0);
+
+          // Turning off active filters reveals all visible stubs again.
+          mockedFilterStore.hasActiveAnnotationFilters = false;
+          await wrapper.vm.$nextTick();
+          expect([
+            ...(wrapper.vm as any).layerAnnotations.get("l1")!.keys(),
+          ]).toEqual(["s1", "s2"]);
+        });
+
+        it("respects drawAnnotations=false and trackFilterHidesObjects in stub-only mode", async () => {
+          const l1 = makeLayer({ id: "l1", channel: 0, visible: true });
+          mockedStore.layers = [l1];
+          (mockedStore.layerSliceIndexes as any).mockReturnValue({
+            xyIndex: 0,
+            zIndex: 0,
+            tIndex: 0,
+          });
+
+          const s1 = makeStub({ id: "a1", channel: 0 });
+          const s2 = makeStub({ id: "a2", channel: 0 });
+          const solo = makeStub({ id: "solo", channel: 0 });
+          mockedAnnotationStore.stubOnlyMode = true;
+          mockedAnnotationStore.annotationStubs = new Map([
+            ["a1", s1],
+            ["a2", s2],
+            ["solo", solo],
+          ]) as any;
+          mockedAnnotationStore.visibleAnnotationIds = new Set([
+            "a1",
+            "a2",
+            "solo",
+          ]);
+          mockedAnnotationStore.annotationConnections = [
+            makeConnection({ id: "c1", parentId: "a1", childId: "a2" }),
+          ];
+          connectionListStore.setTrackFilters({
+            ...createEmptyTrackFilters(),
+            connectionCount: { min: 2, max: null },
+          });
+          connectionListStore.setHideFilteredTrackObjects(true);
+
+          wrapper = mountComponent({ lowestLayer: 0, layerCount: 1 });
+          expect([
+            ...(wrapper.vm as any).layerAnnotations.get("l1")!.keys(),
+          ]).toEqual(["solo"]);
+
+          mockedStore.drawAnnotations = false;
+          await wrapper.vm.$nextTick();
+          expect((wrapper.vm as any).layerAnnotations.get("l1")!.size).toBe(0);
+        });
+      });
     });
 
     // --- validLayers ---
@@ -1673,6 +1909,169 @@ describe("AnnotationViewer", () => {
         ).mock.calls;
         expect(calls.length).toBeGreaterThan(0);
         expect(calls[calls.length - 1][0].filteredIds).toEqual(["solo"]);
+      });
+
+      // Three-state filteredIds contract: undefined when no filter is active
+      // (avoids allocating a 700K id array on every pan/zoom/frame change),
+      // [] when an active filter matches 0 objects, and [ids...] when it
+      // matches a subset.
+      it("obeys the three-state filteredIds contract in updateVisibility", async () => {
+        setupTwoDisplayedAnnotations();
+        mockedStore.filteredDraw = true;
+        mockedFilterStore.hasActiveAnnotationFilters = false;
+        mockedFilterStore.filteredAnnotations = [];
+
+        wrapper = mountComponent({ lowestLayer: 0, layerCount: 1 });
+        (mockedAnnotationStore.updateVisibilityAndHydration as any).mockClear();
+
+        // No active filter (even with filteredDraw=true) => omit filteredIds.
+        mockedStore.z = 1;
+        await wrapper.vm.$nextTick();
+        let calls = (mockedAnnotationStore.updateVisibilityAndHydration as any)
+          .mock.calls;
+        expect(calls.length).toBeGreaterThan(0);
+        expect(calls[calls.length - 1][0]).not.toHaveProperty("filteredIds");
+
+        // Active filter matching 0 objects => pass filteredIds: [] (NOT undefined).
+        (mockedAnnotationStore.updateVisibilityAndHydration as any).mockClear();
+        mockedFilterStore.hasActiveAnnotationFilters = true;
+        mockedFilterStore.filteredAnnotations = [];
+        await wrapper.vm.$nextTick();
+        calls = (mockedAnnotationStore.updateVisibilityAndHydration as any).mock
+          .calls;
+        expect(calls.length).toBeGreaterThan(0);
+        expect(calls[calls.length - 1][0].filteredIds).toEqual([]);
+
+        // Active filter matching a subset => pass those ids.
+        (mockedAnnotationStore.updateVisibilityAndHydration as any).mockClear();
+        mockedFilterStore.filteredAnnotations = [makeAnnotation({ id: "a1" })];
+        await wrapper.vm.$nextTick();
+        calls = (mockedAnnotationStore.updateVisibilityAndHydration as any).mock
+          .calls;
+        expect(calls.length).toBeGreaterThan(0);
+        expect(calls[calls.length - 1][0].filteredIds).toEqual(["a1"]);
+
+        // Turning filteredDraw off omits filteredIds again immediately.
+        (mockedAnnotationStore.updateVisibilityAndHydration as any).mockClear();
+        mockedStore.filteredDraw = false;
+        await wrapper.vm.$nextTick();
+        calls = (mockedAnnotationStore.updateVisibilityAndHydration as any).mock
+          .calls;
+        expect(calls.length).toBeGreaterThan(0);
+        expect(calls[calls.length - 1][0]).not.toHaveProperty("filteredIds");
+      });
+
+      it("does not evaluate filteredAnnotations on stub updates when unfiltered and tooltips are off, while still triggering updateVisibility", async () => {
+        mockedStore.layers = [makeLayer({ id: "l1", channel: 0 })];
+        mockedStore.filteredDraw = true;
+        mockedStore.showTooltips = false;
+        mockedAnnotationStore.stubOnlyMode = true;
+        mockedAnnotationStore.annotationStubs = new Map() as any;
+        mockedFilterStore.hasActiveAnnotationFilters = false;
+
+        let filteredReads = 0;
+        const originalDescriptor = Object.getOwnPropertyDescriptor(
+          mockedFilterStore,
+          "filteredAnnotations",
+        );
+        Object.defineProperty(mockedFilterStore, "filteredAnnotations", {
+          configurable: true,
+          get() {
+            filteredReads++;
+            return [];
+          },
+        });
+        try {
+          wrapper = mountComponent({ lowestLayer: 0, layerCount: 1 });
+          await wrapper.vm.$nextTick();
+          expect(filteredReads).toBe(0);
+
+          (
+            mockedAnnotationStore.updateVisibilityAndHydration as any
+          ).mockClear();
+          mockedAnnotationStore.annotationStubs = new Map([
+            [
+              "s1",
+              {
+                id: "s1",
+                centroid: { x: 10, y: 20 },
+                location: { XY: 0, Z: 0, Time: 0 },
+                shape: "polygon",
+                channel: 0,
+                tags: [],
+                color: null,
+                estimatedRadius: 5,
+              },
+            ],
+          ]) as any;
+          await wrapper.vm.$nextTick();
+
+          expect(filteredReads).toBe(0);
+          const calls = (
+            mockedAnnotationStore.updateVisibilityAndHydration as any
+          ).mock.calls;
+          expect(calls.length).toBeGreaterThan(0);
+          expect(calls[calls.length - 1][0]).not.toHaveProperty("filteredIds");
+        } finally {
+          if (originalDescriptor) {
+            Object.defineProperty(
+              mockedFilterStore,
+              "filteredAnnotations",
+              originalDescriptor,
+            );
+          } else {
+            Object.defineProperty(mockedFilterStore, "filteredAnnotations", {
+              configurable: true,
+              writable: true,
+              value: [],
+            });
+          }
+        }
+      });
+
+      it("returns early from drawNewConnections without reading centroids when there are no connections", () => {
+        const layer = makeLayer({ id: "l1", channel: 0, visible: true });
+        mockedStore.layers = [layer];
+        mockedAnnotationStore.annotationConnections = [];
+        let centroidGetterRead = false;
+        const originalDescriptor = Object.getOwnPropertyDescriptor(
+          mockedAnnotationStore,
+          "annotationCentroids",
+        );
+        Object.defineProperty(mockedAnnotationStore, "annotationCentroids", {
+          configurable: true,
+          get() {
+            centroidGetterRead = true;
+            return {};
+          },
+        });
+        try {
+          wrapper = mountComponent({ lowestLayer: 0, layerCount: 1 });
+          const aLayer = (wrapper.vm as any).annotationLayer;
+          aLayer.addAnnotation.mockClear();
+          centroidGetterRead = false;
+          (wrapper.vm as any).drawNewConnections(new Map());
+          expect(centroidGetterRead).toBe(false);
+          expect(aLayer.addAnnotation).not.toHaveBeenCalled();
+        } finally {
+          if (originalDescriptor) {
+            Object.defineProperty(
+              mockedAnnotationStore,
+              "annotationCentroids",
+              originalDescriptor,
+            );
+          } else {
+            Object.defineProperty(
+              mockedAnnotationStore,
+              "annotationCentroids",
+              {
+                configurable: true,
+                writable: true,
+                value: {},
+              },
+            );
+          }
+        }
       });
 
       it("styles a selected connection at construction, not only on restyle", () => {
@@ -4608,6 +5007,73 @@ describe("AnnotationViewer", () => {
         expect(mountWithOneAnnotation(100, 2)).toEqual({ x: 10, y: 20 });
       });
 
+      it("returns annotationCentroids directly in O(1) without copying when not unrolling", () => {
+        const centroids = { a1: { x: 10, y: 20 } };
+        mockedStore.dataset = {
+          ...mockedStore.dataset,
+          anyImage: () => ({ sizeX: 100, sizeY: 100 }),
+          images: () => [],
+        } as any;
+        mockedAnnotationStore.annotations = [];
+        mockedAnnotationStore.annotationCentroids = centroids;
+
+        wrapper = mountComponent({ unrollW: 2 });
+        expect((wrapper.vm as any).unrolledCentroidCoordinates).toStrictEqual(
+          centroids,
+        );
+        // Same reference as the store's reactive proxy (no per-annotation copy).
+        expect((wrapper.vm as any).unrolledCentroidCoordinates).toBe(
+          mockedAnnotationStore.annotationCentroids,
+        );
+      });
+
+      it("returns empty object when dataset has no sized image", () => {
+        mockedStore.dataset = {
+          ...mockedStore.dataset,
+          anyImage: () => null,
+          images: () => [],
+        } as any;
+        mockedAnnotationStore.annotationCentroids = { a1: { x: 10, y: 20 } };
+
+        wrapper = mountComponent({ unrollW: 2 });
+        expect((wrapper.vm as any).unrolledCentroidCoordinates).toEqual({});
+      });
+
+      it("offsets stubs from annotationStubs when unrolling in stubOnlyMode", () => {
+        mockedStore.unroll = true;
+        (unrollIndexFromImages as any).mockReturnValue(1);
+        mockedStore.dataset = {
+          ...mockedStore.dataset,
+          anyImage: () => ({ sizeX: 100, sizeY: 100 }),
+          images: () => [],
+        } as any;
+        mockedAnnotationStore.stubOnlyMode = true;
+        mockedAnnotationStore.annotations = [];
+        mockedAnnotationStore.annotationStubs = new Map([
+          [
+            "s1",
+            {
+              id: "s1",
+              centroid: { x: 10, y: 20 },
+              location: { XY: 0, Z: 0, Time: 1 },
+              shape: "polygon",
+              channel: 0,
+              tags: [],
+              color: null,
+              estimatedRadius: 5,
+            },
+          ],
+        ]) as any;
+        mockedAnnotationStore.annotationCentroids = { s1: { x: 10, y: 20 } };
+
+        wrapper = mountComponent({ unrollW: 2 });
+        expect((wrapper.vm as any).unrolledCentroidCoordinates.s1).toEqual({
+          x: 110,
+          y: 20,
+          z: undefined,
+        });
+      });
+
       it("offsets a centroid by its frame's grid cell", () => {
         mockedStore.unroll = true;
         // cell 1 in a 2-wide grid ⇒ column 1, row 0
@@ -5364,6 +5830,12 @@ describe("AnnotationViewer", () => {
               (mockedAnnotationStore.mutationCounter ?? 0) + 1),
         ],
         [
+          "contentRevision",
+          () =>
+            (mockedAnnotationStore.contentRevision =
+              (mockedAnnotationStore.contentRevision ?? 0) + 1),
+        ],
+        [
           "connection selection",
           () => connectionListStore.setSelectedConnectionIds(["c1"]),
         ],
@@ -5423,6 +5895,27 @@ describe("AnnotationViewer", () => {
         (wrapper.vm as any).drawTimelapseConnectionsAndCentroids();
 
         expect((wrapper.vm as any).timelapseRebuildCount).toBe(afterFirst + 1);
+      });
+
+      it("rebuilds timelapse features when annotationCentroids is mutated in place with contentRevision++", () => {
+        setupTwoTimepointTrack();
+        mockedStore.time = 0;
+        wrapper = mountComponent({ lowestLayer: 0, layerCount: 1 });
+        (wrapper.vm as any).drawTimelapseConnectionsAndCentroids();
+        const afterFirst = (wrapper.vm as any).timelapseRebuildCount;
+
+        // Mutate the centroid entry in place (same annotationCentroids object
+        // identity, unchanged mutationCounter) and bump contentRevision,
+        // matching setAnnotationsAtIndices / rollback / server readback.
+        mockedAnnotationStore.annotationCentroids.a1 = { x: 99, y: 88 };
+        mockedAnnotationStore.contentRevision += 1;
+        (wrapper.vm as any).drawTimelapseConnectionsAndCentroids();
+
+        expect((wrapper.vm as any).timelapseRebuildCount).toBe(afterFirst + 1);
+        const segment = (wrapper.vm as any).timelapseLayer
+          .annotations()
+          .find((f: any) => f.options().isConnection);
+        expect(segment?.options().tlGeom).toEqual([30, 40, 99, 88]);
       });
 
       // --- hover highlighting on the timelapse layer ---
