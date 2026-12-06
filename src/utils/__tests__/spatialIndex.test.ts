@@ -1,5 +1,9 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { AnnotationSpatialIndex, type IBoundingBox } from "../spatialIndex";
+import {
+  AnnotationSpatialIndex,
+  frameKeyForLocation,
+  type IBoundingBox,
+} from "../spatialIndex";
 import { hashString, selectStableSubset } from "../stableSubset";
 import { selectVisibleIds } from "../visibilityBudget";
 
@@ -538,6 +542,231 @@ describe("AnnotationSpatialIndex", () => {
       expect(searchSpy).not.toHaveBeenCalled();
       expect(afterReset.inViewportTotal).toBe(1);
       expect(afterReset.visibleInViewport).toEqual(["fresh"]);
+    });
+
+    it("scopes multi-frame queries to the current frame with exact parity (100 frames, empty frame, upsert, NaN)", () => {
+      const items: { id: string; x: number; y: number; frameKey: string }[] =
+        [];
+      const numFrames = 100;
+      const perFrame = 60;
+      for (let f = 0; f < numFrames; f++) {
+        const frameKey = frameKeyForLocation({ XY: 0, Z: f, Time: 0 });
+        for (let i = 0; i < perFrame; i++) {
+          items.push({
+            id: `f${f}-obj-${i}`,
+            x: ((f * 31 + i * 47) % 1000) + 0.5,
+            y: ((f * 53 + i * 29) % 1000) + 0.5,
+            frameKey,
+          });
+        }
+      }
+      index.bulkLoad(items);
+      const allIds = items.map((it) => it.id);
+      const frameById = new Map(items.map((it) => [it.id, it.frameKey]));
+      const searchSpy = vi.spyOn((index as any).tree, "search");
+
+      const targetFrame = frameKeyForLocation({ XY: 0, Z: 42, Time: 0 });
+      const matchesFrame = (id: string) => frameById.get(id) === targetFrame;
+      const matchesFrameFiltered = (id: string) =>
+        frameById.get(id) === targetFrame && hashString(id) % 3 === 0;
+
+      // Sparse frame (60 items <= 20,000): wide viewport, zoomed-in sparse,
+      // mid-zoom, and null bounds must skip tree.search and match naive parity.
+      const boxes: (IBoundingBox | null)[] = [
+        null,
+        { minX: -10, minY: -10, maxX: 1010, maxY: 1010 },
+        { minX: 100, minY: 100, maxX: 250, maxY: 250 },
+        { minX: 0, minY: 0, maxX: 500, maxY: 500 },
+      ];
+      for (const matches of [matchesFrame, matchesFrameFiltered]) {
+        for (const innerBox of boxes) {
+          const outerBox = innerBox
+            ? {
+                minX: innerBox.minX - (innerBox.maxX - innerBox.minX) * 0.5,
+                minY: innerBox.minY - (innerBox.maxY - innerBox.minY) * 0.5,
+                maxX: innerBox.maxX + (innerBox.maxX - innerBox.minX) * 0.5,
+                maxY: innerBox.maxY + (innerBox.maxY - innerBox.minY) * 0.5,
+              }
+            : null;
+          for (const budget of [0, 10, 40, 100]) {
+            searchSpy.mockClear();
+            const actual = index.selectVisibleByViewports(
+              matches,
+              innerBox,
+              outerBox,
+              budget,
+              targetFrame,
+            );
+            expect(searchSpy).not.toHaveBeenCalled();
+            const expected = naiveReference(
+              allIds,
+              matches,
+              innerBox,
+              outerBox,
+              budget,
+            );
+            expect(actual.inViewportTotal).toBe(expected.inViewportTotal);
+            expect(new Set(actual.visibleInViewport)).toEqual(
+              new Set(expected.visibleInViewport),
+            );
+            expect(new Set(actual.visibleMargin)).toEqual(
+              new Set(expected.visibleMargin),
+            );
+            expect(new Set(actual.visibleOutside)).toEqual(
+              new Set(expected.visibleOutside),
+            );
+          }
+        }
+      }
+
+      // Empty frame returns immediately in O(1) without touching RBush.
+      searchSpy.mockClear();
+      const emptyFrame = frameKeyForLocation({ XY: 0, Z: 999, Time: 0 });
+      expect(
+        index.selectVisibleByViewports(
+          () => true,
+          { minX: 0, minY: 0, maxX: 1000, maxY: 1000 },
+          { minX: -500, minY: -500, maxX: 1500, maxY: 1500 },
+          100,
+          emptyFrame,
+        ),
+      ).toEqual({
+        inViewportTotal: 0,
+        visibleInViewport: [],
+        visibleMargin: [],
+        visibleOutside: [],
+      });
+      expect(searchSpy).not.toHaveBeenCalled();
+
+      // Upsert moving an item between frames + NaN coord on multi-frame.
+      const movedId = "f42-obj-0";
+      const destFrame = frameKeyForLocation({ XY: 0, Z: 99, Time: 0 });
+      index.insert(movedId, 50, 50, destFrame);
+      frameById.set(movedId, destFrame);
+      const oldFrameRes = index.selectVisibleByViewports(
+        (id) => frameById.get(id) === targetFrame,
+        { minX: -10, minY: -10, maxX: 1010, maxY: 1010 },
+        { minX: -500, minY: -500, maxX: 1500, maxY: 1500 },
+        100,
+        targetFrame,
+      );
+      expect(oldFrameRes.inViewportTotal).toBe(perFrame - 1);
+      expect(oldFrameRes.visibleInViewport).not.toContain(movedId);
+
+      // Move (x, y) without passing frameKey preserves destFrame.
+      index.insert(movedId, 60, 60);
+      const newFrameRes = index.selectVisibleByViewports(
+        (id) => frameById.get(id) === destFrame,
+        { minX: -10, minY: -10, maxX: 1010, maxY: 1010 },
+        { minX: -500, minY: -500, maxX: 1500, maxY: 1500 },
+        100,
+        destFrame,
+      );
+      expect(newFrameRes.inViewportTotal).toBe(perFrame + 1);
+      expect(newFrameRes.visibleInViewport).toContain(movedId);
+
+      // Non-finite coord on multi-frame lands in outside, never inViewport.
+      index.insert("nan-multi", Number.NaN, 10, targetFrame);
+      frameById.set("nan-multi", targetFrame);
+      const nanRes = index.selectVisibleByViewports(
+        (id) => frameById.get(id) === targetFrame,
+        { minX: -10, minY: -10, maxX: 1010, maxY: 1010 },
+        { minX: -500, minY: -500, maxX: 1500, maxY: 1500 },
+        100,
+        targetFrame,
+      );
+      expect(nanRes.inViewportTotal).toBe(perFrame - 1);
+      expect(nanRes.visibleOutside).toEqual(["nan-multi"]);
+    });
+
+    it("handles single-frame O(1) empty-frame short-circuit and lazy transition to multi-frame on insert", () => {
+      const f0 = frameKeyForLocation({ XY: 0, Z: 0, Time: 0 });
+      const f1 = frameKeyForLocation({ XY: 0, Z: 1, Time: 0 });
+      index.bulkLoad([
+        { id: "a", x: 10, y: 10, frameKey: f0 },
+        { id: "b", x: 20, y: 20, frameKey: f0 },
+      ]);
+      // Single-frame dataset keeps byFrame null (0 extra bytes).
+      expect((index as any).byFrame).toBeNull();
+      const searchSpy = vi.spyOn((index as any).tree, "search");
+
+      // Querying another frame returns empty in O(1).
+      const empty = index.selectVisibleByViewports(
+        () => true,
+        { minX: 0, minY: 0, maxX: 100, maxY: 100 },
+        { minX: -50, minY: -50, maxX: 150, maxY: 150 },
+        10,
+        f1,
+      );
+      expect(empty.inViewportTotal).toBe(0);
+      expect(searchSpy).not.toHaveBeenCalled();
+
+      // Inserting a second frame lazily materializes byFrame.
+      index.insert("c", 30, 30, f1);
+      expect((index as any).byFrame).not.toBeNull();
+      const f1Res = index.selectVisibleByViewports(
+        () => true,
+        { minX: 0, minY: 0, maxX: 100, maxY: 100 },
+        { minX: -50, minY: -50, maxX: 150, maxY: 150 },
+        10,
+        f1,
+      );
+      expect(f1Res.inViewportTotal).toBe(1);
+      expect(f1Res.visibleInViewport).toEqual(["c"]);
+    });
+
+    it("matches naive parity on dense multi-frame datasets exceeding direct-scan threshold", () => {
+      // Frame 0 has 21,000 items (> 20,000 threshold) and Frame 1 has 45,000
+      // items, exercising both the RBush zoomed-in path and the multi-frame
+      // tier-3 outside branches (frame < 50% and frame >= 50% of total).
+      const f0 = frameKeyForLocation({ XY: 0, Z: 0, Time: 0 });
+      const f1 = frameKeyForLocation({ XY: 0, Z: 1, Time: 0 });
+      const items: { id: string; x: number; y: number; frameKey: string }[] =
+        [];
+      for (let i = 0; i < 21_000; i++) {
+        items.push({
+          id: `f0-${i}`,
+          x: (i * 37) % 10_000,
+          y: (i * 53) % 10_000,
+          frameKey: f0,
+        });
+      }
+      for (let i = 0; i < 45_000; i++) {
+        items.push({
+          id: `f1-${i}`,
+          x: (i * 41) % 10_000,
+          y: (i * 59) % 10_000,
+          frameKey: f1,
+        });
+      }
+      index.bulkLoad(items);
+      const allIds = items.map((it) => it.id);
+
+      // Tiny zoomed-in box forces tier 3 (`outside`) on both frames.
+      const inner = { minX: 0, minY: 0, maxX: 100, maxY: 100 };
+      const outer = { minX: -50, minY: -50, maxX: 150, maxY: 150 };
+      for (const fk of [f0, f1]) {
+        const prefix = fk === f0 ? "f0-" : "f1-";
+        const matches = (id: string) => id.startsWith(prefix);
+        const actual = index.selectVisibleByViewports(
+          matches,
+          inner,
+          outer,
+          500,
+          fk,
+        );
+        const expected = naiveReference(allIds, matches, inner, outer, 500);
+        expect(actual.inViewportTotal).toBe(expected.inViewportTotal);
+        expect(new Set(actual.visibleInViewport)).toEqual(
+          new Set(expected.visibleInViewport),
+        );
+        expect(new Set(actual.visibleMargin)).toEqual(
+          new Set(expected.visibleMargin),
+        );
+        expect(new Set(actual.visibleOutside)).toEqual(
+          new Set(expected.visibleOutside),
+        );
+      }
     });
   });
 });

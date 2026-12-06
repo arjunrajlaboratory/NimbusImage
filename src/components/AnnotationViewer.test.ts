@@ -703,6 +703,7 @@ describe("AnnotationViewer", () => {
     mockedFilterStore.filteredAnnotations = [];
     mockedFilterStore.roiFilters = [];
     mockedFilterStore.emptyROIFilter = null;
+    delete (mockedFilterStore as any).activeConstraintCount;
 
     vi.clearAllMocks();
   });
@@ -8319,6 +8320,36 @@ describe("AnnotationViewer", () => {
         const secondFilteredIds =
           secondCalls[secondCalls.length - 1][0].filteredIds;
         expect(secondFilteredIds).toBe(firstFilteredIds);
+      });
+
+      it("omits filteredIds when filteredDraw is true but activeConstraintCount is 0", async () => {
+        mockedStore.filteredDraw = true;
+        (mockedFilterStore as any).activeConstraintCount = 0;
+        mockedFilterStore.filteredAnnotations = [
+          makeAnnotation({ id: "f1" }),
+          makeAnnotation({ id: "f2" }),
+        ];
+        wrapper = mountComponent();
+        await wrapper.vm.$nextTick();
+        vi.advanceTimersByTime(300);
+        const calls = (
+          mockedAnnotationStore.updateVisibilityAndHydration as any
+        ).mock.calls;
+        expect(calls.length).toBeGreaterThan(0);
+        expect(calls[calls.length - 1][0].filteredIds).toBeUndefined();
+
+        // Once a constraint activates, visibilityFilteredIds populates a Set.
+        (mockedAnnotationStore.updateVisibilityAndHydration as any).mockClear();
+        (mockedFilterStore as any).activeConstraintCount = 1;
+        mockedStore.z = mockedStore.z + 1;
+        await wrapper.vm.$nextTick();
+        const activeCalls = (
+          mockedAnnotationStore.updateVisibilityAndHydration as any
+        ).mock.calls;
+        expect(activeCalls.length).toBeGreaterThan(0);
+        expect(activeCalls[activeCalls.length - 1][0].filteredIds).toEqual(
+          new Set(["f1", "f2"]),
+        );
       });
     });
   });

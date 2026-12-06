@@ -41,7 +41,9 @@ vi.mock("geojs", () => ({
   default: { util: { pointInPolygon: () => false } },
 }));
 
-import annotationStore from "@/store/annotation";
+import annotationStore, {
+  IMMEDIATE_HYDRATION_COALESCE_MS,
+} from "@/store/annotation";
 import store from "@/store/root";
 import { AnnotationShape, type IAnnotationStub } from "@/store/model";
 import { annotationSpatialIndex } from "@/utils/spatialIndex";
@@ -264,6 +266,7 @@ describe("annotationStore.updateVisibilityAndHydration (real store)", () => {
         maxHydrated: c.maxHydrated,
         immediateHydration: true,
       });
+      vi.advanceTimersByTime(IMMEDIATE_HYDRATION_COALESCE_MS);
 
       const expected = naiveExpected(stubs, {
         filteredIds: c.filteredIds,
@@ -322,7 +325,7 @@ describe("annotationStore.updateVisibilityAndHydration (real store)", () => {
     expect(annotationStore.viewportRenderedCount).toBe(0);
   });
 
-  it("debounces hydration by 200 ms by default, but fires immediately with immediateHydration: true", () => {
+  it("debounces hydration by 200 ms by default, and coalesces immediateHydration within 16 ms", () => {
     annotationStore.setStubsFromServer([makeStub("poly-1", 50, 50)]);
     const loc = { XY: 0, Z: 0, Time: 0 };
 
@@ -339,17 +342,55 @@ describe("annotationStore.updateVisibilityAndHydration (real store)", () => {
     const firstSignal: AbortSignal = hydrateSpy.mock.calls[0][1];
     expect(firstSignal.aborted).toBe(false);
 
-    // Immediate (e.g. post-camera-debounce pan): aborts previous in-flight
-    // fetch and starts immediately at 0 ms.
+    // Immediate (e.g. post-camera-debounce pan): waits only the 16 ms coalesce
+    // window, then aborts previous in-flight fetch and starts the new one.
     annotationStore.updateVisibilityAndHydration({
       currentFrameLocation: loc,
       gcsBounds: boundsRect(0, 0, 100, 100),
       immediateHydration: true,
     });
+    vi.advanceTimersByTime(IMMEDIATE_HYDRATION_COALESCE_MS - 1);
+    expect(hydrateSpy).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(1);
     expect(firstSignal.aborted).toBe(true);
     expect(hydrateSpy).toHaveBeenCalledTimes(2);
     const secondSignal: AbortSignal = hydrateSpy.mock.calls[1][1];
     expect(secondSignal.aborted).toBe(false);
+  });
+
+  it("coalesces multiple immediateHydration calls across viewers into a single /hydrate POST with 0 aborts", () => {
+    annotationStore.setStubsFromServer([
+      makeStub("poly-a", 50, 50),
+      makeStub("poly-b", 60, 60),
+    ]);
+    const loc = { XY: 0, Z: 0, Time: 0 };
+    const bounds = boundsRect(0, 0, 100, 100);
+
+    // Simulate 3 mounted AnnotationViewers in unroll mode firing their trailing
+    // camera debounce callbacks within a few milliseconds of each other.
+    annotationStore.updateVisibilityAndHydration({
+      currentFrameLocation: loc,
+      gcsBounds: bounds,
+      immediateHydration: true,
+    });
+    vi.advanceTimersByTime(3);
+    annotationStore.updateVisibilityAndHydration({
+      currentFrameLocation: loc,
+      gcsBounds: bounds,
+      immediateHydration: true,
+    });
+    vi.advanceTimersByTime(3);
+    annotationStore.updateVisibilityAndHydration({
+      currentFrameLocation: loc,
+      gcsBounds: bounds,
+      immediateHydration: true,
+    });
+
+    expect(hydrateSpy).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(IMMEDIATE_HYDRATION_COALESCE_MS);
+
+    expect(hydrateSpy).toHaveBeenCalledTimes(1);
+    expect(hydrateSpy.mock.calls[0][1].aborted).toBe(false);
   });
 
   it("cancels a pending debounced hydration when an immediateHydration call arrives", () => {
@@ -366,12 +407,13 @@ describe("annotationStore.updateVisibilityAndHydration (real store)", () => {
     vi.advanceTimersByTime(100);
     expect(hydrateSpy).not.toHaveBeenCalled();
 
-    // Immediate call on Z=1 cancels the Z=0 timer and fetches Z=1 right away.
+    // Immediate call on Z=1 cancels the Z=0 timer and fetches Z=1 after 16 ms.
     annotationStore.updateVisibilityAndHydration({
       currentFrameLocation: { XY: 0, Z: 1, Time: 0 },
       gcsBounds: boundsRect(0, 0, 100, 100),
       immediateHydration: true,
     });
+    vi.advanceTimersByTime(IMMEDIATE_HYDRATION_COALESCE_MS);
     expect(hydrateSpy).toHaveBeenCalledTimes(1);
     expect(hydrateSpy.mock.calls[0][0]).toEqual(["poly-z1"]);
 
@@ -388,6 +430,7 @@ describe("annotationStore.updateVisibilityAndHydration (real store)", () => {
       gcsBounds: boundsRect(0, 0, 100, 100),
       immediateHydration: true,
     });
+    vi.advanceTimersByTime(IMMEDIATE_HYDRATION_COALESCE_MS);
     expect(hydrateSpy).toHaveBeenCalledTimes(1);
     const signal: AbortSignal = hydrateSpy.mock.calls[0][1];
     expect(signal.aborted).toBe(false);
@@ -399,6 +442,62 @@ describe("annotationStore.updateVisibilityAndHydration (real store)", () => {
     });
     expect(signal.aborted).toBe(true);
     expect(hydrateSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("matches naive parity on a 100-frame dataset and handles empty frames in O(1)", () => {
+    const stubs: IAnnotationStub[] = [];
+    for (let t = 0; t < 100; t++) {
+      for (let i = 0; i < 20; i++) {
+        stubs.push(
+          makeStub(`t${t}-a${i}`, (i * 50) % 1000, (t * 10 + i * 30) % 1000, {
+            location: { XY: 0, Z: 0, Time: t },
+            estimatedRadius: 3 + (i % 7),
+          }),
+        );
+      }
+    }
+    annotationStore.setStubsFromServer(stubs);
+
+    const loc = { XY: 0, Z: 0, Time: 57 };
+    const bounds = boundsRect(-10, -10, 1010, 1010);
+    annotationStore.updateVisibilityAndHydration({
+      gcsBounds: bounds,
+      currentFrameLocation: loc,
+      maxVisible: 12,
+      maxHydrated: 6,
+      immediateHydration: true,
+    });
+    vi.advanceTimersByTime(IMMEDIATE_HYDRATION_COALESCE_MS);
+
+    const expected = naiveExpected(stubs, {
+      gcsBounds: bounds,
+      currentFrameLocation: loc,
+      visibleBudget: 12,
+      hydrationBudget: 6,
+    });
+    expect(annotationStore.visibleAnnotationIds).toEqual(expected.visibleSet);
+    expect(annotationStore.viewportAnnotationCount).toBe(
+      expected.viewportTotal,
+    );
+    expect(annotationStore.viewportRenderedCount).toBe(
+      expected.viewportRendered,
+    );
+    expect(new Set(hydrateSpy.mock.calls[0][0])).toEqual(expected.hydrateSet);
+
+    // Empty frame on multi-frame dataset
+    hydrateSpy.mockClear();
+    annotationStore.updateVisibilityAndHydration({
+      gcsBounds: bounds,
+      currentFrameLocation: { XY: 0, Z: 0, Time: 999 },
+      maxVisible: 12,
+      maxHydrated: 6,
+      immediateHydration: true,
+    });
+    vi.advanceTimersByTime(IMMEDIATE_HYDRATION_COALESCE_MS);
+    expect(annotationStore.visibleAnnotationIds.size).toBe(0);
+    expect(annotationStore.viewportAnnotationCount).toBe(0);
+    expect(annotationStore.viewportRenderedCount).toBe(0);
+    expect(hydrateSpy).not.toHaveBeenCalled();
   });
 
   it("honors empty filteredIds ([] and empty Set) as zero matches against a non-empty stub map", () => {

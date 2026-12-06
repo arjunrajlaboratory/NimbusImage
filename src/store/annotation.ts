@@ -57,6 +57,7 @@ import {
 import { selectVisibleIds, clampVisibleBudget } from "@/utils/visibilityBudget";
 import {
   annotationSpatialIndex,
+  frameKeyForLocation,
   type IBoundingBox,
 } from "@/utils/spatialIndex";
 import {
@@ -864,7 +865,12 @@ export class Annotations extends VuexModule {
     );
 
     // Spatial index
-    annotationSpatialIndex.insert(value.id, centroid.x, centroid.y);
+    annotationSpatialIndex.insert(
+      value.id,
+      centroid.x,
+      centroid.y,
+      frameKeyForLocation(value.location),
+    );
     this.contentRevision++;
   }
 
@@ -889,7 +895,12 @@ export class Annotations extends VuexModule {
       newHydrated.set(annotation.id, annotation);
 
       // Spatial index
-      annotationSpatialIndex.insert(annotation.id, centroid.x, centroid.y);
+      annotationSpatialIndex.insert(
+        annotation.id,
+        centroid.x,
+        centroid.y,
+        frameKeyForLocation(annotation.location),
+      );
     }
     this.annotationStubs = markRaw(newStubs);
     this.hydratedAnnotations = markRaw(newHydrated);
@@ -931,7 +942,12 @@ export class Annotations extends VuexModule {
     }
 
     // Insert new position into spatial index
-    annotationSpatialIndex.insert(annotation.id, centroid.x, centroid.y);
+    annotationSpatialIndex.insert(
+      annotation.id,
+      centroid.x,
+      centroid.y,
+      frameKeyForLocation(annotation.location),
+    );
     this.contentRevision++;
   }
 
@@ -961,16 +977,29 @@ export class Annotations extends VuexModule {
       // maps whenever the stub system is active, so an in-place edit that only
       // touched annotations[] would otherwise repaint stale color/tags/shape.
       const centroid = this.annotationCentroids[annotation.id];
-      if (this.annotationStubs.has(annotation.id)) {
+      const oldStub = this.annotationStubs.get(annotation.id);
+      if (oldStub) {
         nextStubs.set(annotation.id, stubFromAnnotation(annotation, centroid));
       }
       if (nextHydrated.has(annotation.id)) {
         nextHydrated.set(annotation.id, annotation);
         hydratedChanged = true;
       }
-      if (updateCentroid && this.annotationStubs.has(annotation.id)) {
-        // insert is upsert-safe, so this repositions the existing node.
-        annotationSpatialIndex.insert(annotation.id, centroid.x, centroid.y);
+      if (
+        oldStub &&
+        (updateCentroid ||
+          oldStub.location.XY !== annotation.location.XY ||
+          oldStub.location.Z !== annotation.location.Z ||
+          oldStub.location.Time !== annotation.location.Time)
+      ) {
+        // insert is upsert-safe, so this repositions the existing node and
+        // moves it between frame buckets when location changed.
+        annotationSpatialIndex.insert(
+          annotation.id,
+          centroid.x,
+          centroid.y,
+          frameKeyForLocation(annotation.location),
+        );
       }
     }
     this.annotations = nextAnnotations;
@@ -1005,9 +1034,12 @@ export class Annotations extends VuexModule {
     if (!serverStubsFollow) {
       this.annotationCentroids = markRaw({});
       const newStubs = new Map<string, IAnnotationStub>();
-      const spatialItems: { id: string; x: number; y: number }[] = new Array(
-        this.annotations.length,
-      );
+      const spatialItems: {
+        id: string;
+        x: number;
+        y: number;
+        frameKey: string;
+      }[] = new Array(this.annotations.length);
       for (let idx = 0; idx < this.annotations.length; ++idx) {
         const annotation = this.annotations[idx];
         const centroid = markRaw(simpleCentroid(annotation.coordinates));
@@ -1017,6 +1049,7 @@ export class Annotations extends VuexModule {
           id: annotation.id,
           x: centroid.x,
           y: centroid.y,
+          frameKey: frameKeyForLocation(annotation.location),
         };
       }
       this.annotationStubs = markRaw(newStubs);
@@ -1034,9 +1067,12 @@ export class Annotations extends VuexModule {
   public setStubsFromServer(stubs: IAnnotationStub[]) {
     const newStubs = new Map<string, IAnnotationStub>();
     const newCentroids: { [annotationId: string]: IGeoJSPosition } = {};
-    const spatialItems: { id: string; x: number; y: number }[] = new Array(
-      stubs.length,
-    );
+    const spatialItems: {
+      id: string;
+      x: number;
+      y: number;
+      frameKey: string;
+    }[] = new Array(stubs.length);
     let radiusSum = 0;
     let radiusCount = 0;
     for (let idx = 0; idx < stubs.length; ++idx) {
@@ -1047,6 +1083,7 @@ export class Annotations extends VuexModule {
         id: stub.id,
         x: stub.centroid.x,
         y: stub.centroid.y,
+        frameKey: frameKeyForLocation(stub.location),
       };
       if (typeof stub.estimatedRadius === "number") {
         radiusSum += stub.estimatedRadius;
@@ -1131,10 +1168,12 @@ export class Annotations extends VuexModule {
       // reassignment below) and the spatial index (clean upsert).
       if (update.centroid !== undefined) {
         this.annotationCentroids[update.id] = update.centroid;
+        const updatedStub = newStubs.get(update.id);
         annotationSpatialIndex.insert(
           update.id,
           update.centroid.x,
           update.centroid.y,
+          updatedStub ? frameKeyForLocation(updatedStub.location) : undefined,
         );
       }
     }
@@ -3197,6 +3236,7 @@ export class Annotations extends VuexModule {
           innerBox,
           outerBox,
           visibleBudget,
+          frameKeyForLocation(currentFrameLocation),
         ));
     } else {
       // Small client-filtered set (cheaper to scan directly than walk the full
@@ -3336,13 +3376,13 @@ export class Annotations extends VuexModule {
     // Debounced + abortable so rapid viewport changes collapse to one fetch and
     // a superseded in-flight fetch can't overwrite newer cache state (C1).
     // Callers that already debounced the gesture (e.g. camera pan/zoom) pass
-    // immediateHydration to fire immediately without stacking another 200 ms.
-    const hydrationPayload = { api, idsToFetch, idsToTouch };
-    if (params.immediateHydration) {
-      viewportHydrationTask.runNow(hydrationPayload);
-    } else {
-      viewportHydrationTask.schedule(hydrationPayload);
-    }
+    // immediateHydration to use a 1-frame coalesce window (16 ms) instead of
+    // stacking another 200 ms, so multiple viewers sharing one camera in unroll
+    // mode still collapse into a single /hydrate POST.
+    viewportHydrationTask.schedule(
+      { api, idsToFetch, idsToTouch },
+      params.immediateHydration ? IMMEDIATE_HYDRATION_COALESCE_MS : undefined,
+    );
   }
 
   /**
@@ -3575,6 +3615,7 @@ async function _hydrateFromBackend(
 // newer hydration cache. Selection-driven hydration (ensureHydrated) bypasses
 // this and fires immediately so selected annotations always land.
 const HYDRATION_FETCH_DEBOUNCE_MS = 200;
+export const IMMEDIATE_HYDRATION_COALESCE_MS = 16;
 const viewportHydrationTask = createDebouncedAbortableTask<{
   api: AnnotationsAPI;
   idsToFetch: string[];

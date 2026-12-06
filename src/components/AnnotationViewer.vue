@@ -5167,12 +5167,19 @@ let lastCameraEvent: { zoom: number; center: IGeoJSPosition } | null = null;
 // path then discards and leave the HUD counting hidden objects.
 const visibilityFilteredIds = computed<ReadonlySet<string> | undefined>(() => {
   const trackNarrowing = connectionListStore.trackFilterHidesObjects;
-  if (!store.filteredDraw && !trackNarrowing) {
+  // `store.filteredDraw` defaults to true, so without checking
+  // `activeConstraintCount` we would retain a ~700K-entry Set (~20 MiB per
+  // mounted viewer) even when no filter or gate is active. Using `!== 0`
+  // (rather than `> 0`) preserves unit-test mocks that stub
+  // `filteredAnnotations` without setting `activeConstraintCount`.
+  const filtersNarrow =
+    store.filteredDraw && filterStore.activeConstraintCount !== 0;
+  if (!filtersNarrow && !trackNarrowing) {
     return undefined;
   }
   const passesTrackFilters = annotationPassesTrackFilters.value;
   const ids = new Set<string>();
-  if (store.filteredDraw) {
+  if (filtersNarrow) {
     for (const annotation of filteredAnnotations.value) {
       if (!trackNarrowing || passesTrackFilters(annotation.id)) {
         ids.add(annotation.id);
