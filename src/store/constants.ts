@@ -5,6 +5,11 @@ export const MAX_NUMBER_OF_RECENT_DATASET_VIEWS = 20;
 // authoritative batch actions enforce the same limit.
 export const BATCH_DATASET_LIMIT = 50;
 
+// Datasets per POST /dataset/pixel_calibrations request. Mirrors the
+// server's MAX_PIXEL_CALIBRATION_DATASETS (each opens a tile source), which
+// rejects a larger request; GirderAPI.getPixelCalibrations pages by it.
+export const MAX_PIXEL_CALIBRATION_DATASETS = 100;
+
 // Ids sent per POST /resource/batch request. The server rejects a request
 // over MAX_BATCH_RESOURCE_IDS (10,000; server/helpers/validation.py), so
 // GirderAPI.batchResources splits larger lookups into requests of this size.
@@ -21,6 +26,12 @@ export const MAX_DISPLAYED_PROPERTY_PATHS = 100;
 // in explicit chunks rather than sending a request the backend must reject
 // after the UI has entered a running state.
 export const MAX_PROPERTY_COMPUTE_BATCH = 100;
+
+// Mirrors MAX_SAMPLED_PROPERTIES (server/helpers/validation.py);
+// PropertiesAPI.test.ts pins the two together. Configurations have no such
+// limit, so getPropertyValueSamples splits a larger one into requests of
+// this many property ids instead of sending one the server rejects.
+export const MAX_SAMPLED_PROPERTIES_PER_REQUEST = 100;
 
 // Upper bound on how many annotations "Connect selected" will chain in one go.
 // Without it, a select-all in the Objects tab (routinely tens of thousands of

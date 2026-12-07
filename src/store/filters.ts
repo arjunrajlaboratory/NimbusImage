@@ -28,6 +28,7 @@ import {
   IActiveConstraint,
   collectActiveConstraints,
   countActiveConstraints,
+  propertyFilterNarrowsAnything,
 } from "@/utils/activeConstraints";
 import { encodeAxis, findUmapAxes } from "@/utils/analysisAxes";
 import { createSequenceGuard } from "@/utils/sequenceGuard";
@@ -1391,6 +1392,42 @@ export class Filters extends VuexModule {
     );
   }
 
+  // True when any filter applied by collectAnnotationsPassingNonGateFilters is
+  // enabled and narrows the population. Exact match for its predicates so
+  // callers can take no-filter fast paths without duplicating every filter check.
+  get hasActiveNonGateFilters(): boolean {
+    return (
+      this.onlyCurrentFrame ||
+      this.selectionFilter.enabled ||
+      this.tagFilter.enabled ||
+      this.propertyFilters.some(
+        (filter: IPropertyAnnotationFilter) =>
+          filter.enabled && propertyFilterNarrowsAnything(filter),
+      ) ||
+      this.roiFilters.some((filter: IROIAnnotationFilter) => filter.enabled) ||
+      this.annotationIdFilters.some(
+        (filter: IIdAnnotationFilter) => filter.enabled,
+      )
+    );
+  }
+
+  // True when filteredAnnotations can differ from the unfiltered population
+  // (any non-gate filter or any enabled, drawn, resolved analysis gate).
+  // Deliberately excludes showAnnotationsFromHiddenLayers and
+  // trackFilterHidesObjects (which do not narrow filteredAnnotations), and
+  // avoids materializing gate Sets.
+  get hasActiveAnnotationFilters(): boolean {
+    return (
+      this.hasActiveNonGateFilters ||
+      this.analysisPlots.some(
+        (plot) =>
+          plot.gateEnabled &&
+          plot.gate !== null &&
+          this.analysisGateIds[plot.id] !== undefined,
+      )
+    );
+  }
+
   // How many rows in the FILTERS panel are narrowing the visible set. Drives
   // the count badge on the app-bar Filters button, so active filters stay
   // discoverable while the panel is closed. Each enabled filter row counts
@@ -1598,34 +1635,116 @@ function collectAnnotationsPassingNonGateFilters(
   filters: Filters,
   limit = Number.POSITIVE_INFINITY,
 ): TAnnotationOrStub[] {
+  if (!filters.hasActiveNonGateFilters) {
+    if (limit === Number.POSITIVE_INFINITY) {
+      return annotation.annotationsForIteration;
+    }
+    if (annotation.stubOnlyMode && annotation.annotationStubs) {
+      const bounded: TAnnotationOrStub[] = [];
+      if (limit > 0) {
+        for (const stub of annotation.annotationStubs.values()) {
+          bounded.push(stub);
+          if (bounded.length >= limit) {
+            break;
+          }
+        }
+      }
+      return bounded;
+    }
+    const base = annotation.annotationsForIteration;
+    return base.length <= limit ? base : base.slice(0, limit);
+  }
+
   const selectionFilter = filters.selectionFilter;
   const tagFilter = filters.tagFilter;
   const enabledPropertyFilters = filters.propertyFilters.filter(
-    (filter: IPropertyAnnotationFilter) => filter.enabled,
+    (filter: IPropertyAnnotationFilter) =>
+      filter.enabled && propertyFilterNarrowsAnything(filter),
   );
   const enabledRoiFilters = filters.roiFilters.filter(
     (filter: IROIAnnotationFilter) => filter.enabled,
   );
   const onlyCurrentFrame = filters.onlyCurrentFrame;
+  const enabledAnnotationIdFilters = filters.annotationIdFilters.filter(
+    (filter: IIdAnnotationFilter) => filter.enabled,
+  );
+
   // Read frame state only when the filter uses it. Previously these
   // unconditional reads made every frame scrub rebuild a whole-dataset
   // population even while the current-frame filter was off.
   const currentFrameLocation: IAnnotationLocation | null = onlyCurrentFrame
     ? { XY: main.xy, Z: main.z, Time: main.time }
     : null;
-  const enabledAnnotationIdFilters = filters.annotationIdFilters.filter(
-    (filter: IIdAnnotationFilter) => filter.enabled,
-  );
-  const centroidsById = annotation.annotationCentroids;
   // In lazy mode the full property-value map is not loaded, so property
   // filtering is driven by a server-fetched id set (D Stage 2) instead of
   // reading each annotation's value client-side.
   const useServerPropertyFilter =
     annotation.stubOnlyMode && enabledPropertyFilters.length > 0;
-  const serverPassingIds = filters.propertyFilterPassingIds;
-  const passing: TAnnotationOrStub[] = [];
+  const serverPassingIds = useServerPropertyFilter
+    ? filters.propertyFilterPassingIds
+    : null;
 
-  for (const candidate of annotation.annotationsForIteration) {
+  // Pre-build Sets once before iterating the population so membership checks
+  // stay O(1) instead of O(N x M) Array.includes scans.
+  const selectionIdSet = selectionFilter.enabled
+    ? new Set(selectionFilter.annotationIds)
+    : null;
+  let allowedAnnotationIds: Set<string> | null = null;
+  if (enabledAnnotationIdFilters.length > 0) {
+    allowedAnnotationIds = new Set<string>();
+    for (const filter of enabledAnnotationIdFilters) {
+      for (const id of filter.annotationIds) {
+        allowedAnnotationIds.add(id);
+      }
+    }
+  }
+  const preparedPropertyFilters =
+    !useServerPropertyFilter && enabledPropertyFilters.length > 0
+      ? enabledPropertyFilters.map((filter) => ({
+          filter,
+          valueSet:
+            filter.valuesOrRange === "values" &&
+            filter.values &&
+            filter.values.length > 0
+              ? new Set<string | number>(filter.values)
+              : null,
+        }))
+      : null;
+
+  // Precompute ROI bounding boxes once so points outside a polygon's bbox are
+  // rejected in O(1) before calling pointInPolygon.
+  const preparedRoiFilters =
+    enabledRoiFilters.length > 0
+      ? enabledRoiFilters.map((filter) => {
+          let minX = Infinity;
+          let minY = Infinity;
+          let maxX = -Infinity;
+          let maxY = -Infinity;
+          for (const pt of filter.roi) {
+            if (pt.x < minX) minX = pt.x;
+            if (pt.y < minY) minY = pt.y;
+            if (pt.x > maxX) maxX = pt.x;
+            if (pt.y > maxY) maxY = pt.y;
+          }
+          return { roi: filter.roi, minX, minY, maxX, maxY };
+        })
+      : null;
+  const centroidsById =
+    preparedRoiFilters !== null ? annotation.annotationCentroids : null;
+
+  const passing: TAnnotationOrStub[] = [];
+  if (limit <= 0) {
+    return passing;
+  }
+
+  // In stub-only mode iterate the stub map directly rather than materializing
+  // a full-dataset array via annotationsForIteration first.
+  const source: Iterable<TAnnotationOrStub> =
+    annotation.stubOnlyMode && annotation.annotationStubs
+      ? annotation.annotationStubs.values()
+      : annotation.annotationsForIteration;
+
+  for (const candidate of source) {
     if (
       currentFrameLocation !== null &&
       (candidate.location.XY !== currentFrameLocation.XY ||
@@ -1634,10 +1753,7 @@ function collectAnnotationsPassingNonGateFilters(
     ) {
       continue;
     }
-    if (
-      selectionFilter.enabled &&
-      !selectionFilter.annotationIds.includes(candidate.id)
-    ) {
+    if (selectionIdSet !== null && !selectionIdSet.has(candidate.id)) {
       continue;
     }
     if (
@@ -1658,28 +1774,38 @@ function collectAnnotationsPassingNonGateFilters(
         if (serverPassingIds !== null && !serverPassingIds.has(candidate.id)) {
           continue;
         }
-      } else {
+      } else if (preparedPropertyFilters !== null) {
         const propertyValues = properties.propertyValues[candidate.id] || {};
-        const matchesProperties = enabledPropertyFilters.every((filter) => {
+        let matchesProperties = true;
+        for (let i = 0; i < preparedPropertyFilters.length; i++) {
+          const { filter, valueSet } = preparedPropertyFilters[i];
           const value = getValueFromObjectAndPath(
             propertyValues,
             filter.propertyPath,
           );
           if (filter.valuesOrRange === "values") {
             // If no values are specified, this row does not narrow anything.
-            return (
-              !filter.values ||
-              filter.values.length === 0 ||
-              ((typeof value === "number" || typeof value === "string") &&
-                filter.values.includes(value))
-            );
+            if (
+              valueSet !== null &&
+              !(
+                (typeof value === "number" || typeof value === "string") &&
+                valueSet.has(value)
+              )
+            ) {
+              matchesProperties = false;
+              break;
+            }
+          } else if (
+            !(
+              typeof value === "number" &&
+              value >= filter.range.min &&
+              value <= filter.range.max
+            )
+          ) {
+            matchesProperties = false;
+            break;
           }
-          return (
-            typeof value === "number" &&
-            value >= filter.range.min &&
-            value <= filter.range.max
-          );
-        });
+        }
         if (!matchesProperties) {
           continue;
         }
@@ -1687,10 +1813,8 @@ function collectAnnotationsPassingNonGateFilters(
     }
 
     if (
-      enabledAnnotationIdFilters.length > 0 &&
-      !enabledAnnotationIdFilters.some((filter) =>
-        filter.annotationIds.includes(candidate.id),
-      )
+      allowedAnnotationIds !== null &&
+      !allowedAnnotationIds.has(candidate.id)
     ) {
       continue;
     }
@@ -1698,16 +1822,31 @@ function collectAnnotationsPassingNonGateFilters(
     // Do not build geometry test points when no ROI filter exists. Besides
     // saving work on the common path, this keeps the cap walk proportional to
     // the filters that are actually active.
-    if (enabledRoiFilters.length > 0) {
+    if (preparedRoiFilters !== null && centroidsById !== null) {
       const roiTestPoints = annotationTestPoints(
         candidate,
         centroidsById[candidate.id],
       );
-      const isInROI = enabledRoiFilters.some((filter) =>
-        roiTestPoints.some((point: IGeoJSPosition) =>
-          geo.util.pointInPolygon(point, filter.roi),
-        ),
-      );
+      let isInROI = false;
+      for (let i = 0; i < preparedRoiFilters.length && !isInROI; i++) {
+        const { roi, minX, minY, maxX, maxY } = preparedRoiFilters[i];
+        if (roi.length === 0) {
+          continue;
+        }
+        for (let j = 0; j < roiTestPoints.length; j++) {
+          const point = roiTestPoints[j];
+          if (
+            point.x >= minX &&
+            point.x <= maxX &&
+            point.y >= minY &&
+            point.y <= maxY &&
+            geo.util.pointInPolygon(point, roi)
+          ) {
+            isInROI = true;
+            break;
+          }
+        }
+      }
       if (!isInROI) {
         continue;
       }

@@ -552,6 +552,18 @@ export interface IScaleInformation<TUnit> {
   unit: TUnit;
 }
 
+/**
+ * Whose pixel size wins for a dataset whose file is calibrated:
+ *  - "calibration": the file's own calibration; the collection's pixel size
+ *    only fills in for uncalibrated files. New configurations get this.
+ *  - "collection": the collection's pixel size for every dataset, a
+ *    deliberate correction of files whose calibration is wrong.
+ *  - undefined: a configuration from before the choice existed. Behaves as
+ *    "calibration", but a collection value that disagrees with the file is
+ *    surfaced, since someone may have set it on purpose.
+ */
+export type TPixelSizePolicy = "calibration" | "collection";
+
 export interface IScales {
   pixelSize: IScaleInformation<TUnitLength>;
   zStep: IScaleInformation<TUnitLength>;
@@ -662,6 +674,9 @@ export interface IDatasetConfigurationBase {
   propertyIds: string[];
   pipelines: IPipeline[];
   scales: IScales;
+  // Whether a calibrated file's own pixel size or the collection's wins.
+  // Absent on configurations that predate the choice (see TPixelSizePolicy).
+  pixelSizePolicy?: TPixelSizePolicy;
   // Shared annotation-rendering tuning for this configuration. Optional for
   // compatibility with configurations created before these settings were
   // persisted.
@@ -683,6 +698,9 @@ export interface IDatasetConfiguration extends IDatasetConfigurationBase {
   readonly id: string;
   readonly name: string;
   readonly description: string;
+  // The caller's access level (0 read, 1 write, 2 admin), when the server
+  // reported it.
+  readonly _accessLevel?: number;
 }
 
 export interface IDatasetViewBase {
@@ -1233,6 +1251,10 @@ export interface IGeoJSQuad {
 export interface IGeoJSRenderer extends IGeoJsObject {
   _maxTextureSize: number;
   constructor: Function & { _maxTextureSize: number };
+  // WebGL renderers only. The vgl renderer caches the context's DEPTH_BITS
+  // (null until its first frame); tile layers derive tile depth from it.
+  contextRenderer?: () => { m_depthBits: number | null };
+  _glContext?: () => WebGLRenderingContext;
 }
 
 // https://opengeoscience.github.io/geojs/apidocs/geo.osmLayer.html
@@ -1258,6 +1280,8 @@ export interface IGeoJSOsmLayer extends IGeoJSLayer {
   _getTileCached?: (
     ...args: unknown[]
   ) => IGeoJSTile & { catch: (callback: (reason?: unknown) => void) => void };
+  // The tile cache; `get(hash, true)` reads without touching its LRU order.
+  cache?: { get: (hash: string, noMove?: boolean) => unknown };
   _options?: {
     minLevel?: number;
     maxLevel?: number;
@@ -3021,6 +3045,9 @@ export function exampleConfigurationBase(): IDatasetConfigurationBase {
       zStep: { value: 1, unit: "µm" },
       tStep: { value: 1, unit: "s" },
     },
+    // Listed (as absent) so it is a configuration key that syncs; a
+    // configuration without it stays a legacy one (see TPixelSizePolicy).
+    pixelSizePolicy: undefined,
     visibilityConfig: resolveVisibilityConfig(),
     overviewConfig: resolveAnnotationOverviewConfig(),
     annotationBrowserConfig: {
@@ -3136,6 +3163,67 @@ export interface IDimensionStrategy {
   // Whether Composite was ticked; absent in strategies saved before it was
   // recorded (treated as off).
   composite?: boolean;
+}
+
+// ---- Scalar map layer (HOTSPOT_REGIONS_WORKER.md §5.8, §8) ----
+
+/** One location group a saved map has an array for. */
+export interface IScalarMapLocation {
+  XY: number;
+  Z: number;
+  Time: number;
+  // The tile route's `location` parameter.
+  key: string;
+}
+
+/** The `nimbusScalarMap` item metadata the hotspot worker writes (§5.8). */
+export interface IScalarMapMeta {
+  version: number;
+  toolId: string;
+  name: string;
+  property: string;
+  statistic: string;
+  cutoff: number | null;
+  cellTags: string[];
+  radius: number;
+  radiusUnit: string;
+  gridSpacingPx: number;
+  originPx: [number, number];
+  shape: [number, number];
+  locations: IScalarMapLocation[];
+  valueRange: [number, number];
+  // 0th..100th percentiles of the masked values, pooled over locations.
+  percentiles: number[];
+  units: string;
+}
+
+/** GET scalar_map?datasetId= */
+export interface IScalarMap {
+  itemId: string;
+  updated: string;
+  // Changes whenever the backing file changes; versions the tile URLs.
+  revision: string;
+  meta: IScalarMapMeta;
+}
+
+export type TScalarMapColormap = "viridis" | "magma" | "inferno" | "gray";
+
+export type TScalarMapThresholdSide = "above" | "below";
+
+/** How one map is drawn; per user session, not persisted. */
+export interface IScalarMapDisplay {
+  visible: boolean;
+  opacity: number;
+  colormap: TScalarMapColormap;
+  min: number;
+  max: number;
+  thresholdEnabled: boolean;
+  // The cutoff sent to the tile route; always the source of the preview.
+  threshold: number;
+  // The share of tissue (0..100) the user picked in percent mode; `threshold`
+  // is derived from it. null once the threshold is set by value.
+  thresholdPercent: number | null;
+  thresholdSide: TScalarMapThresholdSide;
 }
 
 // Self-accept HMR to prevent vuex-module-decorators from re-registering

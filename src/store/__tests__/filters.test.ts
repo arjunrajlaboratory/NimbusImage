@@ -103,10 +103,10 @@ function addAreaRangeFilter(min: number, max: number) {
 describe("filters property-filter server membership (D Stage 2)", () => {
   beforeEach(() => {
     fetchAnnotationListIds.mockReset();
-    annotationMock.stubOnlyMode = false;
-    annotationMock.annotationsForIteration = [];
-    annotationMock.annotationCentroids = {};
-    propertiesMock.propertyValues = {};
+    (annotationProxy as any).stubOnlyMode = false;
+    (annotationProxy as any).annotationsForIteration = [];
+    (annotationProxy as any).annotationCentroids = {};
+    (propertiesProxy as any).propertyValues = {};
     // Reset the filters module state touched by these tests. updatePropertyFilter
     // replaces by path, so disabling the lone Area filter clears the active set.
     filters.updatePropertyFilter({
@@ -123,7 +123,7 @@ describe("filters property-filter server membership (D Stage 2)", () => {
 
   describe("refreshPropertyFilterPassingIds", () => {
     it("fetches property-only ids and stores them as a set in lazy mode", async () => {
-      annotationMock.stubOnlyMode = true;
+      (annotationProxy as any).stubOnlyMode = true;
       addAreaRangeFilter(1, 5);
       fetchAnnotationListIds.mockResolvedValueOnce(["a", "b"]);
 
@@ -142,14 +142,14 @@ describe("filters property-filter server membership (D Stage 2)", () => {
     });
 
     it("sets null and does not fetch when no property filter is active", async () => {
-      annotationMock.stubOnlyMode = true;
+      (annotationProxy as any).stubOnlyMode = true;
       await filters.refreshPropertyFilterPassingIds();
       expect(fetchAnnotationListIds).not.toHaveBeenCalled();
       expect(filters.propertyFilterPassingIds).toBeNull();
     });
 
     it("sets null and does not fetch when not in lazy mode", async () => {
-      annotationMock.stubOnlyMode = false;
+      (annotationProxy as any).stubOnlyMode = false;
       addAreaRangeFilter(1, 5);
       await filters.refreshPropertyFilterPassingIds();
       expect(fetchAnnotationListIds).not.toHaveBeenCalled();
@@ -157,7 +157,7 @@ describe("filters property-filter server membership (D Stage 2)", () => {
     });
 
     it("ignores an older response that resolves after a newer one", async () => {
-      annotationMock.stubOnlyMode = true;
+      (annotationProxy as any).stubOnlyMode = true;
       addAreaRangeFilter(1, 5);
       const d1 = deferred<string[]>();
       const d2 = deferred<string[]>();
@@ -181,8 +181,11 @@ describe("filters property-filter server membership (D Stage 2)", () => {
 
   describe("filteredAnnotations property predicate", () => {
     it("keeps only annotations in the passing set (lazy mode, active filter)", () => {
-      annotationMock.stubOnlyMode = true;
-      annotationMock.annotationsForIteration = [makeStub("a"), makeStub("b")];
+      (annotationProxy as any).stubOnlyMode = true;
+      (annotationProxy as any).annotationsForIteration = [
+        makeStub("a"),
+        makeStub("b"),
+      ];
       addAreaRangeFilter(1, 5);
       (filters as any).setPropertyFilterPassingIds(["a"]);
 
@@ -190,8 +193,11 @@ describe("filters property-filter server membership (D Stage 2)", () => {
     });
 
     it("passes all while the passing set is not yet loaded (interim null)", () => {
-      annotationMock.stubOnlyMode = true;
-      annotationMock.annotationsForIteration = [makeStub("a"), makeStub("b")];
+      (annotationProxy as any).stubOnlyMode = true;
+      (annotationProxy as any).annotationsForIteration = [
+        makeStub("a"),
+        makeStub("b"),
+      ];
       addAreaRangeFilter(1, 5);
       (filters as any).setPropertyFilterPassingIds(null);
 
@@ -202,9 +208,12 @@ describe("filters property-filter server membership (D Stage 2)", () => {
     });
 
     it("filters by property values client-side in full (non-lazy) mode", () => {
-      annotationMock.stubOnlyMode = false;
-      annotationMock.annotationsForIteration = [makeStub("a"), makeStub("b")];
-      propertiesMock.propertyValues = {
+      (annotationProxy as any).stubOnlyMode = false;
+      (annotationProxy as any).annotationsForIteration = [
+        makeStub("a"),
+        makeStub("b"),
+      ];
+      (propertiesProxy as any).propertyValues = {
         a: { p: { Area: 3 } },
         b: { p: { Area: 99 } },
       };
@@ -214,14 +223,14 @@ describe("filters property-filter server membership (D Stage 2)", () => {
     });
 
     it("matches string values with OR semantics client-side (categorical filter)", () => {
-      annotationMock.stubOnlyMode = false;
-      annotationMock.annotationsForIteration = [
+      (annotationProxy as any).stubOnlyMode = false;
+      (annotationProxy as any).annotationsForIteration = [
         makeStub("a"),
         makeStub("b"),
         makeStub("c"),
         makeStub("d"),
       ];
-      propertiesMock.propertyValues = {
+      (propertiesProxy as any).propertyValues = {
         a: { p: { gene: "KIT" } },
         b: { p: { gene: "TP53" } },
         c: { p: { gene: "MYC" } },
@@ -272,8 +281,11 @@ describe("filters.refreshAnalysis", () => {
     filters.setAnalysisPanelOpen(false);
     getValues.mockReset();
     getValues.mockResolvedValue([]);
-    propertiesMock.propertyValuesRevision = 0;
-    annotationMock.annotationsForIteration = [makeStub("a"), makeStub("b")];
+    (propertiesProxy as any).propertyValuesRevision = 0;
+    (annotationProxy as any).annotationsForIteration = [
+      makeStub("a"),
+      makeStub("b"),
+    ];
   });
 
   const addPlot = async (id: string, gate: any = null) => {
@@ -387,7 +399,7 @@ describe("filters.refreshAnalysis", () => {
   });
 
   it("does not fetch hidden ungated paths for a categorical-only gate", async () => {
-    annotationMock.annotationsForIteration = [
+    (annotationProxy as any).annotationsForIteration = [
       { ...makeStub("a"), tags: ["keep"], shape: "point" },
       { ...makeStub("b"), tags: ["drop"], shape: "point" },
     ];
@@ -425,7 +437,7 @@ describe("filters.refreshAnalysis", () => {
     // annotation fields, so a Tags-vs-Shape gate needs no property values — and
     // bailing out on the empty path list left it drawn, persisted and totally
     // inert: it plotted and lassoed normally and filtered nothing.
-    annotationMock.annotationsForIteration = [
+    (annotationProxy as any).annotationsForIteration = [
       { ...makeStub("a"), tags: ["keep"], shape: "point" },
       { ...makeStub("b"), tags: ["drop"], shape: "point" },
     ];
@@ -489,7 +501,7 @@ describe("filters.refreshAnalysis", () => {
   });
 
   it("still resolves a categorical gate when a display-only fetch fails", async () => {
-    annotationMock.annotationsForIteration = [
+    (annotationProxy as any).annotationsForIteration = [
       { ...makeStub("a"), tags: ["keep"], shape: "point" },
       { ...makeStub("b"), tags: ["drop"], shape: "point" },
     ];
@@ -535,7 +547,7 @@ describe("filters.refreshAnalysis", () => {
     // Visible disabled gates have no filtering signature, but their count and
     // highlight are still derived UI state. A categorical gate needs no cache,
     // so an unrelated property request failure must not block that work.
-    annotationMock.annotationsForIteration = [
+    (annotationProxy as any).annotationsForIteration = [
       { ...makeStub("a"), tags: ["keep"], shape: "point" },
       { ...makeStub("b"), tags: ["drop"], shape: "point" },
     ];
@@ -649,7 +661,7 @@ describe("filters.refreshAnalysis", () => {
     await filters.refreshAnalysis();
     expect(filters.analysisGateIds.disabled).toEqual(["a"]);
 
-    propertiesMock.propertyValuesRevision += 1;
+    (propertiesProxy as any).propertyValuesRevision += 1;
     getValues.mockRejectedValueOnce(new Error("network"));
     await filters.refreshAnalysis();
 
@@ -697,7 +709,7 @@ describe("filters.refreshAnalysis", () => {
   });
 
   it("drops gate ids before a changed-population fetch can fail", async () => {
-    annotationMock.annotationsForIteration = [
+    (annotationProxy as any).annotationsForIteration = [
       makeStub("a"),
       makeStub("b"),
       makeStub("newly-eligible"),
@@ -765,7 +777,7 @@ describe("filters.refreshAnalysis", () => {
     // SERVER_GATING.md Phase 1: the cap no longer disables gating — it
     // routes resolution to the gate_ids endpoint. Property values are
     // display data and are NOT fetched above the cap.
-    annotationMock.annotationsForIteration = Array.from(
+    (annotationProxy as any).annotationsForIteration = Array.from(
       { length: 50001 },
       (_, i) => makeStub(`id-${i}`),
     );
@@ -793,7 +805,7 @@ describe("filters.refreshAnalysis", () => {
         throw new Error("walked past the analysis point cap");
       },
     });
-    annotationMock.annotationsForIteration = [
+    (annotationProxy as any).annotationsForIteration = [
       ...Array.from({ length: 50001 }, (_, i) => makeStub(`id-${i}`)),
       untouched,
     ];
@@ -879,8 +891,8 @@ describe("filters.refreshAnalysis", () => {
       { ...makeStub("a"), tags: ["red"], shape: "point" },
       { ...makeStub("b"), tags: ["blue"], shape: "point" },
     ];
-    annotationMock.annotationsForIteration = population;
-    propertiesMock.propertyValuesRevision = 4242;
+    (annotationProxy as any).annotationsForIteration = population;
+    (propertiesProxy as any).propertyValuesRevision = 4242;
     filters.addAnalysisPlot("p1");
     filters.setAnalysisPlotAxes({
       id: "p1",
@@ -909,7 +921,7 @@ describe("filters.refreshAnalysis", () => {
       { ...makeStub("a"), tags: ["red"], shape: "point" },
       { ...makeStub("b"), tags: ["blue"], shape: "point" },
     ];
-    annotationMock.annotationsForIteration = population;
+    (annotationProxy as any).annotationsForIteration = population;
     await filters.addAnalysisPlot("p1");
     await filters.setAnalysisPlotAxes({
       id: "p1",
@@ -1528,5 +1540,149 @@ describe("filters.analysisHistogramFilterSpec", () => {
     const spec = filters.analysisHistogramFilterSpec;
     expect(spec.filters).toEqual({});
     expect(spec.skipped).toEqual([]);
+  });
+});
+
+describe("collectAnnotationsPassingNonGateFilters optimizations", () => {
+  beforeEach(async () => {
+    filters.resetFilterState();
+    filters.setOnlyCurrentFrame(false);
+    (annotationProxy as any).stubOnlyMode = false;
+    (annotationProxy as any).annotationsForIteration = [];
+    delete (annotationProxy as any).annotationStubs;
+    (annotationProxy as any).annotationCentroids = {};
+    (propertiesProxy as any).propertyValues = {};
+    const geo = (await import("geojs")).default;
+    (geo.util.pointInPolygon as any).mockReset().mockReturnValue(false);
+  });
+
+  it("returns annotationsForIteration directly without copying when no filter is active", () => {
+    const items = [makeStub("a"), makeStub("b"), makeStub("c")];
+    (annotationProxy as any).annotationsForIteration = items;
+
+    expect(filters.annotationsPassingNonGateFilters).toBe(
+      (annotationProxy as any).annotationsForIteration,
+    );
+    expect(filters.filteredAnnotations).toBe(
+      (annotationProxy as any).annotationsForIteration,
+    );
+  });
+
+  it("bounds analysisPopulation directly from annotationStubs in stubOnlyMode without materializing all stubs", () => {
+    const stubs = new Map<string, any>();
+    for (let i = 0; i < 50010; i++) {
+      stubs.set(`s-${i}`, makeStub(`s-${i}`));
+    }
+    let materialized = false;
+    (annotationProxy as any).stubOnlyMode = true;
+    (annotationProxy as any).annotationStubs = stubs;
+    Object.defineProperty(annotationMock, "annotationsForIteration", {
+      configurable: true,
+      get() {
+        materialized = true;
+        return [];
+      },
+    });
+    try {
+      const pop = filters.analysisPopulation;
+      expect(pop).toHaveLength(50001);
+      expect(pop[0].id).toBe("s-0");
+      expect(pop[50000].id).toBe("s-50000");
+      expect(materialized).toBe(false);
+    } finally {
+      Object.defineProperty(annotationMock, "annotationsForIteration", {
+        configurable: true,
+        writable: true,
+        value: [],
+      });
+    }
+  });
+
+  it("filters selectionFilter and unioned annotationIdFilters via pre-built Sets", () => {
+    (annotationProxy as any).annotationsForIteration = [
+      makeStub("a"),
+      makeStub("b"),
+      makeStub("c"),
+      makeStub("d"),
+    ];
+    (annotationProxy as any).selectedAnnotationIds = ["a", "b", "c"];
+    filters.addSelectionAsFilter();
+    expect(filters.filteredAnnotations.map((a: any) => a.id)).toEqual([
+      "a",
+      "b",
+      "c",
+    ]);
+
+    // Two enabled annotationIdFilters union together and AND with selectionFilter.
+    filters.newAnnotationIdFilter(["b"]);
+    filters.newAnnotationIdFilter(["c", "d"]);
+    expect(filters.filteredAnnotations.map((a: any) => a.id)).toEqual([
+      "b",
+      "c",
+    ]);
+
+    // Empty enabled annotationIdFilter matches nothing.
+    filters.clearSelection();
+    filters.removeAnnotationIdFilter("Annotation List Filter 0");
+    filters.removeAnnotationIdFilter("Annotation List Filter 0");
+    filters.newAnnotationIdFilter([]);
+    expect(filters.filteredAnnotations).toEqual([]);
+  });
+
+  it("rejects NaN values in numeric range property filters and matches Set values in categorical filters", () => {
+    (annotationProxy as any).annotationsForIteration = [
+      makeStub("ok"),
+      makeStub("nan"),
+      makeStub("out"),
+    ];
+    (propertiesProxy as any).propertyValues = {
+      ok: { p: { Area: 5, kind: "B" } },
+      nan: { p: { Area: Number.NaN, kind: "B" } },
+      out: { p: { Area: 50, kind: "C" } },
+    };
+    addAreaRangeFilter(0, 10);
+    filters.updatePropertyFilter({
+      id: "pf-kind",
+      propertyPath: ["p", "kind"],
+      range: { min: 0, max: 0 },
+      exclusive: false,
+      enabled: true,
+      valuesOrRange: PropertyFilterMode.Values,
+      values: ["A", "B"],
+    });
+
+    expect(filters.filteredAnnotations.map((a: any) => a.id)).toEqual(["ok"]);
+  });
+
+  it("rejects points outside an ROI bounding box before calling pointInPolygon", async () => {
+    const geo = (await import("geojs")).default;
+    const pip = geo.util.pointInPolygon as ReturnType<typeof vi.fn>;
+    pip.mockReturnValue(true);
+
+    (annotationProxy as any).annotationsForIteration = [
+      makeStub("outside-left"),
+      makeStub("outside-top"),
+      makeStub("inside"),
+      makeStub("on-edge"),
+    ];
+    (annotationProxy as any).annotationCentroids = {
+      "outside-left": { x: 5, y: 15 },
+      "outside-top": { x: 15, y: 25 },
+      inside: { x: 15, y: 15 },
+      "on-edge": { x: 10, y: 20 },
+    };
+
+    filters.newROIFilter();
+    filters.validateNewROIFilter([
+      { x: 10, y: 10 },
+      { x: 20, y: 10 },
+      { x: 20, y: 20 },
+      { x: 10, y: 20 },
+    ]);
+
+    const result = filters.filteredAnnotations.map((a: any) => a.id);
+    expect(result).toEqual(["inside", "on-edge"]);
+    // pointInPolygon must NOT be called for points outside the ROI bbox.
+    expect(pip).toHaveBeenCalledTimes(2);
   });
 });

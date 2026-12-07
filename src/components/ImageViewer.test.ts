@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { shallowMount } from "@vue/test-utils";
-import { markRaw, nextTick } from "vue";
+import { markRaw, nextTick, reactive } from "vue";
 
 // ---- Hoisted mocks ----
 
@@ -28,6 +28,9 @@ const mockMap = () => {
       .mockReturnValue({ left: 0, top: 0, right: 1000, bottom: 800 }),
     bounds: vi.fn().mockReturnThis(),
     zoomRange: vi.fn().mockReturnThis(),
+    clampBoundsX: vi.fn().mockReturnThis(),
+    clampBoundsY: vi.fn().mockReturnThis(),
+    clampZoom: vi.fn().mockReturnThis(),
     draw: vi.fn().mockReturnThis(),
     exit: vi.fn(),
     node: vi.fn().mockReturnValue({
@@ -70,12 +73,15 @@ const mockDomWidget = (el?: string) => {
 const mockLayer = () => {
   let isVisible = false;
   let layerOpacity = 1;
-  return {
+  const layer: any = {
     node: vi.fn().mockReturnValue({ css: vi.fn() }),
     createFeature: vi.fn().mockReturnValue({}),
-    createWidget: vi.fn((_widgetName: string, arg?: any) =>
-      mockDomWidget(arg?.el),
-    ),
+    // Scale and dom widgets answer options() and layer() as GeoJS does.
+    createWidget: vi.fn((_widgetName: string, arg?: any) => ({
+      ...mockDomWidget(arg?.el),
+      options: vi.fn((key: string) => arg?.[key]),
+      layer: () => layer,
+    })),
     deleteWidget: vi.fn(),
     moveToTop: vi.fn(),
     zIndex: vi.fn().mockReturnValue(0),
@@ -101,6 +107,7 @@ const mockLayer = () => {
     baseQuad: null,
     displayToLevel: vi.fn((pt: any) => pt),
   };
+  return layer;
 };
 
 // Use reactive() so the computed properties are reactive
@@ -126,6 +133,13 @@ vi.mock("@/store", () => {
       compositionMode: "lighten",
       backgroundColor: "black",
       scales: { pixelSize: { value: 0.5, unit: "µm" } },
+      pixelSizeResolution: {
+        pixelSize: { value: 0.5, unit: "µm" },
+        source: "calibration",
+        calibration: { value: 0.5, unit: "µm" },
+        collection: null,
+        conflict: null,
+      },
       overview: false,
       unroll: false,
       unrollXY: false,
@@ -249,9 +263,11 @@ vi.mock("geojs", () => ({
 
 vi.mock("@/utils/setFrameQuad", () => ({
   default: vi.fn(),
+  cancelFrameQuad: vi.fn(),
 }));
 
-vi.mock("@/utils/conversion", () => ({
+vi.mock("@/utils/conversion", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/utils/conversion")>()),
   convertLength: vi.fn().mockReturnValue(0.0005),
 }));
 
@@ -263,12 +279,28 @@ vi.mock("@/pipelines/computePipeline", () => ({
   NoOutput: Symbol("NoOutput"),
 }));
 
+// Only the template reads these (whether to mount each overlay).
+vi.mock("@/store/scalarMaps", () => {
+  const { reactive } = require("vue");
+  return { default: reactive({ hasMaps: false }) };
+});
+vi.mock("@/store/transcripts", () => {
+  const { reactive } = require("vue");
+  return { default: reactive({ hasTranscripts: false }) };
+});
+
 import store from "@/store";
 import sync from "@/store/sync";
 import annotationStore from "@/store/annotation";
+import scalarMapsStore from "@/store/scalarMaps";
+import transcriptsStore from "@/store/transcripts";
 import annotationListServer from "@/store/annotationListServer";
 import progressStore from "@/store/progress";
-import { ProgressType } from "@/store/model";
+import {
+  ObjectSegmentationToolStateSymbol,
+  ProgressType,
+  SamAnnotationToolStateSymbol,
+} from "@/store/model";
 import { logWarning } from "@/utils/log";
 import geojs from "geojs";
 import ImageViewer from "./ImageViewer.vue";
@@ -314,6 +346,8 @@ function createLayerStackImage(overrides: any = {}): any {
   };
 }
 
+const mountedWrappers: ReturnType<typeof shallowMount>[] = [];
+
 function mountComponent(propsData: Record<string, unknown> = {}) {
   const app = document.createElement("div");
   app.setAttribute("data-app", "true");
@@ -330,13 +364,13 @@ function mountComponent(propsData: Record<string, unknown> = {}) {
         AnnotationViewer: true,
         ImageOverview: true,
         ScaleSettings: true,
-        ProgressBarGroup: true,
         LayerInfoGrid: true,
       },
     },
     attachTo: app,
   });
 
+  mountedWrappers.push(w);
   return w;
 }
 
@@ -425,11 +459,12 @@ describe("ImageViewer", () => {
 
   afterEach(() => {
     vi.useRealTimers();
-    // Unmount, or every mounted instance keeps reacting to the shared reactive
-    // store mock: a store change in a later test then runs the watchers of
-    // every earlier test's component, all of them writing to the same
-    // mockedStore.maps entries.
-    wrapper?.unmount();
+    // Unmount every mounted instance (including tests that remount over a
+    // beforeEach wrapper), or earlier instances keep reacting to the shared
+    // reactive store mock and run their watchers against later tests' maps.
+    while (mountedWrappers.length > 0) {
+      mountedWrappers.pop()?.unmount();
+    }
   });
 
   // ---- 1. Mounting & Lifecycle ----
@@ -765,16 +800,244 @@ describe("ImageViewer", () => {
       );
     });
 
-    it("mouseMove creates preview state when no active drag", () => {
+    it("mouseMove skips preview state and DOM reads when no tool is selected", () => {
       const target = document.createElement("div");
-      target.getBoundingClientRect = vi.fn().mockReturnValue({ x: 0, y: 0 });
+      const getRect = vi.fn().mockReturnValue({ x: 0, y: 0 });
+      target.getBoundingClientRect = getRect;
       const evt = new MouseEvent("mousemove", {});
       Object.defineProperty(evt, "target", { value: target });
       Object.defineProperty(evt, "x", { value: 50 });
       Object.defineProperty(evt, "y", { value: 50 });
+
       (wrapper.vm as any).mouseMove(evt, 0);
+
+      expect((wrapper.vm as any).mouseState).toBeNull();
+      expect(getRect).not.toHaveBeenCalled();
+      expect(mockedStore.maps[0].map.displayToGcs).not.toHaveBeenCalled();
+    });
+
+    it("mouseMove skips preview state for non-SAM tools (e.g. create)", () => {
+      mockedStore.selectedTool = {
+        configuration: { id: "t1", type: "create", values: {} },
+        state: { type: Symbol("CreateTool") },
+      } as any;
+      const target = document.createElement("div");
+      const getRect = vi.fn().mockReturnValue({ x: 0, y: 0 });
+      target.getBoundingClientRect = getRect;
+      const evt = new MouseEvent("mousemove", {});
+      Object.defineProperty(evt, "target", { value: target });
+      Object.defineProperty(evt, "x", { value: 50 });
+      Object.defineProperty(evt, "y", { value: 50 });
+
+      (wrapper.vm as any).mouseMove(evt, 0);
+
+      expect((wrapper.vm as any).mouseState).toBeNull();
+      expect(getRect).not.toHaveBeenCalled();
+    });
+
+    it("mouseMove creates preview state when SAM tool is active", async () => {
+      mockedStore.selectedTool = {
+        configuration: { id: "sam1", type: "samAnnotation", values: {} },
+        state: {
+          type: SamAnnotationToolStateSymbol,
+          loadingMessages: [],
+          nodes: { input: { geoJSMap: { setValue: vi.fn() } } },
+        },
+      } as any;
+      await nextTick();
+      const target = document.createElement("div");
+      const getRect = vi.fn().mockReturnValue({ x: 0, y: 0 });
+      target.getBoundingClientRect = getRect;
+      const evt = new MouseEvent("mousemove", {});
+      Object.defineProperty(evt, "target", { value: target });
+      Object.defineProperty(evt, "x", { value: 50 });
+      Object.defineProperty(evt, "y", { value: 50 });
+
+      (wrapper.vm as any).mouseMove(evt, 0);
+
       expect((wrapper.vm as any).mouseState).not.toBeNull();
       expect((wrapper.vm as any).mouseState.isMouseMovePreviewState).toBe(true);
+      expect(getRect).toHaveBeenCalledTimes(1);
+    });
+
+    it("mouseMove creates preview state for objectSegmentation click/box modes but skips circle mode", async () => {
+      const map2 = mockMap();
+      mockedStore.maps = [
+        mockedStore.maps[0],
+        { map: map2, imageLayers: [], params: {} } as any,
+      ];
+      const segState = reactive({
+        type: ObjectSegmentationToolStateSymbol,
+        selectionMode: "samClick" as "samClick" | "samBox" | "circle",
+        loadingMessages: [],
+        nodes: { input: { geoJSMap: { setValue: vi.fn() } } },
+      });
+      mockedStore.selectedTool = {
+        configuration: { id: "seg1", type: "objectSegmentation", values: {} },
+        state: segState,
+      } as any;
+
+      const makeMoveEvent = () => {
+        const target = document.createElement("div");
+        const getRect = vi.fn().mockReturnValue({ x: 0, y: 0 });
+        target.getBoundingClientRect = getRect;
+        const evt = new MouseEvent("mousemove", {});
+        Object.defineProperty(evt, "target", { value: target });
+        Object.defineProperty(evt, "x", { value: 40 });
+        Object.defineProperty(evt, "y", { value: 60 });
+        return { evt, getRect };
+      };
+
+      // samClick creates preview
+      const move1 = makeMoveEvent();
+      (wrapper.vm as any).mouseMove(move1.evt, 0);
+      expect((wrapper.vm as any).mouseState?.isMouseMovePreviewState).toBe(
+        true,
+      );
+      expect(move1.getRect).toHaveBeenCalledTimes(1);
+
+      // samBox creates preview
+      segState.selectionMode = "samBox";
+      await nextTick();
+      const move2 = makeMoveEvent();
+      (wrapper.vm as any).mouseMove(move2.evt, 0);
+      expect((wrapper.vm as any).mouseState?.isMouseMovePreviewState).toBe(
+        true,
+      );
+      expect(move2.getRect).toHaveBeenCalledTimes(1);
+
+      // Switching to circle clears the lingering preview immediately
+      segState.selectionMode = "circle";
+      await nextTick();
+      expect((wrapper.vm as any).mouseState).toBeNull();
+
+      // Hovering map 1 in circle mode skips preview/DOM reads but updates samMapEntry
+      const move3 = makeMoveEvent();
+      (wrapper.vm as any).mouseMove(move3.evt, 1);
+      expect((wrapper.vm as any).mouseState).toBeNull();
+      expect(move3.getRect).not.toHaveBeenCalled();
+      expect((wrapper.vm as any).samMapEntry).toStrictEqual(
+        mockedStore.maps[1],
+      );
+    });
+
+    it("clears lingering preview mouseState when switching away from SAM tool without disturbing active capture", async () => {
+      mockedStore.selectedTool = {
+        configuration: { id: "sam1", type: "samAnnotation", values: {} },
+        state: {
+          type: SamAnnotationToolStateSymbol,
+          loadingMessages: [],
+          nodes: { input: { geoJSMap: { setValue: vi.fn() } } },
+        },
+      } as any;
+      await nextTick();
+      const target = document.createElement("div");
+      target.getBoundingClientRect = vi.fn().mockReturnValue({ x: 0, y: 0 });
+      const moveEvt = new MouseEvent("mousemove", {});
+      Object.defineProperty(moveEvt, "target", { value: target });
+      Object.defineProperty(moveEvt, "x", { value: 10 });
+      Object.defineProperty(moveEvt, "y", { value: 20 });
+
+      (wrapper.vm as any).mouseMove(moveEvt, 0);
+      expect((wrapper.vm as any).mouseState?.isMouseMovePreviewState).toBe(
+        true,
+      );
+
+      // Switching to no tool clears preview state
+      mockedStore.selectedTool = null;
+      await nextTick();
+      expect((wrapper.vm as any).mouseState).toBeNull();
+
+      // Re-arm SAM, start an active shift-drag capture, then switch away mid-drag:
+      // the active capture must NOT be cleared and subsequent mouseMove appends to path.
+      mockedStore.selectedTool = {
+        configuration: { id: "sam1", type: "samAnnotation", values: {} },
+        state: {
+          type: SamAnnotationToolStateSymbol,
+          loadingMessages: [],
+          nodes: { input: { geoJSMap: { setValue: vi.fn() } } },
+        },
+      } as any;
+      await nextTick();
+
+      const samDownEvt = new MouseEvent("mousedown", {
+        shiftKey: true,
+        buttons: 1,
+      });
+      Object.defineProperty(samDownEvt, "target", { value: target });
+      Object.defineProperty(samDownEvt, "x", { value: 5 });
+      Object.defineProperty(samDownEvt, "y", { value: 15 });
+      (wrapper.vm as any).mouseDown(samDownEvt, 0);
+      expect((wrapper.vm as any).mouseState?.isMouseMovePreviewState).toBe(
+        false,
+      );
+      expect((wrapper.vm as any).mouseState?.path).toHaveLength(1);
+
+      mockedStore.selectedTool = null;
+      await nextTick();
+      expect((wrapper.vm as any).mouseState).not.toBeNull();
+      expect((wrapper.vm as any).mouseState?.isMouseMovePreviewState).toBe(
+        false,
+      );
+
+      const samDragEvt = new MouseEvent("mousemove", { buttons: 1 });
+      Object.defineProperty(samDragEvt, "target", { value: target });
+      Object.defineProperty(samDragEvt, "x", { value: 25 });
+      Object.defineProperty(samDragEvt, "y", { value: 35 });
+      (wrapper.vm as any).mouseMove(samDragEvt, 0);
+      expect((wrapper.vm as any).mouseState?.path).toHaveLength(2);
+      (wrapper.vm as any).mouseUp(new MouseEvent("mouseup"));
+      expect((wrapper.vm as any).mouseState).toBeNull();
+
+      // Same preservation when objectSegmentation switches from samClick to circle mid-drag
+      const segState = reactive({
+        type: ObjectSegmentationToolStateSymbol,
+        selectionMode: "samClick" as "samClick" | "circle",
+        loadingMessages: [],
+        nodes: { input: { geoJSMap: { setValue: vi.fn() } } },
+      });
+      mockedStore.selectedTool = {
+        configuration: { id: "seg1", type: "objectSegmentation", values: {} },
+        state: segState,
+      } as any;
+      await nextTick();
+
+      (wrapper.vm as any).mouseDown(samDownEvt, 0);
+      expect((wrapper.vm as any).mouseState?.isMouseMovePreviewState).toBe(
+        false,
+      );
+      segState.selectionMode = "circle";
+      await nextTick();
+      expect((wrapper.vm as any).mouseState?.isMouseMovePreviewState).toBe(
+        false,
+      );
+      (wrapper.vm as any).mouseMove(samDragEvt, 0);
+      expect((wrapper.vm as any).mouseState?.path).toHaveLength(2);
+      (wrapper.vm as any).mouseUp(new MouseEvent("mouseup"));
+      expect((wrapper.vm as any).mouseState).toBeNull();
+
+      // Active shift-drag capture works with no tool selected (Quick Lasso)
+      mockedStore.selectedTool = null;
+      await nextTick();
+      const downEvt = new MouseEvent("mousedown", {
+        shiftKey: true,
+        buttons: 1,
+      });
+      Object.defineProperty(downEvt, "target", { value: target });
+      Object.defineProperty(downEvt, "x", { value: 10 });
+      Object.defineProperty(downEvt, "y", { value: 20 });
+      (wrapper.vm as any).mouseDown(downEvt, 0);
+      expect((wrapper.vm as any).mouseState?.isMouseMovePreviewState).toBe(
+        false,
+      );
+      expect((wrapper.vm as any).mouseState?.path).toHaveLength(1);
+
+      const dragEvt = new MouseEvent("mousemove", { buttons: 1 });
+      Object.defineProperty(dragEvt, "target", { value: target });
+      Object.defineProperty(dragEvt, "x", { value: 30 });
+      Object.defineProperty(dragEvt, "y", { value: 40 });
+      (wrapper.vm as any).mouseMove(dragEvt, 0);
+      expect((wrapper.vm as any).mouseState?.path).toHaveLength(2);
     });
 
     it("mouseMove appends to path during active drag", () => {
@@ -918,7 +1181,7 @@ describe("ImageViewer", () => {
       expect(state.outcome).toBe("cancel");
       expect(state.path).toHaveLength(1);
       expect(stopPropagation).not.toHaveBeenCalled();
-      expect((wrapper.vm as any).mouseState.isMouseMovePreviewState).toBe(true);
+      expect((wrapper.vm as any).mouseState).toBeNull();
     });
 
     it("cancels the capture when the window loses focus", () => {
@@ -1007,6 +1270,91 @@ describe("ImageViewer", () => {
       // Both maps should have zoom/rotation/center called
       expect(map1.zoom).toHaveBeenCalled();
       expect(map2.zoom).toHaveBeenCalled();
+    });
+
+    it("skips re-applying cameraInfo back to the source map on single-map pan/zoom", async () => {
+      // beforeEach already mounted wrapper with [map1]; clear any initial calls.
+      map1.zoom.mockClear();
+      map1.rotation.mockClear();
+      map1.center.mockClear();
+
+      (wrapper.vm as any).synchronizeCameraFromMap(map1);
+      // Getter calls (0 args) happened during synchronizeCameraFromMap; clear
+      // them so we assert only setter calls from applyCameraInfo.
+      map1.zoom.mockClear();
+      map1.rotation.mockClear();
+      map1.center.mockClear();
+
+      await nextTick();
+
+      expect(map1.zoom).not.toHaveBeenCalled();
+      expect(map1.rotation).not.toHaveBeenCalled();
+      expect(map1.center).not.toHaveBeenCalled();
+    });
+
+    it("syncs sibling maps while skipping the source map in multi-map mode", async () => {
+      const map2 = mockMap();
+      mockedStore.maps = [
+        { map: map1, imageLayers: [], params: {} } as any,
+        { map: map2, imageLayers: [], params: {} } as any,
+      ];
+
+      (wrapper.vm as any).synchronizeCameraFromMap(map1);
+      map1.zoom.mockClear();
+      map1.rotation.mockClear();
+      map1.center.mockClear();
+      map2.zoom.mockClear();
+      map2.rotation.mockClear();
+      map2.center.mockClear();
+
+      await nextTick();
+
+      expect(map1.zoom).not.toHaveBeenCalled();
+      expect(map1.rotation).not.toHaveBeenCalled();
+      expect(map1.center).not.toHaveBeenCalled();
+      expect(map2.zoom).toHaveBeenCalledTimes(1);
+      expect(map2.rotation).toHaveBeenCalledTimes(1);
+      expect(map2.center).toHaveBeenCalledTimes(1);
+    });
+
+    it("applies programmatic cameraInfo updates to all maps even after a source-map sync", async () => {
+      const map2 = mockMap();
+      mockedStore.maps = [
+        { map: map1, imageLayers: [], params: {} } as any,
+        { map: map2, imageLayers: [], params: {} } as any,
+      ];
+
+      // A source-map sync followed in the same tick by an external cameraInfo
+      // write (e.g. Go to annotation / deep link) must still apply to all maps.
+      (wrapper.vm as any).synchronizeCameraFromMap(map1);
+      mockedStore.cameraInfo = {
+        zoom: 7,
+        rotate: 0.25,
+        center: { x: 250, y: 300 },
+        gcsBounds: [],
+      } as any;
+      map1.zoom.mockClear();
+      map2.zoom.mockClear();
+
+      await nextTick();
+
+      expect(map1.zoom).toHaveBeenCalledWith(7, undefined, true, true);
+      expect(map2.zoom).toHaveBeenCalledWith(7, undefined, true, true);
+    });
+
+    it("direct applyCameraInfo call applies to all maps", () => {
+      const map2 = mockMap();
+      mockedStore.maps = [
+        { map: map1, imageLayers: [], params: {} } as any,
+        { map: map2, imageLayers: [], params: {} } as any,
+      ];
+      map1.zoom.mockClear();
+      map2.zoom.mockClear();
+
+      (wrapper.vm as any).applyCameraInfo();
+
+      expect(map1.zoom).toHaveBeenCalledTimes(1);
+      expect(map2.zoom).toHaveBeenCalledTimes(1);
     });
 
     it("synchronizationEnabled prevents circular updates", () => {
@@ -1199,6 +1547,135 @@ describe("ImageViewer", () => {
 
     it("does not create pixel scale widget when showPixelScalebar is false", () => {
       expect((wrapper.vm as any).scalePixelWidget).toBeNull();
+    });
+  });
+
+  describe("pixel size warning beside the scale bar", () => {
+    const conflict = {
+      pixelSize: { value: 0.00065, unit: "mm" },
+      source: "calibration",
+      calibration: { value: 0.00065, unit: "mm" },
+      collection: { value: 0.325, unit: "µm" },
+      conflict: "collectionIgnored",
+    };
+
+    function mountWithScalebar() {
+      mockedStore.layerStackImages = [createLayerStackImage()];
+      mockedStore.showScalebar = true;
+      wrapper = mountComponent();
+      return (mockedStore.maps[0] as any).uiLayer;
+    }
+
+    function widgetsOf(uiLayer: any, name: string) {
+      const deleted = new Set(
+        uiLayer.deleteWidget.mock.calls.map((call: any[]) => call[0]),
+      );
+      return uiLayer.createWidget.mock.calls
+        .map((call: any[], i: number) => ({
+          name: call[0],
+          arg: call[1],
+          widget: uiLayer.createWidget.mock.results[i].value,
+        }))
+        .filter((entry: any) => entry.name === name)
+        .filter((entry: any) => !deleted.has(entry.widget));
+    }
+
+    afterEach(() => {
+      mockedStore.pixelSizeResolution = {
+        ...conflict,
+        collection: null,
+        conflict: null,
+      } as any;
+    });
+
+    it("shows a warning icon and moves the scale bar left when the pixel size conflicts", async () => {
+      const uiLayer = mountWithScalebar();
+      expect(widgetsOf(uiLayer, "dom")).toHaveLength(0);
+      expect(widgetsOf(uiLayer, "scale")[0].arg.position.right).toBe(10);
+
+      mockedStore.pixelSizeResolution = conflict as any;
+      await nextTick();
+
+      // Assert on the newest widgets: the store mock is shared, so another
+      // instance an earlier test left behind may also react.
+      const warnings = widgetsOf(uiLayer, "dom");
+      const warning = warnings[warnings.length - 1];
+      expect(warning.widget.canvas().classList).toContain("scale-bar-warning");
+      expect((wrapper.vm as any).scaleWarningElement).toBe(
+        warning.widget.canvas(),
+      );
+      const scaleBars = widgetsOf(uiLayer, "scale");
+      expect(scaleBars.map((entry: any) => entry.arg.position.right)).toEqual(
+        scaleBars.map(() => 38),
+      );
+      expect((wrapper.vm as any).pixelSizeWarning).toContain(
+        "file is calibrated at",
+      );
+
+      warning.widget.canvas().click();
+      expect((wrapper.vm as any).scaleDialog).toBe(true);
+    });
+
+    it("removes the warning icon once the conflict is resolved", async () => {
+      mockedStore.pixelSizeResolution = conflict as any;
+      const uiLayer = mountWithScalebar();
+      expect(widgetsOf(uiLayer, "dom")).toHaveLength(1);
+
+      mockedStore.pixelSizeResolution = { ...conflict, conflict: null } as any;
+      await nextTick();
+
+      expect(widgetsOf(uiLayer, "dom")).toHaveLength(0);
+      expect(widgetsOf(uiLayer, "scale")[0].arg.position.right).toBe(10);
+    });
+
+    it("moves the warning icon to a reset map without deleting it from the exited layer", async () => {
+      mockedStore.pixelSizeResolution = conflict as any;
+      const oldLayer = mountWithScalebar();
+      const oldWarning = widgetsOf(oldLayer, "dom").pop()!.widget;
+      oldLayer.deleteWidget.mockClear();
+
+      // A dataset switch exits map 0 (GeoJS deletes its widgets, and a
+      // second deleteWidget throws on the null canvas) and builds a new one.
+      const newLayer = mockLayer();
+      (mockedStore.maps[0] as any).uiLayer = newLayer;
+      // A new scales object redraws the scale bar (convertLength is mocked
+      // to a constant, so a different size would not change the warning).
+      mockedStore.scales = { pixelSize: { value: 0.5, unit: "µm" } } as any;
+      await nextTick();
+
+      expect(oldLayer.deleteWidget).not.toHaveBeenCalledWith(oldWarning);
+      // (Another instance an earlier test left behind may also react.)
+      const warnings = widgetsOf(newLayer, "dom");
+      expect(warnings.length).toBeGreaterThan(0);
+      expect((wrapper.vm as any).scaleWarningElement).toBe(
+        warnings[warnings.length - 1].widget.canvas(),
+      );
+    });
+
+    it("shows no warning for a pixel size someone chose on purpose", async () => {
+      const uiLayer = mountWithScalebar();
+      for (const deliberate of [
+        { source: "collection", conflict: "collectionOverridesCalibration" },
+        { source: "view", conflict: "viewOverridesCalibration" },
+      ]) {
+        mockedStore.pixelSizeResolution = {
+          ...conflict,
+          ...deliberate,
+        } as any;
+        await nextTick();
+        expect((wrapper.vm as any).pixelSizeWarning).toBeNull();
+        expect(widgetsOf(uiLayer, "dom")).toHaveLength(0);
+      }
+    });
+
+    it("shows no warning while the scale bar is hidden", async () => {
+      mockedStore.pixelSizeResolution = conflict as any;
+      mockedStore.layerStackImages = [createLayerStackImage()];
+      wrapper = mountComponent();
+      await nextTick();
+      expect(
+        widgetsOf((mockedStore.maps[0] as any).uiLayer, "dom"),
+      ).toHaveLength(0);
     });
   });
 
@@ -1408,6 +1885,54 @@ describe("ImageViewer", () => {
         false,
       );
       // Should not throw
+    });
+  });
+
+  describe("image overlays during a dataset transition", () => {
+    afterEach(() => {
+      sync.setDatasetLoading(false);
+      (scalarMapsStore as any).hasMaps = false;
+      (transcriptsStore as any).hasTranscripts = false;
+    });
+
+    function overlayDisabledProps(name: string) {
+      return wrapper
+        .findAllComponents({ name })
+        .map((overlay) => overlay.props("disabled"));
+    }
+
+    it("disables the scalar map overlay while a dataset view loads, leaving transcripts to the unroll gate", async () => {
+      (scalarMapsStore as any).hasMaps = true;
+      (transcriptsStore as any).hasTranscripts = true;
+      mockedStore.layerStackImages = [createLayerStackImage()];
+      mockedStore.maps = [
+        {
+          map: mockMap(),
+          annotationLayer: mockLayer(),
+          imageLayers: [mockLayer(), mockLayer()],
+          lowestLayer: 0,
+          params: { layer: {} },
+        } as any,
+      ];
+      sync.setDatasetLoading(false);
+      wrapper = mountComponent();
+      await nextTick();
+      expect(overlayDisabledProps("ScalarMapOverlay")).toEqual([false]);
+      expect(overlayDisabledProps("TranscriptOverlay")).toEqual([false]);
+
+      // setDatasetViewId applies the incoming location while store.dataset
+      // (and the scalar maps listed for it) is still the outgoing one.
+      sync.setDatasetLoading(true);
+      await nextTick();
+      expect(overlayDisabledProps("ScalarMapOverlay")).toEqual([true]);
+      // TranscriptOverlay applies `disabled` through its pan debounce, so it
+      // keeps master's unroll-only gate.
+      expect(overlayDisabledProps("TranscriptOverlay")).toEqual([false]);
+
+      sync.setDatasetLoading(false);
+      await nextTick();
+      expect(overlayDisabledProps("ScalarMapOverlay")).toEqual([false]);
+      expect(overlayDisabledProps("TranscriptOverlay")).toEqual([false]);
     });
   });
 
@@ -2107,6 +2632,111 @@ describe("ImageViewer", () => {
       expect(fullLayer.visible).toHaveBeenCalledWith(false);
       expect(adjLayer.visible).toHaveBeenCalledWith(false);
     });
+
+    it("calls map.draw() only once across multiple changed channels instead of per layer", () => {
+      wrapper = mountComponent();
+      vi.clearAllMocks();
+
+      const map = mockMap();
+      const imageLayers: ReturnType<typeof mockLayer>[] = [];
+      const stack: ReturnType<typeof createLayerStackImage>[] = [];
+      for (let i = 0; i < 4; i++) {
+        const fullLayer = mockLayer();
+        const adjLayer = mockLayer();
+        imageLayers.push(fullLayer, adjLayer);
+        stack.push(
+          createLayerStackImage({
+            layer: {
+              id: `layer-${i}`,
+              name: `Layer ${i}`,
+              color: "#ffffff",
+              channel: i,
+              visible: true,
+              contrast: { mode: "percentile", blackPoint: 0, whitePoint: 100 },
+            },
+            urls: [`http://localhost/api/v1/tile/${i}/{z}/{x}/{y}`],
+            fullUrls: [`http://localhost/api/v1/tile/${i}/{z}/{x}/{y}?full=1`],
+          }),
+        );
+      }
+      mockedStore.maps = [
+        {
+          map,
+          imageLayers,
+          params: {},
+        } as any,
+      ];
+
+      (wrapper.vm as any)._setTileUrls(stack, 0, stack[0].images[0], 0);
+
+      expect(map.draw).toHaveBeenCalledTimes(1);
+      for (let i = 0; i < 4; i++) {
+        const adjLayer = imageLayers[i * 2 + 1];
+        expect(adjLayer.reset).toHaveBeenCalledTimes(1);
+        expect(adjLayer.map().draw).not.toHaveBeenCalled();
+      }
+    });
+
+    it("draws the map before registering adjLayer.onIdle so reset() does not prematurely hide fullLayer", () => {
+      wrapper = mountComponent();
+      vi.clearAllMocks();
+
+      const fullCss = vi.fn();
+      const adjCss = vi.fn();
+      const fullLayer = mockLayer();
+      fullLayer.node = vi.fn().mockReturnValue({ css: fullCss });
+      const adjLayer = mockLayer();
+      adjLayer.node = vi.fn().mockReturnValue({ css: adjCss });
+
+      // Model real GeoJS tileLayer semantics: reset() clears tiles while
+      // leaving idle === true; only map.draw() queues fetches (idle = false);
+      // onIdle(cb) invokes cb synchronously when idle === true and queues it
+      // when idle === false.
+      const queuedIdleCallbacks: Function[] = [];
+      adjLayer.idle = true;
+      adjLayer.onIdle = vi.fn((cb: Function) => {
+        if (adjLayer.idle) {
+          cb();
+        } else {
+          queuedIdleCallbacks.push(cb);
+        }
+      });
+
+      const map = mockMap();
+      map.draw.mockImplementation(() => {
+        adjLayer.idle = false;
+        return map;
+      });
+
+      mockedStore.maps = [
+        {
+          map,
+          imageLayers: [fullLayer, adjLayer],
+          params: {},
+        } as any,
+      ];
+
+      const lsi = createLayerStackImage({
+        urls: ["http://localhost/api/v1/tile/new/{z}/{x}/{y}"],
+        fullUrls: ["http://localhost/api/v1/tile/new/{z}/{x}/{y}?full=1"],
+      });
+
+      (wrapper.vm as any)._setTileUrls([lsi], 0, lsi.images[0], 0);
+
+      // map.draw() ran before onIdle(), so adjLayer was non-idle and onIdle
+      // queued its callback instead of firing synchronously.
+      expect(map.draw).toHaveBeenCalledTimes(1);
+      expect(queuedIdleCallbacks).toHaveLength(1);
+      expect(fullCss).toHaveBeenLastCalledWith("visibility", "visible");
+      expect(adjCss).toHaveBeenLastCalledWith("visibility", "hidden");
+
+      // Once adjLayer finishes loading, the queued onIdle callback flips
+      // visibility from fullLayer to adjLayer.
+      adjLayer.idle = true;
+      queuedIdleCallbacks[0]();
+      expect(fullCss).toHaveBeenLastCalledWith("visibility", "hidden");
+      expect(adjCss).toHaveBeenLastCalledWith("visibility", "visible");
+    });
   });
 
   // ---- 14. draw() ----
@@ -2168,6 +2798,111 @@ describe("ImageViewer", () => {
       expect(mockedStore.popMap).toHaveBeenCalledOnce();
       expect(removedMaps[0].map.exit).toBe(map2.exit);
       expect(mockedStore.maps).toHaveLength(1);
+    });
+
+    it("draws the map only once per draw() pass across 4 changed channels", async () => {
+      const makeStack = (slice: number) =>
+        Array.from({ length: 4 }, (_unused, i) =>
+          createLayerStackImage({
+            layer: {
+              id: `layer-${i}`,
+              name: `Layer ${i}`,
+              color: "#ffffff",
+              channel: i,
+              visible: true,
+              contrast: { mode: "percentile", blackPoint: 0, whitePoint: 100 },
+            },
+            urls: [`http://localhost/api/v1/tile/${i}/z${slice}/{z}/{x}/{y}`],
+            fullUrls: [
+              `http://localhost/api/v1/tile/${i}/z${slice}/{z}/{x}/{y}?full=1`,
+            ],
+          }),
+        );
+
+      // Model real GeoJS map & tileLayer contracts so this test reuses the
+      // existing map and 4 tile-layer pairs across a Z/T slice step and would
+      // fail (5 draws instead of 1) if per-layer adjLayer.map().draw() +
+      // trailing map.draw() were restored:
+      // 1. geojs.map appends a child node to its container so _setupMap sees a
+      //    populated element and reuses the existing map on subsequent draw().
+      // 2. Each created tile layer's map() returns the owning map, and
+      //    layer.url(cb) triggers map.draw() when installing a URL callback
+      //    (matching geojs tileLayer.url in _setupTileLayers).
+      const mapSpy = geojs.map as ReturnType<typeof vi.fn>;
+      const paramsSpy = geojs.util.pixelCoordinateParams as ReturnType<
+        typeof vi.fn
+      >;
+      const defaultMapImpl = mapSpy.getMockImplementation();
+      const defaultParamsImpl = paramsSpy.getMockImplementation() as
+        | ((...args: any[]) => any)
+        | undefined;
+      paramsSpy.mockImplementation((el: any, sizeX: number, sizeY: number) => {
+        const res = defaultParamsImpl!(el, sizeX, sizeY);
+        res.map.node = el;
+        return res;
+      });
+      mapSpy.mockImplementation((opts?: any) => {
+        if (opts?.node && !opts.node.firstChild) {
+          opts.node.appendChild(document.createElement("canvas"));
+        }
+        const m = mockMap();
+        m.createLayer.mockImplementation(() => {
+          const layer = mockLayer();
+          layer.map.mockReturnValue(m);
+          layer.url.mockImplementation((arg?: unknown) => {
+            if (arg !== undefined) {
+              m.draw();
+            }
+            return layer;
+          });
+          return layer;
+        });
+        return m;
+      });
+
+      try {
+        mockedStore.layerStackImages = makeStack(0);
+        wrapper = mountComponent();
+        const initialMap = mockedStore.maps[0].map;
+        const initialLayers = [...mockedStore.maps[0].imageLayers];
+        expect(initialLayers).toHaveLength(8);
+        // Initial mount runs _setupTileLayers (8 url() installs -> 8 draws)
+        // plus 1 batched draw in _setTileUrls.
+        expect(initialMap.draw as any).toHaveBeenCalledTimes(9);
+
+        // Step Z/T so all 4 channels get fresh URLs while reusing the existing
+        // map and 8 tile layers (4 full + 4 adjusted).
+        (initialMap.draw as any).mockClear();
+        (initialMap.createLayer as any).mockClear();
+        for (const layer of initialLayers) {
+          (layer.reset as any).mockClear();
+          (layer.url as any).mockClear();
+        }
+
+        mockedStore.layerStackImages = makeStack(1);
+        // Let watch(mapLayerList) -> nextTick(() => draw()) flush once.
+        await nextTick();
+        await nextTick();
+
+        // Existing map and all 8 tile layers were reused (not recreated).
+        expect(mockedStore.maps[0].map).toBe(initialMap);
+        expect(initialMap.createLayer).not.toHaveBeenCalled();
+        for (const layer of initialLayers) {
+          expect(layer.reset).toHaveBeenCalledTimes(1);
+          expect(layer.url).not.toHaveBeenCalled();
+        }
+        // Only 1 batched map.draw() ran across all 4 updated channels (not 5).
+        expect(initialMap.draw as any).toHaveBeenCalledTimes(1);
+      } finally {
+        if (defaultMapImpl) {
+          mapSpy.mockImplementation(defaultMapImpl);
+        } else {
+          mapSpy.mockImplementation(() => mockMap());
+        }
+        if (defaultParamsImpl) {
+          paramsSpy.mockImplementation(defaultParamsImpl);
+        }
+      }
     });
   });
 

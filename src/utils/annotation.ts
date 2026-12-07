@@ -315,162 +315,11 @@ export function ellipseToPolygonCoordinates(
 
 // --- Stub annotation utilities ---
 
-export function hashString(str: string): number {
-  // Accumulate with djb2, then apply a finalizer mix
-  // to break sequential correlation in MongoDB ObjectIDs.
-  let h = 5381;
-  for (let i = 0; i < str.length; i++) {
-    h = (h << 5) + h + str.charCodeAt(i);
-  }
-  // murmurhash3 32-bit finalizer — avalanche mix
-  h = h >>> 0;
-  h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
-  h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
-  return (h ^ (h >>> 16)) >>> 0;
-}
-
-/**
- * Up to `maxCount` ids chosen deterministically by lowest hash. NOT a uniform
- * random sample — the same id set always yields the same subset (the murmur
- * finalizer in hashString disperses ids well), which is the point: the chosen
- * set stays stable across pans instead of reshuffling each frame.
- */
-export function selectStableSubset(ids: string[], maxCount: number): string[] {
-  if (maxCount <= 0) return [];
-  if (ids.length <= maxCount) return ids;
-  // Pick the `maxCount` lowest-hash ids (a deterministic, order-independent
-  // pseudo-random subset). Quickselect partitions the candidates in O(N), then
-  // only the retained subset is sorted. Full-sorting every candidate made the
-  // 708K-annotation zoomed-out case pay O(N log N) even when it kept only 5K.
-  const n = ids.length;
-  const hashes = new Uint32Array(n);
-  const order = new Uint32Array(n);
-  for (let i = 0; i < n; i++) {
-    hashes[i] = hashString(ids[i]);
-    order[i] = i;
-  }
-
-  // The id tie-break makes the result independent of input order even in the
-  // rare event of a 32-bit hash collision.
-  const compareIndices = (a: number, b: number): number => {
-    const hashDifference = hashes[a] - hashes[b];
-    if (hashDifference !== 0) return hashDifference;
-    return ids[a] < ids[b] ? -1 : ids[a] > ids[b] ? 1 : 0;
-  };
-
-  let left = 0;
-  let right = n - 1;
-  const target = maxCount - 1;
-  while (left < right) {
-    let low = left;
-    let high = right;
-    const pivot = order[left + ((right - left) >> 1)];
-    while (low <= high) {
-      while (compareIndices(order[low], pivot) < 0) low += 1;
-      while (compareIndices(order[high], pivot) > 0) high -= 1;
-      if (low <= high) {
-        const swap = order[low];
-        order[low] = order[high];
-        order[high] = swap;
-        low += 1;
-        high -= 1;
-      }
-    }
-    if (target <= high) {
-      right = high;
-    } else if (target >= low) {
-      left = low;
-    } else {
-      break;
-    }
-  }
-
-  const selected = order.slice(0, maxCount);
-  selected.sort(compareIndices);
-  const result: string[] = new Array(maxCount);
-  for (let i = 0; i < maxCount; i++) {
-    result[i] = ids[selected[i]];
-  }
-  return result;
-}
-
-/**
- * Return up to `count` ids with the LARGEST `sizeOf(id)`, breaking size ties by
- * ascending `hashString(id)`. The hash tie-break makes the selection a
- * deterministic, order-independent function of the id set — critical when sizes
- * are near-uniform (e.g. cell annotations), so the chosen set stays stable
- * across pans instead of reshuffling at every tie boundary.
- *
- * Each id's size and hash are computed exactly once into parallel typed arrays
- * and the top `count` are taken with a bounded min-heap (O(n log count)) — vs.
- * the old approach of allocating an object per id and full-sorting all n with a
- * key-recomputing comparator, which cost ~0.4-0.5 s per refresh at ~700K ids.
- */
-export function selectLargestBySize(
-  ids: string[],
-  sizeOf: (id: string) => number,
-  count: number,
-): string[] {
-  if (count <= 0) return [];
-  if (ids.length <= count) return ids;
-  const n = ids.length;
-  const sizes = new Float64Array(n);
-  const hashes = new Uint32Array(n);
-  for (let i = 0; i < n; i++) {
-    sizes[i] = sizeOf(ids[i]);
-    hashes[i] = hashString(ids[i]);
-  }
-  // Keep the `count` best in a bounded MIN-heap keyed by "evictability": the
-  // root is the worst kept element, so a new candidate replaces it iff it beats
-  // it. O(n log count) — ~4× faster than sorting all n at 700K — and avoids the
-  // O(n log n) full sort the old object-sort paid. `worse(a, b)` ⇒ a is more
-  // evictable than b: smaller size, or (size tie) larger hash/id — so the
-  // smaller hash/id survives ties, matching the deterministic tie-break above.
-  const worse = (a: number, b: number) => {
-    if (sizes[a] !== sizes[b]) return sizes[a] < sizes[b];
-    if (hashes[a] !== hashes[b]) return hashes[a] > hashes[b];
-    return ids[a] > ids[b];
-  };
-  const heap = new Int32Array(count);
-  let size = 0;
-  for (let i = 0; i < n; i++) {
-    if (size < count) {
-      // sift up
-      let c = size++;
-      heap[c] = i;
-      while (c > 0) {
-        const p = (c - 1) >> 1;
-        if (worse(heap[c], heap[p])) {
-          const t = heap[c];
-          heap[c] = heap[p];
-          heap[p] = t;
-          c = p;
-        } else break;
-      }
-    } else if (worse(heap[0], i)) {
-      // i beats the current worst — replace root and sift down
-      heap[0] = i;
-      let p = 0;
-      for (;;) {
-        const l = 2 * p + 1;
-        const r = 2 * p + 2;
-        let m = p;
-        if (l < count && worse(heap[l], heap[m])) m = l;
-        if (r < count && worse(heap[r], heap[m])) m = r;
-        if (m === p) break;
-        const t = heap[p];
-        heap[p] = heap[m];
-        heap[m] = t;
-        p = m;
-      }
-    }
-  }
-  const result: string[] = new Array(size);
-  for (let i = 0; i < size; i++) {
-    result[i] = ids[heap[i]];
-  }
-  return result;
-}
+export {
+  hashString,
+  selectStableSubset,
+  selectLargestBySize,
+} from "@/utils/stableSubset";
 
 /**
  * Whether an already-drawn GeoJS feature still matches the desired render state,
@@ -505,26 +354,46 @@ export function drawnFeatureUnchanged(
   return geometryKeyForRender(layerData) === drawnGeometryKey;
 }
 
+const coordinatesFingerprintCache = new WeakMap<IGeoJSPosition[], number>();
+
+function foldNumber(h: number, value: number): number {
+  const v = Math.round(value * 1000) | 0;
+  h = Math.imul(h ^ (v & 0xffff), 0x01000193);
+  return Math.imul(h ^ (v >>> 16), 0x01000193);
+}
+
+function foldPosition(h: number, c: IGeoJSPosition): number {
+  h = foldNumber(h, c.x);
+  h = foldNumber(h, c.y);
+  if (c.z !== undefined) {
+    h = foldNumber(h, c.z);
+  }
+  return h;
+}
+
 /**
  * Order-sensitive, float-safe fingerprint of a coordinate list. Folds each
  * vertex (x, y, and z when present) into a 32-bit FNV-1a-style hash, scaling by
  * 1000 first so sub-pixel edits are still detected. Used by the incremental
  * draw path to tell whether a feature's geometry changed since it was drawn.
+ *
+ * Cached by array identity in a WeakMap: annotation coordinate arrays are
+ * replaced rather than mutated in place (see `updateAnnotationsPerId` in
+ * `src/store/annotation.ts`), so repeated pan/redraw passes reuse the
+ * previously computed hash in O(1) without re-walking every polygon vertex.
  */
 export function coordinatesFingerprint(coordinates: IGeoJSPosition[]): number {
-  let h = 0x811c9dc5 ^ coordinates.length;
-  const fold = (value: number): void => {
-    const v = Math.round(value * 1000) | 0;
-    h = Math.imul(h ^ (v & 0xffff), 0x01000193);
-    h = Math.imul(h ^ (v >>> 16), 0x01000193);
-  };
-  for (let i = 0; i < coordinates.length; i++) {
-    const c = coordinates[i];
-    fold(c.x);
-    fold(c.y);
-    if (c.z !== undefined) fold(c.z);
+  const cached = coordinatesFingerprintCache.get(coordinates);
+  if (cached !== undefined) {
+    return cached;
   }
-  return h >>> 0;
+  let h = 0x811c9dc5 ^ coordinates.length;
+  for (let i = 0; i < coordinates.length; i++) {
+    h = foldPosition(h, coordinates[i]);
+  }
+  const result = h >>> 0;
+  coordinatesFingerprintCache.set(coordinates, result);
+  return result;
 }
 
 /**
@@ -533,9 +402,84 @@ export function coordinatesFingerprint(coordinates: IGeoJSPosition[]): number {
  * stub (drawn as a dot) is keyed off its centroid.
  */
 export function geometryKeyForRender(data: TAnnotationOrStub): number {
-  return isHydratedAnnotation(data)
-    ? coordinatesFingerprint(data.coordinates)
-    : coordinatesFingerprint([data.centroid]);
+  if (isHydratedAnnotation(data)) {
+    return coordinatesFingerprint(data.coordinates);
+  }
+  // Equivalent to coordinatesFingerprint([data.centroid]) without allocating a
+  // throwaway 1-element array per stub on every incremental redraw.
+  return foldPosition(0x811c9dc5 ^ 1, data.centroid) >>> 0;
+}
+
+/**
+ * Value equality for GeoJS feature style entries. Style values are mostly
+ * primitives (strings, numbers, booleans), plus `{ r, g, b }` (or
+ * `{ r, g, b, a }`) color objects from `geojs.util.convertColor` and optional
+ * numeric arrays (e.g. `lineDash`). Comparing fresh `{ r, g, b }` objects by
+ * `===` would always be false and defeat style diffing.
+ */
+export function styleValuesEqual(a: unknown, b: unknown): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (
+    a === null ||
+    b === null ||
+    typeof a !== "object" ||
+    typeof b !== "object"
+  ) {
+    return false;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
+      return false;
+    }
+    for (let i = 0; i < a.length; i++) {
+      if (a[i] !== b[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+  const objA = a as Record<string, unknown>;
+  const objB = b as Record<string, unknown>;
+  if ("r" in objA && "g" in objA && "b" in objA) {
+    return (
+      "r" in objB &&
+      "g" in objB &&
+      "b" in objB &&
+      objA.r === objB.r &&
+      objA.g === objB.g &&
+      objA.b === objB.b &&
+      objA.a === objB.a
+    );
+  }
+  return false;
+}
+
+/**
+ * Whether every key in `nextStyle` already has an equal value in
+ * `currentStyle`. Used by `restyleAnnotations` to skip `options("style", ...)`
+ * (which marks the feature modified and triggers a GeoJS WebGL rebuild) on
+ * unchanged features.
+ */
+export function styleMatches(
+  currentStyle: object | undefined | null,
+  nextStyle: object,
+): boolean {
+  if (!currentStyle) {
+    return false;
+  }
+  const current = currentStyle as Record<string, unknown>;
+  const next = nextStyle as Record<string, unknown>;
+  for (const key in next) {
+    if (!Object.prototype.hasOwnProperty.call(next, key)) {
+      continue;
+    }
+    if (!styleValuesEqual(current[key], next[key])) {
+      return false;
+    }
+  }
+  return true;
 }
 
 // Fields read off a drawn GeoJS feature to decide whether it may be stashed in

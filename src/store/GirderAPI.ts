@@ -27,11 +27,13 @@ import {
   IFrameInfo,
   IHistoryEntry,
   IImage,
+  IScaleInformation,
   IScales,
   IPixel,
   IPixelMultiLayer,
   newLayer,
   TJobType,
+  TUnitLength,
   IDatasetConfigurationCompatibility,
   IJob,
   IUserStorageQuota,
@@ -52,8 +54,11 @@ import { stringify } from "qs";
 import { logError, logWarning } from "@/utils/log";
 import { markRaw } from "vue";
 import { inferZStepFromDimensionLabelsUm } from "@/utils/dimensionLabels";
-import { BATCH_RESOURCES_CHUNK_SIZE } from "@/store/constants";
-import { pixelSizeFromTileInfo } from "@/utils/scales";
+import {
+  BATCH_RESOURCES_CHUNK_SIZE,
+  MAX_PIXEL_CALIBRATION_DATASETS,
+} from "@/store/constants";
+import { knownPixelSize, pixelSizeFromTileInfo } from "@/utils/scales";
 import { IRawImageData, parseRawTiff } from "@/utils/tiff";
 
 // Modern browsers limit concurrency to a single domain at 6 requests (though
@@ -406,6 +411,48 @@ export default class GirderAPI {
       url.searchParams.set("token", authToken);
     }
     return url.href.replace("tiles/zxy", "tiles/zxy/{z}/{x}/{y}");
+  }
+
+  /**
+   * Each dataset's file calibration (the pixel size of its current image's
+   * tile metadata), or null for an uncalibrated file, in one request. A
+   * dataset the caller cannot read is left out.
+   */
+  // "unreadable": the dataset's image file could not be opened, so its pixel
+  // size is unknown (unlike null, an uncalibrated file).
+  async getPixelCalibrations(
+    datasetIds: string[],
+  ): Promise<
+    Record<string, IScaleInformation<TUnitLength> | null | "unreadable">
+  > {
+    const calibrations: Record<
+      string,
+      IScaleInformation<TUnitLength> | null | "unreadable"
+    > = {};
+    for (
+      let start = 0;
+      start < datasetIds.length;
+      start += MAX_PIXEL_CALIBRATION_DATASETS
+    ) {
+      const response = await this.client.post("dataset/pixel_calibrations", {
+        datasetIds: datasetIds.slice(
+          start,
+          start + MAX_PIXEL_CALIBRATION_DATASETS,
+        ),
+      });
+      for (const [datasetId, calibration] of Object.entries(
+        response.data as Record<
+          string,
+          IScaleInformation<TUnitLength> | { error: string } | null
+        >,
+      )) {
+        calibrations[datasetId] =
+          calibration && "error" in calibration
+            ? "unreadable"
+            : knownPixelSize(calibration);
+      }
+    }
+    return calibrations;
   }
 
   getTiles(item: string | IGirderItem): Promise<ITileMeta> {
@@ -979,34 +1026,51 @@ export default class GirderAPI {
     );
   }
 
-  async updateConfigurationKey(
+  updateConfigurationKey(
     config: IDatasetConfiguration,
     key: keyof IDatasetConfigurationBase,
   ): Promise<IUPennCollection> {
-    // Snapshot the value when the save is requested, then serialize writes for
-    // the same configuration key. Metadata updates replace the complete value
-    // for that key, so allowing an older request to finish last can discard a
-    // newer edit.
-    const metadata = toConfiguationMetadata({ [key]: config[key] });
-    const queueKey = `${config.id}:${key}`;
-    const previousUpdate =
-      this.configurationUpdateChains.get(queueKey) ?? Promise.resolve();
-    const update = previousUpdate
-      .catch(() => undefined)
-      .then(async () => {
-        const data = new FormData();
-        data.set("metadata", JSON.stringify(metadata));
-        return (
-          await this.client.put(`upenn_collection/${config.id}/metadata`, data)
-        ).data as IUPennCollection;
-      });
-    this.configurationUpdateChains.set(queueKey, update);
+    return this.updateConfigurationKeys(config, [key]);
+  }
+
+  // Several keys in one request, so a change spanning them (a pixel size and
+  // the policy that makes it apply) is saved whole or not at all.
+  async updateConfigurationKeys(
+    config: IDatasetConfiguration,
+    keys: (keyof IDatasetConfigurationBase)[],
+  ): Promise<IUPennCollection> {
+    // Snapshot the values when the save is requested, then serialize writes
+    // for the same configuration key. Metadata updates replace the complete
+    // value for that key, so allowing an older request to finish last can
+    // discard a newer edit.
+    const metadata = toConfiguationMetadata(
+      Object.fromEntries(keys.map((key) => [key, config[key]])),
+    );
+    const queueKeys = keys.map((key) => `${config.id}:${key}`);
+    const previousUpdates = queueKeys.map(
+      (queueKey) =>
+        this.configurationUpdateChains.get(queueKey) ?? Promise.resolve(),
+    );
+    const update = Promise.all(
+      previousUpdates.map((previous) => previous.catch(() => undefined)),
+    ).then(async () => {
+      const data = new FormData();
+      data.set("metadata", JSON.stringify(metadata));
+      return (
+        await this.client.put(`upenn_collection/${config.id}/metadata`, data)
+      ).data as IUPennCollection;
+    });
+    for (const queueKey of queueKeys) {
+      this.configurationUpdateChains.set(queueKey, update);
+    }
 
     try {
       return await update;
     } finally {
-      if (this.configurationUpdateChains.get(queueKey) === update) {
-        this.configurationUpdateChains.delete(queueKey);
+      for (const queueKey of queueKeys) {
+        if (this.configurationUpdateChains.get(queueKey) === update) {
+          this.configurationUpdateChains.delete(queueKey);
+        }
       }
     }
   }
@@ -1374,6 +1438,9 @@ function defaultConfigurationBase(
     snapshots: [],
     pipelines: [],
     scales: getDatasetScales(dataset),
+    // A new collection uses each file's own calibration; its pixel size
+    // only fills in for uncalibrated files (see TPixelSizePolicy).
+    pixelSizePolicy: "calibration",
   };
 }
 
@@ -1402,6 +1469,7 @@ export function setBaseCollectionValues(
     id: item._id,
     name: item.name,
     description: item.description,
+    _accessLevel: (item as { _accessLevel?: number })._accessLevel,
   };
   for (const key of configurationBaseKeys) {
     if (key === "visibilityConfig") {

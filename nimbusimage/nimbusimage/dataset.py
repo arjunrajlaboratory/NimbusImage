@@ -18,6 +18,12 @@ from nimbusimage.models import (
     PixelSize,
 )
 from nimbusimage.properties import PropertyAccessor
+from nimbusimage.scales import (
+    UNKNOWN_PIXEL_SIZE,
+    calibrated_pixel_size,
+    known_pixel_size,
+    resolve_pixel_size,
+)
 from nimbusimage.sharing import SharingAccessor
 from nimbusimage.spatial import SpatialAccessor
 from nimbusimage.urls import (
@@ -27,11 +33,6 @@ from nimbusimage.urls import (
     configuration_url,
     open_url,
 )
-
-# exampleConfigurationBase().scales.pixelSize in src/store/model.ts: the
-# app's default when a configuration has no scales.
-_PLACEHOLDER_PIXEL_SIZE = {"value": 1, "unit": "m"}
-_KNOWN_UNITS = {"m", "mm", "um", "µm", "micron", "microns", "nm"}
 
 
 class Dataset:
@@ -134,40 +135,74 @@ class Dataset:
         self._ensure_metadata()
         return self._tiles.get("channels", [])
 
+    def _pixel_size_dict(self) -> dict | None:
+        """The pixel size the app uses for this dataset (see
+        nimbusimage.scales): the caller's view override, else the file's
+        calibration unless the collection overrides it, else the
+        collection's pixel size."""
+        view_scales = self.collections.view.get("scales") or {}
+        # A configured size that wins whatever the file says is returned
+        # without opening the image, as before calibration was read.
+        known_view = known_pixel_size(view_scales.get("pixelSize"))
+        if known_view:
+            return known_view
+        try:
+            collection = self.collections.configuration_scales.get(
+                "pixelSize",
+            )
+            policy = self.collections.pixel_size_policy
+        except girder_client.HttpError as error:
+            # The view is readable but its configuration is not (or is
+            # gone): the caller's own override, else the file's calibration.
+            # Anything else, such as a server error, must not silently swap
+            # in different units.
+            if error.status not in (403, 404):
+                raise
+            collection, policy = None, None
+        known_collection = known_pixel_size(collection)
+        if known_collection and policy == "collection":
+            return known_collection
+        self._ensure_metadata()
+        return resolve_pixel_size(
+            view=view_scales.get("pixelSize"),
+            calibration=calibrated_pixel_size(
+                self._tiles.get("mm_x"), self._tiles.get("mm_y"),
+            ),
+            collection=collection,
+            policy=policy,
+        )
+
     @property
     def pixel_size(self) -> PixelSize | None:
         """Physical size of one pixel, or None when it is unknown.
 
-        Read the way the app reads it: the caller's view scales over the
-        dataset's configuration scales (``collections.scales``), which the
-        app seeds from the file's calibration and the user can edit. Without
-        a configuration, the file's own ``mm_x``. What the app stores for
-        "no calibration" counts as unknown: 0 or null (``getDatasetScales``
-        on a file without ``mm_x``) or its 1 m placeholder.
+        Read the way the app reads it. A collection can hold datasets with
+        different pixel sizes, so the file's own calibration wins over the
+        collection's pixel size unless the collection is set to override
+        it (``pixelSizePolicy: "collection"``); the caller's view override
+        wins over both. What the app stores for "no calibration" (0, null,
+        or its old 1 m placeholder) counts as unknown.
         """
+        pixel_size = self._pixel_size_dict()
+        return PixelSize(**pixel_size) if pixel_size else None
+
+    @property
+    def scales(self) -> dict:
+        """Pixel size, z step and time step as the app uses them for this
+        dataset, in the app's stored form: pass these to workers. An
+        unknown pixel size is the app's ``{"value": 0, "unit": "mm"}``."""
         try:
-            configured = self.collections.scales.get("pixelSize") or {}
+            scales = self.collections.scales
         except girder_client.HttpError as error:
-            # The view is readable but its configuration is not (or is
-            # gone): use the file's calibration. Anything else, such as a
-            # server error, must not silently swap in different units.
+            # As in _pixel_size_dict: an unreadable or missing configuration
+            # leaves the view's own scales.
             if error.status not in (403, 404):
                 raise
-            configured = {}
-        value, unit = configured.get("value"), configured.get("unit")
-        # A file without mm_x makes the app store 0, or null (NaN), and a
-        # configuration without scales gets the 1 m placeholder.
-        if (
-            isinstance(value, (int, float)) and value > 0
-            and unit in _KNOWN_UNITS
-            and configured != _PLACEHOLDER_PIXEL_SIZE
-        ):
-            return PixelSize(value=value, unit=unit)
-        self._ensure_metadata()
-        mm_x = self._tiles.get("mm_x")
-        if mm_x is not None:
-            return PixelSize(value=mm_x, unit="mm")
-        return None
+            scales = (self.collections.view.get("scales") or {}).copy()
+        return {
+            **scales,
+            "pixelSize": self._pixel_size_dict() or UNKNOWN_PIXEL_SIZE.copy(),
+        }
 
     @property
     def shape(self) -> tuple[int, int]:

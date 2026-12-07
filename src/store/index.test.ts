@@ -1205,6 +1205,296 @@ describe("scales getters normalize an unknown pixel size", () => {
   });
 });
 
+describe("scales use the open dataset's own calibration", () => {
+  // Cat's collection: one configuration seeded at 0.325 µm holding ND2s
+  // calibrated at 0.65 µm.
+  function openCalibratedDataset(policy?: "calibration" | "collection") {
+    const state = (rootStore.state as any).main;
+    state.dataset = {
+      id: "d",
+      anyImage: () => ({ tileinfo: { mm_x: 0.00065, mm_y: 0.00065 } }),
+    };
+    state.configuration = {
+      id: "c",
+      scales: { pixelSize: { value: 0.325, unit: "µm" } },
+      pixelSizePolicy: policy,
+    };
+  }
+
+  afterEach(() => {
+    const state = (rootStore.state as any).main;
+    state.configuration = null;
+    state.datasetView = null;
+    state.dataset = null;
+  });
+
+  it("draws a calibrated dataset with its file's pixel size, not the collection's", () => {
+    openCalibratedDataset();
+    expect(main.scales.pixelSize).toEqual({ value: 0.00065, unit: "mm" });
+    expect(main.pixelSizeResolution.conflict).toBe("collectionIgnored");
+    // The collection's own value is untouched for the collection editor.
+    expect(main.configurationScales.pixelSize).toEqual({
+      value: 0.325,
+      unit: "µm",
+    });
+  });
+
+  it("uses the collection's pixel size when the collection overrides calibration", () => {
+    openCalibratedDataset("collection");
+    expect(main.scales.pixelSize).toEqual({ value: 0.325, unit: "µm" });
+    expect(main.pixelSizeResolution.conflict).toBe(
+      "collectionOverridesCalibration",
+    );
+  });
+});
+
+describe("pixel size choices and per-dataset scales", () => {
+  // Cat's collection again: seeded at 0.325 µm, the open file at 0.65 µm.
+  const state = () => (rootStore.state as any).main;
+  function openCalibratedDataset(policy?: "calibration" | "collection") {
+    state().girderUser = { _id: "u", login: "u" };
+    state().dataset = {
+      id: "open",
+      anyImage: () => ({ tileinfo: { mm_x: 0.00065, mm_y: 0.00065 } }),
+    };
+    state().configuration = {
+      id: "c",
+      scales: {
+        pixelSize: { value: 0.325, unit: "µm" },
+        zStep: { value: 1, unit: "µm" },
+        tStep: { value: 1, unit: "s" },
+      },
+      pixelSizePolicy: policy,
+      _accessLevel: 1,
+    };
+    state().datasetView = {
+      id: "v",
+      datasetId: "open",
+      configurationId: "c",
+      scales: {},
+    };
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    Object.assign(state(), {
+      configuration: null,
+      datasetView: null,
+      dataset: null,
+      girderUser: null,
+    });
+  });
+
+  it("measures each dataset of a batch with its own pixel size", async () => {
+    openCalibratedDataset();
+    const calibrations = vi
+      .spyOn(main.api, "getPixelCalibrations")
+      .mockResolvedValue({
+        fine: { value: 0.000325, unit: "mm" },
+        uncalibrated: null,
+      });
+    const views = [
+      // A read-only view the user did not make: the viewer opens it, so
+      // the batch uses it too.
+      {
+        datasetId: "fine",
+        configurationId: "c",
+        scales: { zStep: { value: 3, unit: "µm" } },
+        _accessLevel: 0,
+      },
+      // Two views of one pair: the one the user can write wins.
+      {
+        datasetId: "uncalibrated",
+        configurationId: "c",
+        scales: { pixelSize: { value: 9, unit: "µm" } },
+        _accessLevel: 0,
+      },
+      {
+        datasetId: "uncalibrated",
+        configurationId: "c",
+        scales: {},
+        _accessLevel: 1,
+      },
+    ] as any;
+    const scales = await main.resolveScalesForDatasets({
+      configurationId: "c",
+      datasetIds: ["open", "fine", "uncalibrated"],
+      datasetViews: views,
+    });
+    // The open dataset keeps the store's scales and costs no request.
+    expect(calibrations).toHaveBeenCalledWith(["fine", "uncalibrated"]);
+    expect(scales.get("open")!.pixelSize).toEqual({
+      value: 0.00065,
+      unit: "mm",
+    });
+    expect(scales.get("fine")!.pixelSize).toEqual({
+      value: 0.000325,
+      unit: "mm",
+    });
+    expect(scales.get("fine")!.zStep).toEqual({ value: 3, unit: "µm" });
+    // Uncalibrated: the collection's value fills in.
+    expect(scales.get("uncalibrated")!.pixelSize).toEqual({
+      value: 0.325,
+      unit: "µm",
+    });
+  });
+
+  it("reads the open dataset's calibration again while its view is still loading", async () => {
+    openCalibratedDataset();
+    // Mid-navigation: the next dataset's view has loaded, its dataset not.
+    state().datasetView = {
+      id: "v2",
+      datasetId: "next",
+      configurationId: "c",
+      scales: {},
+    };
+    const calibrations = vi
+      .spyOn(main.api, "getPixelCalibrations")
+      .mockResolvedValue({ open: { value: 0.00065, unit: "mm" } });
+    const scales = await main.resolveScalesForDatasets({
+      configurationId: "c",
+      datasetIds: ["open"],
+      datasetViews: [],
+    });
+    expect(calibrations).toHaveBeenCalledWith(["open"]);
+    expect(scales.get("open")!.pixelSize).toEqual({
+      value: 0.00065,
+      unit: "mm",
+    });
+  });
+
+  it("leaves out a dataset whose image file could not be read", async () => {
+    openCalibratedDataset();
+    vi.spyOn(main.api, "getPixelCalibrations").mockResolvedValue({
+      fine: { value: 0.000325, unit: "mm" },
+      broken: "unreadable",
+    });
+    const scales = await main.resolveScalesForDatasets({
+      configurationId: "c",
+      datasetIds: ["fine", "broken"],
+      datasetViews: [],
+    });
+    // Not the collection's 0.325 µm: its own size is unknown.
+    expect([...scales.keys()]).toEqual(["fine"]);
+  });
+
+  it("measures each view with its own override, even two views of one dataset", async () => {
+    openCalibratedDataset();
+    const calibrations = vi
+      .spyOn(main.api, "getPixelCalibrations")
+      .mockResolvedValue({
+        fine: { value: 0.000325, unit: "mm" },
+        broken: "unreadable",
+      });
+    const scales = await main.resolveScalesForViews({
+      configurationId: "c",
+      datasetViews: [
+        // The open view keeps the store's scales and costs no request.
+        { id: "v", datasetId: "open", configurationId: "c", scales: {} },
+        { id: "plain", datasetId: "fine", configurationId: "c", scales: {} },
+        {
+          id: "override",
+          datasetId: "fine",
+          configurationId: "c",
+          scales: { pixelSize: { value: 2, unit: "µm" } },
+        },
+        { id: "lost", datasetId: "broken", configurationId: "c", scales: {} },
+      ] as any,
+    });
+    // One request, each dataset once.
+    expect(calibrations).toHaveBeenCalledWith(["fine", "broken"]);
+    expect(scales.get("v")!.pixelSize).toEqual({
+      value: 0.00065,
+      unit: "mm",
+    });
+    expect(scales.get("plain")!.pixelSize).toEqual({
+      value: 0.000325,
+      unit: "mm",
+    });
+    expect(scales.get("override")!.pixelSize).toEqual({
+      value: 2,
+      unit: "µm",
+    });
+    // Its file could not be read: left out, not given the collection's.
+    expect(scales.has("lost")).toBe(false);
+  });
+
+  it("does not resolve batch scales when the calibrations cannot be read", async () => {
+    openCalibratedDataset();
+    vi.spyOn(main.api, "getPixelCalibrations").mockRejectedValue(
+      new Error("offline"),
+    );
+    await expect(
+      main.resolveScalesForDatasets({
+        configurationId: "c",
+        datasetIds: ["fine"],
+        datasetViews: [],
+      }),
+    ).rejects.toThrow("offline");
+  });
+
+  it("puts the policy back when saving it fails", async () => {
+    openCalibratedDataset();
+    vi.spyOn(main.api, "updateConfigurationKey").mockRejectedValue(
+      new Error("Write access denied"),
+    );
+    await main.savePixelSizePolicy("collection");
+    expect(state().configuration.pixelSizePolicy).toBeUndefined();
+    expect(main.scales.pixelSize).toEqual({ value: 0.00065, unit: "mm" });
+  });
+
+  it("makes a saved collection pixel size apply to a calibrated file", async () => {
+    openCalibratedDataset("calibration");
+    const update = vi
+      .spyOn(main.api, "updateConfigurationKeys")
+      .mockResolvedValue({} as any);
+    await main.saveCollectionPixelSize({
+      pixelSize: { value: 0.5, unit: "µm" },
+    });
+    // The size and the policy that makes it apply, in one request.
+    expect(update.mock.calls.map((call) => call[1])).toEqual([
+      ["scales", "pixelSizePolicy"],
+    ]);
+    expect(main.scales.pixelSize).toEqual({ value: 0.5, unit: "µm" });
+
+    // The file's own size needs no override.
+    update.mockClear();
+    const single = vi
+      .spyOn(main.api, "updateConfigurationKey")
+      .mockResolvedValue({} as any);
+    openCalibratedDataset("calibration");
+    await main.saveCollectionPixelSize({
+      pixelSize: { value: 0.65, unit: "µm" },
+    });
+    expect(update).not.toHaveBeenCalled();
+    expect(single.mock.calls.map((call) => call[1])).toEqual(["scales"]);
+    expect(state().configuration.pixelSizePolicy).toBe("calibration");
+  });
+
+  it("saves a collection pixel size and its policy whole or not at all", async () => {
+    openCalibratedDataset("calibration");
+    const update = vi
+      .spyOn(main.api, "updateConfigurationKeys")
+      .mockRejectedValue(new Error("server down"));
+    await expect(
+      main.saveCollectionPixelSize({
+        pixelSize: { value: 0.5, unit: "µm" },
+        throwOnError: true,
+      }),
+    ).rejects.toThrow("server down");
+    expect(update).toHaveBeenCalledTimes(1);
+    // The policy goes back, so calibrated images keep their own size.
+    expect(state().configuration.pixelSizePolicy).toBe("calibration");
+  });
+
+  it("only lets a user with write access edit the collection", () => {
+    openCalibratedDataset();
+    expect(main.canEditConfiguration).toBe(true);
+    state().configuration._accessLevel = 0;
+    expect(main.canEditConfiguration).toBe(false);
+  });
+});
+
 describe("initialize: authRestored", () => {
   it("is set when there is no stored login", async () => {
     const client = main.girderRest;
@@ -1447,5 +1737,165 @@ describe("sync indicator: balanced saves", () => {
 
     expect(sync.lastError?.message).toBe("offline");
     expect(sync.saving).toBe(true);
+  });
+});
+
+// DatasetInfo and ConfigurationInfo navigate away only when these resolve to
+// true, so the value has to mean "the dataset or collection itself is gone".
+// The cleanup of its views is best effort: failing it flags the sync indicator
+// but must not keep the user on the page of something already deleted, and a
+// failed delete must not be reported as a success because the cleanup worked.
+describe("delete actions report whether they deleted", () => {
+  let originalIdentity: typeof main.girderUser;
+  let setSaving: ReturnType<typeof vi.spyOn>;
+  let createNotification: ReturnType<typeof vi.spyOn>;
+  const boom = new Error("boom");
+  const cleanupFailures: [string, () => void][] = [
+    [
+      "listing its views fails",
+      () => vi.spyOn(main.api, "findDatasetViews").mockRejectedValue(boom),
+    ],
+    [
+      "deleting one of its views fails",
+      () => vi.spyOn(main.api, "deleteDatasetView").mockRejectedValue(boom),
+    ],
+  ];
+  beforeEach(() => {
+    originalIdentity = main.girderUser;
+    (rootStore.state as any).main.girderUser = { _id: "u1" };
+    vi.spyOn(main.api, "findDatasetViews").mockResolvedValue([
+      { id: "view1" },
+    ] as any);
+    vi.spyOn(main.api, "deleteDatasetView").mockResolvedValue(undefined as any);
+    vi.spyOn(main.api, "deleteDataset").mockResolvedValue(undefined as any);
+    vi.spyOn(main.api, "deleteConfiguration").mockResolvedValue(
+      undefined as any,
+    );
+    setSaving = vi.spyOn(sync, "setSaving").mockImplementation(() => {});
+    createNotification = vi
+      .spyOn(progress, "createNotification")
+      .mockReturnValue("id" as any);
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    (rootStore.state as any).main.girderUser = originalIdentity;
+  });
+
+  // A failed delete keeps the user on the page, behind an open confirm
+  // dialog: its views must be untouched (the page still lists them) and the
+  // reason must be shown where the user can see it.
+  function expectFailedDeleteReported(what: string) {
+    expect(main.api.findDatasetViews).not.toHaveBeenCalled();
+    expect(main.api.deleteDatasetView).not.toHaveBeenCalled();
+    expect(setSaving).toHaveBeenLastCalledWith(boom);
+    expect(createNotification).toHaveBeenCalledTimes(1);
+    expect(createNotification).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "error",
+        title: `Could not delete the ${what}`,
+        message: "boom",
+      }),
+    );
+  }
+
+  it("a refused delete shows the reason Girder gave, not the HTTP status line", async () => {
+    vi.spyOn(main.api, "deleteDataset").mockRejectedValue(
+      Object.assign(new Error("Request failed with status code 403"), {
+        response: { data: { message: "Admin access denied for folder." } },
+      }),
+    );
+    await expect(main.deleteDataset({ id: "ds1" } as any)).resolves.toBe(false);
+    expect(createNotification).toHaveBeenCalledWith(
+      expect.objectContaining({ message: "Admin access denied for folder." }),
+    );
+  });
+
+  it("deleteDataset sends the delete first and clears the open dataset last", async () => {
+    // Nothing may be awaited before the delete request (it must go out under
+    // the session the user confirmed in), and the open dataset must survive
+    // until the view cleanup is done: the page's confirm button stays
+    // clickable until the action resolves and reads that dataset.
+    const dataset = { id: "ds1" } as any;
+    const state = (rootStore.state as any).main;
+    state.dataset = dataset;
+    let datasetDuringCleanup: unknown = "not called";
+    vi.spyOn(main.api, "deleteDatasetView").mockImplementation((async () => {
+      datasetDuringCleanup = state.dataset;
+    }) as any);
+    try {
+      await expect(main.deleteDataset(state.dataset)).resolves.toBe(true);
+      const order = (method: "deleteDataset" | "findDatasetViews") =>
+        vi.mocked(main.api[method]).mock.invocationCallOrder[0];
+      expect(order("deleteDataset")).toBeLessThan(order("findDatasetViews"));
+      expect(toRaw(datasetDuringCleanup)).toBe(dataset);
+      expect(state.dataset).toBeNull();
+    } finally {
+      state.dataset = null;
+    }
+  });
+
+  it("deleteDataset resolves to true after deleting, and removes its views", async () => {
+    await expect(main.deleteDataset({ id: "ds1" } as any)).resolves.toBe(true);
+    expect(main.api.findDatasetViews).toHaveBeenCalledWith({
+      datasetId: "ds1",
+    });
+    expect(main.api.deleteDatasetView).toHaveBeenCalledWith("view1");
+    expect(setSaving).toHaveBeenLastCalledWith(false);
+    expect(createNotification).not.toHaveBeenCalled();
+  });
+
+  it("deleteDataset resolves to false when the delete request fails", async () => {
+    vi.spyOn(main.api, "deleteDataset").mockRejectedValue(boom);
+    await expect(main.deleteDataset({ id: "ds1" } as any)).resolves.toBe(false);
+    expectFailedDeleteReported("dataset");
+  });
+
+  it.each(cleanupFailures)(
+    "deleteDataset still resolves to true when %s",
+    async (_name, failCleanup) => {
+      failCleanup();
+      await expect(main.deleteDataset({ id: "ds1" } as any)).resolves.toBe(
+        true,
+      );
+      expect(setSaving).toHaveBeenLastCalledWith(boom);
+    },
+  );
+
+  it("deleteConfiguration resolves to true after deleting, and removes its views", async () => {
+    await expect(
+      main.deleteConfiguration({ id: "config1" } as any),
+    ).resolves.toBe(true);
+    expect(main.api.findDatasetViews).toHaveBeenCalledWith({
+      configurationId: "config1",
+    });
+    expect(main.api.deleteDatasetView).toHaveBeenCalledWith("view1");
+    expect(setSaving).toHaveBeenLastCalledWith(false);
+    expect(createNotification).not.toHaveBeenCalled();
+  });
+
+  it("deleteConfiguration resolves to false when the delete request fails", async () => {
+    vi.spyOn(main.api, "deleteConfiguration").mockRejectedValue(boom);
+    await expect(
+      main.deleteConfiguration({ id: "config1" } as any),
+    ).resolves.toBe(false);
+    expectFailedDeleteReported("collection");
+  });
+
+  it.each(cleanupFailures)(
+    "deleteConfiguration still resolves to true when %s",
+    async (_name, failCleanup) => {
+      failCleanup();
+      await expect(
+        main.deleteConfiguration({ id: "config1" } as any),
+      ).resolves.toBe(true);
+      expect(setSaving).toHaveBeenLastCalledWith(boom);
+    },
+  );
+
+  it("deleteDatasetView resolves to true after deleting", async () => {
+    await expect(main.deleteDatasetView({ id: "view1" } as any)).resolves.toBe(
+      true,
+    );
+    expect(main.api.deleteDatasetView).toHaveBeenCalledWith("view1");
   });
 });

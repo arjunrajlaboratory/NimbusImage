@@ -4,7 +4,25 @@
     v-mousetrap="mousetrapAnnotations"
     :style="{ '--scale-bar-color': scalebarColor }"
   >
-    <progress-bar-group />
+    <!-- The pixel-size warning beside the scale bar. Its element is a GeoJS
+         DOM widget on the first map's UI layer (where the scale bar lives),
+         so it follows the bar in every layout; Vue fills it here. -->
+    <teleport v-if="scaleWarningElement" :to="scaleWarningElement">
+      <v-tooltip location="top" max-width="360">
+        <template #activator="{ props: tooltipProps }">
+          <v-icon
+            v-bind="tooltipProps"
+            class="scale-bar-warning-icon"
+            color="warning"
+            size="20"
+            aria-label="Pixel size warning; open scale settings"
+            >mdi-alert</v-icon
+          >
+        </template>
+        <div>{{ pixelSizeWarning }}</div>
+        <div class="mt-1 font-weight-bold">Click to open scale settings.</div>
+      </v-tooltip>
+    </teleport>
     <render-coverage-indicator />
     <v-dialog v-model="scaleDialog">
       <v-card>
@@ -62,6 +80,18 @@
         :sizeY="transcriptImage.sizeY"
         :maxLevel="mapentry.params.layer.maxLevel ?? transcriptImage.levels - 1"
         :disabled="unrolling"
+      />
+    </template>
+    <template v-if="scalarMapsStore.hasMaps && transcriptImage">
+      <scalar-map-overlay
+        v-for="mapentry in annotationViewerMaps"
+        :key="'scalar-map-overlay-' + mapKey(mapentry.map)"
+        :map="mapentry.map"
+        :annotationLayer="mapentry.annotationLayer"
+        :sizeX="transcriptImage.sizeX"
+        :sizeY="transcriptImage.sizeY"
+        :maxLevel="mapentry.params.layer.maxLevel ?? transcriptImage.levels - 1"
+        :disabled="imageOverlaysDisabled"
       />
     </template>
     <!-- Mounted ONCE, outside the per-map v-for above. In unroll layer mode
@@ -244,6 +274,12 @@ import { createHasher } from "@/utils/signatures";
 import { debounce } from "lodash";
 import transcriptsStore from "@/store/transcripts";
 import TranscriptOverlay from "@/components/TranscriptOverlay.vue";
+import scalarMapsStore from "@/store/scalarMaps";
+import ScalarMapOverlay from "@/components/ScalarMapOverlay.vue";
+import {
+  orderLayersAboveImages,
+  readDepthBitsNow,
+} from "@/utils/imageTileOverlayLayer";
 import connectionListStore from "@/store/connectionList";
 import { TOUR_ANCHORS } from "@/tours/anchors";
 import progressStore from "@/store/progress";
@@ -269,11 +305,15 @@ import {
   ISamAnnotationToolState,
   IObjectSegmentationToolState,
   IGeoJSMap,
+  IGeoJSOsmLayer,
   ProgressType,
   IGeoJSActionRecord,
   TToolState,
 } from "../store/model";
-import setFrameQuad, { ISetQuadStatus } from "@/utils/setFrameQuad";
+import setFrameQuad, {
+  cancelFrameQuad,
+  ISetQuadStatus,
+} from "@/utils/setFrameQuad";
 
 import AnnotationViewer from "@/components/AnnotationViewer.vue";
 import ConnectionActionPanel from "@/components/ConnectionActionPanel.vue";
@@ -281,11 +321,14 @@ import LineScanPanel from "@/components/LineScanPanel.vue";
 import ObjectSegmentationPanel from "@/components/ObjectSegmentationPanel.vue";
 import ImageOverview from "@/components/ImageOverview.vue";
 import ScaleSettings from "@/components/ScaleSettings.vue";
-import ProgressBarGroup from "@/components/ProgressBarGroup.vue";
 import RenderCoverageIndicator from "@/components/RenderCoverageIndicator.vue";
 import LayerInfoGrid from "./LayerInfoGrid.vue";
 import { ITileHistogram } from "@/store/images";
 import { convertLength } from "@/utils/conversion";
+import {
+  describePixelSizeConflict,
+  isUnresolvedPixelSizeConflict,
+} from "@/utils/scales";
 import { IHotkey } from "@/utils/v-mousetrap";
 import { useCommand } from "@/commands/registry";
 import { deleteSelectedObjects } from "@/utils/deleteSelectedObjects";
@@ -418,6 +461,13 @@ const selectedAnnotationCount = computed(
 const unrollH = ref(1);
 const mapSynchronizationCallbacks = ref(new Map<IGeoJSMap, () => void>());
 let scaleWidget: IGeoJSScaleWidget | null = null;
+let scaleWarningWidget: IGeoJSDomWidget | null = null;
+// The warning widget's element, for the template's teleport.
+const scaleWarningElement = shallowRef<HTMLElement | null>(null);
+// Room the warning icon takes to the right of the scale bar.
+const SCALE_BAR_RIGHT = 10;
+const SCALE_BAR_RIGHT_WITH_WARNING = 38;
+let scaleWidgetRight = SCALE_BAR_RIGHT;
 let scalePixelWidget: IGeoJSScaleWidget | null = null;
 const showSamToolHelpAlert = ref(false);
 const samToolActive = computed(
@@ -426,6 +476,23 @@ const samToolActive = computed(
 const objectSegmentationToolActive = computed(
   () => selectedToolType.value === ObjectSegmentationToolStateSymbol,
 );
+// Only SAM and object-segmentation click/box modes consume hover coordinate
+// previews (1-point `isMouseMovePreviewState` mouseState). Every other tool
+// — including no tool (Quick Lasso) and object-segmentation circle mode —
+// only consumes shift-drag captures started in `mouseDown`.
+const needsHoverPreview = computed(() => {
+  const toolState = selectedTool.value?.state;
+  if (!toolState) {
+    return false;
+  }
+  if (toolState.type === SamAnnotationToolStateSymbol) {
+    return true;
+  }
+  if (toolState.type === ObjectSegmentationToolStateSymbol) {
+    return toolState.selectionMode !== "circle";
+  }
+  return false;
+});
 // The status area hosts the loading overlay for both SAM-family tools (the
 // SAM annotation tool and the unified object-segmentation tool); the help
 // banner inside it is variant per tool.
@@ -747,9 +814,10 @@ const maps = computed({
   set: (value: IMapEntry[]) => store.setMaps(value),
 });
 
-// A stable key per GeoJS map object. The transcript overlay binds its pan
-// listener and layers to its map on mount, so when _setupMap replaces the
-// map at an index (an unroll toggle) the overlay must remount, not be reused.
+// A stable key per GeoJS map object. The transcript and scalar map overlays
+// bind their listeners and layers to their map on mount, so when _setupMap
+// replaces the map at an index (an unroll toggle) an overlay must remount,
+// not be reused.
 const mapKeys = new WeakMap<object, number>();
 let nextMapKey = 0;
 function mapKey(map: IGeoJSMap): number {
@@ -762,8 +830,8 @@ function mapKey(map: IGeoJSMap): number {
   return key;
 }
 
-// The image the transcript density pyramid is sized to: the same one the
-// annotation overview uses.
+// The image the transcript density pyramid and the scalar map layer are
+// sized to: the same one the annotation overview uses.
 const transcriptImage = computed(
   () => layerStackImages.value.find((lsi) => lsi.images[0])?.images[0] ?? null,
 );
@@ -812,11 +880,33 @@ let fitAppliedDatasetId: string | null = null;
 const overview = computed(() => store.overview);
 const dataset = computed(() => store.dataset);
 const unrolling = computed(() => store.unroll);
+// The scalar map overlay draws only where the viewer can draw the matching
+// image. Unrolled, frames sit on a grid the overlay knows nothing about.
+// While a dataset view loads (`sync.datasetLoading`), draw() hides the image
+// tiles: setDatasetViewId applies the incoming XY/Z/Time while store.dataset
+// (and the scalar maps listed for it) is still the outgoing dataset's, so a
+// map drawn then would show the outgoing dataset's data at the incoming
+// position. The transcript overlay keeps the unrolled-only gate: it handles
+// `disabled` through its pan debounce, so this gate would leave its points
+// up after the image hides.
+const imageOverlaysDisabled = computed(
+  () => unrolling.value || sync.datasetLoading,
+);
 const width = computed(() => (store.dataset ? store.dataset.width : 1));
 const height = computed(() => (store.dataset ? store.dataset.height : 1));
 const compositionMode = computed(() => store.compositionMode);
 const backgroundColor = computed(() => store.backgroundColor);
 const pixelSize = computed(() => store.scales.pixelSize);
+// Why the scale bar's pixel size may be wrong for this image, or null: a
+// collection pixel size from before the choice existed that disagrees with
+// the file. A collection set to override every image, or a personal
+// override, was chosen on purpose, so it gets no warning (Scale settings
+// still explain it).
+const pixelSizeWarning = computed(() =>
+  isUnresolvedPixelSizeConflict(store.pixelSizeResolution)
+    ? describePixelSizeConflict(store.pixelSizeResolution)
+    : null,
+);
 const showScalebar = computed(() => store.showScalebar);
 const showPixelScalebar = computed(() => store.showPixelScalebar);
 const scalebarColor = computed(() => store.scalebarColor);
@@ -1139,7 +1229,7 @@ function mouseDown(evt: MouseEvent, mapIdx: number) {
 }
 
 function mouseLeave() {
-  if (!mouseState.value || mouseState.value.isMouseMovePreviewState) {
+  if (mouseState.value?.isMouseMovePreviewState) {
     mouseState.value = null;
   }
 }
@@ -1188,6 +1278,21 @@ function mouseMove(evt: MouseEvent, mapIdx: number) {
     endMouseCapture("cancel");
   }
   if (!mouseState.value || mouseState.value.isMouseMovePreviewState) {
+    if (!needsHoverPreview.value) {
+      if (mouseState.value) {
+        mouseState.value = null;
+      }
+      // Object-segmentation circle mode still takes geoJSMap input even though
+      // it does not consume hover coordinate previews; keep samMapEntry aligned
+      // with the hovered map in unroll mode without DOM reads or mouseState churn.
+      if (hasGeoJSMapInput(selectedTool.value?.state)) {
+        const mapEntry = maps.value?.[mapIdx] ?? null;
+        if (mapEntry && samMapEntry.value !== mapEntry) {
+          samMapEntry.value = mapEntry;
+        }
+      }
+      return;
+    }
     // Create a preview mouse state
     const mapEntry = maps.value?.[mapIdx];
     const target = evt.target;
@@ -1223,10 +1328,16 @@ function mouseUp(evt: MouseEvent) {
   endMouseCapture("commit");
 }
 
+// Records the cameraInfo object written by synchronizeCameraFromMap alongside
+// its originating map so applyCameraInfo skips re-applying zoom/rotation/center
+// right back onto that source map (while still syncing sibling maps in
+// multi-map unroll mode, and still applying programmatic store.setCameraInfo
+// updates to every map).
+let lastSyncedCamera: { info: ICameraInfo; sourceMap: IGeoJSMap } | null = null;
+
 function synchronizeCameraFromMap(map: IGeoJSMap) {
   const size = map.size();
-  // Setting camera info will apply to all maps thanks to applyCameraInfo
-  cameraInfo.value = {
+  const info: ICameraInfo = {
     zoom: map.zoom(),
     rotate: map.rotation(),
     center: map.center(),
@@ -1237,6 +1348,9 @@ function synchronizeCameraFromMap(map: IGeoJSMap) {
       map.displayToGcs({ x: 0, y: size.height }),
     ],
   };
+  lastSyncedCamera = { info, sourceMap: toRaw(map) };
+  // Setting camera info will apply to all other maps thanks to applyCameraInfo
+  cameraInfo.value = info;
 }
 
 function setCenter(center: IGeoJSPosition) {
@@ -1294,8 +1408,15 @@ function setCorners(evt: any) {
 }
 
 function applyCameraInfo() {
+  const synced = lastSyncedCamera;
+  lastSyncedCamera = null;
+  const skipSourceMap =
+    synced && toRaw(cameraInfo.value) === synced.info ? synced.sourceMap : null;
   maps.value.forEach((mapentry) => {
     const map = mapentry.map;
+    if (skipSourceMap && toRaw(map) === skipSourceMap) {
+      return;
+    }
     synchronizationEnabled = false;
     try {
       map.zoom(cameraInfo.value.zoom, undefined, true, true);
@@ -1334,22 +1455,29 @@ function updateScaleWidget() {
     pixelSizeScale.unit,
     "m",
   );
+  const showWarning =
+    showScalebar.value && pixelSizeM > 0 && !!pixelSizeWarning.value;
+  const right = showWarning ? SCALE_BAR_RIGHT_WITH_WARNING : SCALE_BAR_RIGHT;
   const oldWidgetLayer = scaleWidget?.layer();
   if (
     scaleWidget &&
-    (scaleWidget.options("scale") !== pixelSizeM || !showScalebar.value)
+    (scaleWidget.options("scale") !== pixelSizeM ||
+      scaleWidgetRight !== right ||
+      !showScalebar.value)
   ) {
     if (oldWidgetLayer && oldWidgetLayer === uiLayer) {
       oldWidgetLayer.deleteWidget(scaleWidget);
     }
     scaleWidget = null;
   }
+  updateScaleWarningWidget(uiLayer, showWarning);
   if (!scaleWidget && showScalebar.value && pixelSizeM > 0) {
+    scaleWidgetRight = right;
     scaleWidget = uiLayer.createWidget("scale", {
       scale: pixelSizeM,
       strokeWidth: 5,
       tickLength: 2.5,
-      position: { bottom: 20, right: 10 },
+      position: { bottom: 20, right },
     });
     const svgElement = scaleWidget.canvas();
     svgElement.classList.add("scale-widget");
@@ -1358,6 +1486,34 @@ function updateScaleWidget() {
       event.stopPropagation();
       scaleDialog.value = true;
     };
+  }
+}
+
+function updateScaleWarningWidget(uiLayer: IGeoJSUiLayer, show: boolean) {
+  if (scaleWarningWidget && (!show || scaleWarningWidget.layer() !== uiLayer)) {
+    // A widget on another layer belongs to a map that was reset: its layer's
+    // exit already deleted it, and deleting it again throws (its canvas is
+    // gone). Only delete one that is still on the live layer.
+    if (scaleWarningWidget.layer() === uiLayer) {
+      uiLayer.deleteWidget(scaleWarningWidget);
+    }
+    scaleWarningWidget = null;
+    scaleWarningElement.value = null;
+  }
+  if (!scaleWarningWidget && show) {
+    scaleWarningWidget = uiLayer.createWidget("dom", {
+      el: "button",
+      position: { bottom: 18, right: SCALE_BAR_RIGHT },
+    });
+    const element = scaleWarningWidget.canvas() as HTMLButtonElement;
+    element.type = "button";
+    element.classList.add("scale-bar-warning");
+    element.onclick = (event: MouseEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+      scaleDialog.value = true;
+    };
+    scaleWarningElement.value = element;
   }
 }
 
@@ -1543,6 +1699,10 @@ function updateUnrollLabels() {
   });
 }
 
+function cancelMapImageLayerQuads(mapentry: IMapEntry | undefined) {
+  mapentry?.imageLayers?.forEach((layer) => cancelFrameQuad(layer));
+}
+
 function _setupMap(
   mllidx: number,
   someImage: IImage,
@@ -1584,6 +1744,7 @@ function _setupMap(
   const needReset =
     forceReset || (maps.value[mllidx] && !mapElement.firstChild);
   if (needReset) {
+    cancelMapImageLayerQuads(maps.value[mllidx]);
     maps.value[mllidx]?.map.exit();
   }
 
@@ -1786,6 +1947,7 @@ function _syncAnnotationOverviewLayer(
     mapentry.annotationOverviewLayer = markRaw(
       mapentry.map.createLayer("osm", params.layer),
     );
+    readDepthBitsNow(mapentry.annotationOverviewLayer);
     hookAnnotationOverviewTileErrors(mapentry.annotationOverviewLayer);
     mapentry.annotationOverviewLayer.node().css({ "mix-blend-mode": "unset" });
     const mapIndex = maps.value.indexOf(mapentry);
@@ -1861,7 +2023,9 @@ function _setupTileLayers(
     mapentry.imageLayers.length > mll.length * 2 ||
     (mapentry.baseLayerIndex !== baseLayerIndex && mapentry.imageLayers.length)
   ) {
-    map.deleteLayer(mapentry.imageLayers.pop()!);
+    const removedLayer = mapentry.imageLayers.pop()!;
+    cancelFrameQuad(removedLayer);
+    map.deleteLayer(removedLayer);
   }
   mapentry.baseLayerIndex = baseLayerIndex;
   while (mapentry.imageLayers.length < mll.length * 2) {
@@ -1887,6 +2051,7 @@ function _setupTileLayers(
       mapentry.params.layer.queue = mapentry.imageLayers[0].queue;
     }
     const newMap = markRaw(map.createLayer("osm", mapentry.params.layer));
+    readDepthBitsNow(newMap);
     newMap.node().css({ "mix-blend-mode": compositionMode.value });
     mapentry.imageLayers.push(newMap);
     const layer = mapentry.imageLayers[mapentry.imageLayers.length - 1];
@@ -2007,6 +2172,15 @@ function _setTileUrls(
   baseLayerIndex: number,
 ) {
   const mapentry = maps.value[mllidx];
+  const pendingLayers: {
+    layer: ILayerStackImage["layer"];
+    fullLayer: IGeoJSOsmLayer;
+    adjLayer: IGeoJSOsmLayer;
+    fullUrls: (string | undefined)[];
+    urls: (string | undefined)[];
+    adjUrlsChanged: boolean;
+  }[] = [];
+
   mll.forEach(
     (
       { layer, images, urls, fullUrls, hist, singleFrame, baseQuadOptions },
@@ -2066,35 +2240,63 @@ function _setTileUrls(
         }
       }
       const adjImageUrls = adjLayer._imageUrls;
-      if (
+      const adjUrlsChanged =
         !adjImageUrls ||
         urls.length !== adjImageUrls.length ||
-        urls.some((url, idx) => url !== adjImageUrls[idx])
-      ) {
+        urls.some((url, idx) => url !== adjImageUrls[idx]);
+      if (adjUrlsChanged) {
         adjLayer._imageUrls = urls;
         adjLayer.reset();
-        adjLayer.map().draw();
-        adjLayer.onIdle(() => {
-          if (
-            fullUrls.every((url, idx) => url === fullLayer._imageUrls?.[idx]) &&
-            urls.every((url, idx) => url === adjLayer._imageUrls?.[idx])
-          ) {
-            fullLayer.node().css("visibility", "hidden");
-            adjLayer
-              .node()
-              .css("visibility", layer.visible ? "visible" : "hidden");
-          }
-        });
       }
-      const idle = adjLayer.idle;
-      fullLayer
-        .node()
-        .css("visibility", !idle && layer.visible ? "visible" : "hidden");
-      adjLayer
-        .node()
-        .css("visibility", idle && layer.visible ? "visible" : "hidden");
+      pendingLayers.push({
+        layer,
+        fullLayer,
+        adjLayer,
+        fullUrls,
+        urls,
+        adjUrlsChanged,
+      });
     },
   );
+
+  // Draw the map ONCE after all layer URLs and resets are applied, instead of
+  // once per changed adjLayer plus a final map.draw() in draw(). GeoJS
+  // tileLayer.reset() clears cached tiles without clearing `idle`
+  // (m_promiseCount stays 0 until draw() queues tile fetches), so this draw
+  // MUST precede the onIdle() registrations and `adjLayer.idle` reads below —
+  // otherwise onIdle() fires synchronously and hides fullLayer before adjLayer
+  // finishes loading.
+  mapentry.map.draw();
+
+  for (const {
+    layer,
+    fullLayer,
+    adjLayer,
+    fullUrls,
+    urls,
+    adjUrlsChanged,
+  } of pendingLayers) {
+    if (adjUrlsChanged) {
+      adjLayer.onIdle(() => {
+        if (
+          fullUrls.every((url, idx) => url === fullLayer._imageUrls?.[idx]) &&
+          urls.every((url, idx) => url === adjLayer._imageUrls?.[idx])
+        ) {
+          fullLayer.node().css("visibility", "hidden");
+          adjLayer
+            .node()
+            .css("visibility", layer.visible ? "visible" : "hidden");
+        }
+      });
+    }
+    const idle = adjLayer.idle;
+    fullLayer
+      .node()
+      .css("visibility", !idle && layer.visible ? "visible" : "hidden");
+    adjLayer
+      .node()
+      .css("visibility", idle && layer.visible ? "visible" : "hidden");
+  }
 }
 
 function draw() {
@@ -2138,7 +2340,9 @@ function draw() {
 
   const currentMapLayerList = mapLayerList.value;
   while (maps.value.length > currentMapLayerList.length) {
-    maps.value.at(-1)?.map.exit();
+    const removedMap = maps.value.at(-1);
+    cancelMapImageLayerQuads(removedMap);
+    removedMap?.map.exit();
     store.popMap();
   }
   let baseLayerIndex = 0;
@@ -2162,40 +2366,24 @@ function draw() {
       map.size({ width: nodeWidth, height: nodeHeight });
     }
     _setupTileLayers(mll, mllidx, someImage, baseLayerIndex);
-    const overviewOffset = mapentry.annotationOverviewLayer ? 1 : 0;
-    if (
-      (mapentry.annotationOverviewLayer &&
-        mapentry.annotationOverviewLayer.zIndex() !== mll.length * 2) ||
-      mapentry.workerPreviewLayer.zIndex() !==
-        mll.length * 2 + overviewOffset ||
-      mapentry.annotationLayer.zIndex() !==
-        mll.length * 2 + 1 + overviewOffset ||
-      mapentry.textLayer.zIndex() !== mll.length * 2 + 2 + overviewOffset ||
-      mapentry.timelapseLayer.zIndex() !==
-        mll.length * 2 + 3 + overviewOffset ||
-      mapentry.timelapseTextLayer.zIndex() !==
-        mll.length * 2 + 4 + overviewOffset ||
-      mapentry.interactionLayer.zIndex() !==
-        mll.length * 2 + 5 + overviewOffset ||
-      (mapentry.uiLayer &&
-        mapentry.uiLayer.zIndex() !== mll.length * 2 + 6 + overviewOffset)
-    ) {
-      if (mapentry.annotationOverviewLayer) {
-        mapentry.annotationOverviewLayer.moveToTop();
-      }
-      mapentry.workerPreviewLayer.moveToTop();
-      mapentry.annotationLayer.moveToTop();
-      mapentry.textLayer.moveToTop();
-      mapentry.timelapseLayer.moveToTop();
-      mapentry.timelapseTextLayer.moveToTop();
-      mapentry.interactionLayer.moveToTop();
-      if (mapentry.uiLayer) {
-        mapentry.uiLayer.moveToTop();
-      }
-    }
+    // Image layers, then the overlays drawn over the image (scalar maps,
+    // transcripts), then the annotation stack. New image layers are created
+    // on top, so without the overlays in this step a display layer added
+    // while an overlay is shown would cover it.
+    orderLayersAboveImages(map, [
+      mapentry.annotationOverviewLayer,
+      mapentry.workerPreviewLayer,
+      mapentry.annotationLayer,
+      mapentry.textLayer,
+      mapentry.timelapseLayer,
+      mapentry.timelapseTextLayer,
+      mapentry.interactionLayer,
+      mapentry.uiLayer,
+    ]);
+    // _setTileUrls calls map.draw() once after updating all layers and before
+    // registering adjLayer.onIdle / visibility handlers.
     _setTileUrls(mll, mllidx, someImage, baseLayerIndex);
     baseLayerIndex += mll.length;
-    map.draw();
   });
 
   updateUnrollLabels();
@@ -2308,6 +2496,12 @@ watch(selectedToolType, () => {
     selectedToolType.value === SamAnnotationToolStateSymbol;
 });
 
+watch(needsHoverPreview, (needed) => {
+  if (!needed && mouseState.value?.isMouseMovePreviewState) {
+    mouseState.value = null;
+  }
+});
+
 watch([readyLayersCount, readyLayersTotal], () => {
   progressStore.updateReactiveProgress({
     type: ProgressType.LAYER_CACHE,
@@ -2399,7 +2593,7 @@ watch(mapLayerList, () => {
   });
 });
 
-watch([showScalebar, pixelSize], updateScaleWidget);
+watch([showScalebar, pixelSize, pixelSizeWarning], updateScaleWidget);
 
 watch([showPixelScalebar, pixelSize], updateScalePixelWidget);
 
@@ -2591,7 +2785,10 @@ onBeforeUnmount(() => {
     resizeObserver = null;
   }
   if (maps.value) {
-    maps.value.forEach((mapentry) => mapentry.map.exit());
+    maps.value.forEach((mapentry) => {
+      cancelMapImageLayerQuads(mapentry);
+      mapentry.map.exit();
+    });
     store.clearMaps();
   }
 });
@@ -2611,6 +2808,7 @@ defineExpose({
   overview,
   dataset,
   unrolling,
+  imageOverlaysDisabled,
   width,
   height,
   compositionMode,
@@ -2635,6 +2833,8 @@ defineExpose({
   resetMapsOnDraw,
   isViewLocked,
   scaleDialog,
+  pixelSizeWarning,
+  scaleWarningElement,
   defaultActions,
   tileWidth,
   tileHeight,
@@ -2655,6 +2855,7 @@ defineExpose({
   },
   showSamToolHelpAlert,
   samToolActive,
+  needsHoverPreview,
   samLoadingMessages,
   samMapEntry,
   mouseState,
@@ -2673,6 +2874,8 @@ defineExpose({
   resetRotation,
   resetView,
   setCorners,
+  synchronizeCameraFromMap,
+  applyCameraInfo,
   draw,
   toggleViewLock,
   navigateToUnrolledCell,
@@ -2707,6 +2910,15 @@ defineExpose({
 
 .scale-widget:hover {
   cursor: pointer;
+}
+
+.scale-bar-warning {
+  appearance: none;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  cursor: pointer;
+  line-height: 0;
 }
 
 /* Frame labels on the unrolled grid. GeoJS positions the element at its cell's

@@ -91,4 +91,28 @@ describe("createDebouncedAbortableTask", () => {
     task.cancel();
     expect(signal.aborted).toBe(true);
   });
+
+  it("schedule(payload, overrideDelayMs) coalesces calls within the override window without aborting", () => {
+    const run = vi.fn();
+    const task = createDebouncedAbortableTask<string>(run, 200);
+
+    // A pending 200 ms schedule is superseded by a 16 ms coalesced schedule.
+    task.schedule("slow-stale");
+    vi.advanceTimersByTime(10);
+    task.schedule("viewer-1", 16);
+    vi.advanceTimersByTime(5);
+    task.schedule("viewer-2", 16);
+
+    vi.advanceTimersByTime(15);
+    expect(run).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(1);
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(run.mock.calls[0][0]).toBe("viewer-2");
+    expect(run.mock.calls[0][1].aborted).toBe(false);
+
+    // No delayed firing of the superseded slow schedule.
+    vi.advanceTimersByTime(300);
+    expect(run).toHaveBeenCalledTimes(1);
+  });
 });

@@ -24,11 +24,13 @@ import { v4 as uuidv4 } from "uuid";
 
 import AnnotationsAPI from "./AnnotationsAPI";
 import SpatialAPI from "./SpatialAPI";
+import ScalarMapAPI from "./ScalarMapAPI";
 import ShareLinkAPI from "./ShareLinkAPI";
 import McpOAuthAPI from "./McpOAuthAPI";
 import PropertiesAPI from "./PropertiesAPI";
 import ToolSuggestionsAPI from "./ToolSuggestionsAPI";
 import AgentAPI from "./AgentAPI";
+import { extractErrorMessage } from "@/utils/errors";
 import GirderAPI from "./GirderAPI";
 import ExportAPI from "./ExportAPI";
 import ProjectsAPI from "./ProjectsAPI";
@@ -65,6 +67,7 @@ import {
   IJobEventData,
   IScales,
   TUnitLength,
+  TPixelSizePolicy,
   TUnitTime,
   IScaleInformation,
   exampleConfigurationBase,
@@ -115,7 +118,16 @@ import {
   IPendingCameraDeepLink,
   parseCameraDeepLink,
 } from "@/utils/cameraDeepLink";
-import { normalizeScales } from "@/utils/scales";
+import {
+  isKnownPixelSize,
+  isSamePixelSize,
+  knownPixelSize,
+  normalizeScales,
+  pixelSizeFromTileInfo,
+  resolveCalibratedScales,
+  resolveDatasetScales,
+  type IPixelSizeResolution,
+} from "@/utils/scales";
 import { requestCompressedResponses } from "@/utils/responseCompression";
 import { memDiag } from "@/utils/memoryDiagnostics";
 import { TCompositionMode } from "@/utils/compositionModes";
@@ -779,6 +791,94 @@ async function followJobToEnd(
   }
 }
 
+// Warn that an action was refused because nobody is logged in. This is a
+// module-level function, not a method of Main: inside an @Action `this` is the
+// module accessor, which carries only state, getters, mutations and actions,
+// so a plain method called as `this.method()` is not a function there.
+function createNotLoggedInNotification() {
+  const title = "Authentication Required";
+  const message = "You must be logged in to perform this action.";
+  // One submission can refuse several actions at once (adding five datasets
+  // to a collection calls createDatasetView five times). Show the warning
+  // once while it is on screen, not once per refusal.
+  if (
+    progress.notifications.some(
+      (notification) =>
+        notification.title === title && notification.message === message,
+    )
+  ) {
+    return;
+  }
+  progress.createNotification({
+    type: NotificationType.WARNING,
+    title,
+    message,
+    timeout: 5,
+  });
+}
+
+// Delete a dataset or a collection together with the dataset views that point
+// at it. Resolves to whether the dataset or collection itself was deleted:
+// the caller navigates away on that answer, so it must not depend on the view
+// cleanup.
+// - Nothing is awaited before the delete request, so it goes out under the
+//   session the user confirmed in.
+// - The views are listed and deleted only after the delete succeeded. A
+//   refused or failed delete must leave them alone, or the page the user stays
+//   on would list views that are gone. Listing afterwards (the endpoint
+//   filters on the stored ids and does not load the parent) also picks up a
+//   view another tab added in the meantime.
+// - A failed delete is shown as a notification: the caller keeps its confirm
+//   dialog open, and the sync indicator is behind that dialog's scrim.
+// - View cleanup is best effort. A failure is flagged on the sync indicator.
+// - onDeleted, which clears what the calling page is showing, runs last: the
+//   page's confirm button stays clickable until this resolves, and a second
+//   click must still find the dataset or collection it names.
+async function deleteWithItsDatasetViews({
+  api,
+  what,
+  viewFilter,
+  deleteIt,
+  onDeleted,
+}: {
+  api: GirderAPI;
+  what: "dataset" | "collection";
+  viewFilter: { datasetId: string } | { configurationId: string };
+  deleteIt: () => Promise<unknown>;
+  onDeleted: () => Promise<void>;
+}): Promise<boolean> {
+  sync.setSaving(true);
+  try {
+    await deleteIt();
+  } catch (error) {
+    sync.setSaving(error as Error);
+    progress.createNotification({
+      type: NotificationType.ERROR,
+      title: `Could not delete the ${what}`,
+      // Girder's own reason ("Admin access denied for folder ...") when it
+      // sent one: this toast is the only error the user sees.
+      message: extractErrorMessage(error),
+      timeout: 10,
+    });
+    return false;
+  }
+  let cleanupError: Error | null = null;
+  try {
+    const views: IDatasetView[] = await api.findDatasetViews(viewFilter);
+    const failedCleanup = (
+      await Promise.allSettled(views.map(({ id }) => api.deleteDatasetView(id)))
+    ).find((result) => result.status === "rejected");
+    if (failedCleanup) {
+      cleanupError = (failedCleanup as PromiseRejectedResult).reason;
+    }
+  } catch (error) {
+    cleanupError = error as Error;
+  }
+  await onDeleted();
+  sync.setSaving(cleanupError ?? false);
+  return true;
+}
+
 @Module({ dynamic: true, store, name: "main" })
 export class Main extends VuexModule {
   girderRest = createGirderRestClient({
@@ -814,6 +914,7 @@ export class Main extends VuexModule {
   api = new GirderAPI(this.girderRestProxy);
   annotationsAPI = new AnnotationsAPI(this.girderRestProxy);
   spatialAPI = new SpatialAPI(this.girderRestProxy);
+  scalarMapAPI = new ScalarMapAPI(this.girderRestProxy);
   shareLinkAPI = new ShareLinkAPI(this.girderRestProxy);
   mcpOAuthAPI = new McpOAuthAPI(this.girderRestProxy);
   propertiesAPI = new PropertiesAPI(this.girderRestProxy);
@@ -1176,8 +1277,57 @@ export class Main extends VuexModule {
     return this.datasetView?.scales || {};
   }
 
-  get scales() {
-    return normalizeScales({ ...this.configurationScales, ...this.viewScales });
+  // The open dataset's own calibration from its tile metadata, when known.
+  get datasetCalibratedPixelSize(): IScaleInformation<TUnitLength> | null {
+    const tileInfo = this.dataset?.anyImage()?.tileinfo;
+    const pixelSize = pixelSizeFromTileInfo(tileInfo?.mm_x, tileInfo?.mm_y);
+    return isKnownPixelSize(pixelSize) ? pixelSize : null;
+  }
+
+  // Which pixel size the open dataset uses and whether it disagrees with the
+  // file's calibration (see resolvePixelSize). A collection can hold
+  // datasets with different pixel sizes, so its single value is only a
+  // fallback for uncalibrated files unless the collection says otherwise.
+  private get resolvedDatasetScales() {
+    return resolveDatasetScales({
+      configurationScales: this.configurationScales,
+      viewScales: this.viewScales,
+      calibration: this.datasetCalibratedPixelSize,
+      policy: this.configuration?.pixelSizePolicy,
+    });
+  }
+
+  get pixelSizeResolution(): IPixelSizeResolution {
+    return this.resolvedDatasetScales.resolution;
+  }
+
+  get scales(): IScales {
+    return this.resolvedDatasetScales.scales;
+  }
+
+  // The open view, when the store's scales are right for it in the given
+  // configuration. Mid-navigation the new view loads before its dataset, and
+  // the store's scales then mix two datasets: no view counts as open.
+  get openScalesView(): (configurationId: string) => IDatasetView | null {
+    return (configurationId: string) =>
+      this.datasetView != null &&
+      this.dataset != null &&
+      this.configuration?.id === configurationId &&
+      this.datasetView.datasetId === this.dataset.id &&
+      this.datasetView.configurationId === configurationId
+        ? this.datasetView
+        : null;
+  }
+
+  // Whether the user may change the open configuration (collection): its
+  // scales and pixel-size policy are shared by everyone who opens it. The
+  // backend enforces this; the UI only avoids offering a save that fails.
+  get canEditConfiguration() {
+    return (
+      this.isLoggedIn &&
+      this.configuration != null &&
+      (this.configuration._accessLevel ?? 0) >= 1
+    );
   }
 
   // Upload workflow getters
@@ -1568,18 +1718,6 @@ export class Main extends VuexModule {
     this.syncConfiguration("tools");
   }
 
-  /**
-   * Helper function to create a notification when user is not logged in
-   */
-  private createNotLoggedInNotification() {
-    progress.createNotification({
-      type: NotificationType.WARNING,
-      title: "Authentication Required",
-      message: "You must be logged in to perform this action.",
-      timeout: 5,
-    });
-  }
-
   @Action
   removeToolFromConfiguration(toolId: string) {
     if (this.selectedTool?.configuration.id === toolId) {
@@ -1829,7 +1967,7 @@ export class Main extends VuexModule {
   @Action
   async deleteLargeImage(largeImage: IGirderLargeImage) {
     if (!this.isLoggedIn) {
-      this.createNotLoggedInNotification();
+      createNotLoggedInNotification();
       return;
     }
     if (!this.dataset?.id || !largeImage._id) {
@@ -2205,7 +2343,7 @@ export class Main extends VuexModule {
     configurationId: string;
   }) {
     if (!this.isLoggedIn) {
-      this.createNotLoggedInNotification();
+      createNotLoggedInNotification();
       return null;
     }
     return this.api.createDatasetView({
@@ -2854,13 +2992,15 @@ export class Main extends VuexModule {
     return { ...(await request) };
   }
 
+  // Resolves to whether the view was deleted; a failed request still rejects.
   @Action
-  deleteDatasetView(datasetView: IDatasetView) {
+  async deleteDatasetView(datasetView: IDatasetView): Promise<boolean> {
     if (!this.isLoggedIn) {
-      this.createNotLoggedInNotification();
-      return;
+      createNotLoggedInNotification();
+      return false;
     }
-    return this.api.deleteDatasetView(datasetView.id);
+    await this.api.deleteDatasetView(datasetView.id);
+    return true;
   }
 
   @Action
@@ -2874,7 +3014,7 @@ export class Main extends VuexModule {
     path: IGirderSelectAble;
   }) {
     if (!this.isLoggedIn) {
-      this.createNotLoggedInNotification();
+      createNotLoggedInNotification();
       return null;
     }
     try {
@@ -2999,7 +3139,7 @@ export class Main extends VuexModule {
     folderId: string;
   }) {
     if (!this.isLoggedIn) {
-      this.createNotLoggedInNotification();
+      createNotLoggedInNotification();
       return null;
     }
     if (!this.dataset) {
@@ -3122,29 +3262,27 @@ export class Main extends VuexModule {
     }
   }
 
+  // Resolves to whether the collection itself was deleted, so a caller can
+  // tell a refusal or a failed delete from a delete before it navigates away
+  // (see deleteWithItsDatasetViews).
   @Action
-  async deleteConfiguration(configuration: IDatasetConfiguration) {
+  async deleteConfiguration(
+    configuration: IDatasetConfiguration,
+  ): Promise<boolean> {
     if (!this.isLoggedIn) {
-      this.createNotLoggedInNotification();
-      return;
+      createNotLoggedInNotification();
+      return false;
     }
-    try {
-      sync.setSaving(true);
-      const promises: Promise<any>[] = [];
-      promises.push(this.api.deleteConfiguration(configuration));
-      const views = await this.api.findDatasetViews({
-        configurationId: configuration.id,
-      });
-      for (const { id } of views) {
-        promises.push(this.api.deleteDatasetView(id));
-      }
-      await Promise.allSettled(promises);
-      await this.context.dispatch("ressourceDeleted", configuration.id);
-      this.deleteConfigurationImpl(configuration);
-      sync.setSaving(false);
-    } catch (error) {
-      sync.setSaving(error as Error);
-    }
+    return deleteWithItsDatasetViews({
+      api: this.api,
+      what: "collection",
+      viewFilter: { configurationId: configuration.id },
+      deleteIt: () => this.api.deleteConfiguration(configuration),
+      onDeleted: async () => {
+        await this.context.dispatch("ressourceDeleted", configuration.id);
+        this.deleteConfigurationImpl(configuration);
+      },
+    });
   }
 
   @Mutation
@@ -3159,28 +3297,20 @@ export class Main extends VuexModule {
     }
   }
 
+  // Resolves to whether the dataset was deleted (see deleteConfiguration).
   @Action
-  async deleteDataset(dataset: IDataset) {
+  async deleteDataset(dataset: IDataset): Promise<boolean> {
     if (!this.isLoggedIn) {
-      this.createNotLoggedInNotification();
-      return;
+      createNotLoggedInNotification();
+      return false;
     }
-    try {
-      sync.setSaving(true);
-      const promises: Promise<any>[] = [];
-      promises.push(this.api.deleteDataset(dataset));
-      const views = await this.api.findDatasetViews({
-        datasetId: dataset.id,
-      });
-      for (const { id } of views) {
-        promises.push(this.api.deleteDatasetView(id));
-      }
-      await Promise.all(promises);
-      this.deleteDatasetImpl(dataset);
-      sync.setSaving(false);
-    } catch (error) {
-      sync.setSaving(error as Error);
-    }
+    return deleteWithItsDatasetViews({
+      api: this.api,
+      what: "dataset",
+      viewFilter: { datasetId: dataset.id },
+      deleteIt: () => this.api.deleteDataset(dataset),
+      onDeleted: async () => this.deleteDatasetImpl(dataset),
+    });
   }
 
   @Action
@@ -3416,16 +3546,28 @@ export class Main extends VuexModule {
   async syncConfiguration(
     payload:
       | keyof IDatasetConfigurationBase
-      | { key: keyof IDatasetConfigurationBase; throwOnError?: boolean },
+      | {
+          // Several keys are written in one request.
+          key:
+            | keyof IDatasetConfigurationBase
+            | (keyof IDatasetConfigurationBase)[];
+          throwOnError?: boolean;
+        },
   ) {
     const key = typeof payload === "string" ? payload : payload.key;
     const throwOnError =
       typeof payload === "string" ? false : payload.throwOnError ?? false;
     if (!this.isLoggedIn) {
-      this.createNotLoggedInNotification();
       if (throwOnError) {
+        createNotLoggedInNotification();
         throw new Error("Authentication is required to save configuration");
       }
+      // Every caller of this has already applied its change to the local
+      // configuration. A guest keeps that change for the session and it is
+      // not saved, so there is nothing to warn about: "you must be logged in
+      // to perform this action" would be false for an action that worked.
+      // Actions that need the server refuse before changing anything and
+      // warn themselves (addLayer, deleteDataset).
       return;
     }
     if (!this.configuration) {
@@ -3443,7 +3585,9 @@ export class Main extends VuexModule {
     // key). Also keeps a mid-PUT dataset close from dereferencing null.
     const configurationId = this.configuration.id;
     try {
-      await this.api.updateConfigurationKey(this.configuration, key);
+      await (Array.isArray(key)
+        ? this.api.updateConfigurationKeys(this.configuration, key)
+        : this.api.updateConfigurationKey(this.configuration, key));
       this.context.dispatch("ressourceChanged", configurationId);
       sync.setSaving(false);
     } catch (error) {
@@ -3478,9 +3622,8 @@ export class Main extends VuexModule {
   @Action
   scheduleAnnotationBrowserSave() {
     // Anonymous viewers can filter and gate; their state just stays
-    // session-only. Without this, syncConfiguration's own isLoggedIn branch
-    // fires createNotLoggedInNotification, so every lasso drag or filter tweak
-    // popped a login notification for a read-only visitor.
+    // session-only, so there is no save to schedule (syncConfiguration would
+    // skip it anyway).
     if (!this.isLoggedIn) {
       return;
     }
@@ -3740,7 +3883,7 @@ export class Main extends VuexModule {
   @Action
   async renameConfiguration(newName: string) {
     if (!this.isLoggedIn) {
-      this.createNotLoggedInNotification();
+      createNotLoggedInNotification();
       return;
     }
     if (!this.configuration) {
@@ -3759,7 +3902,7 @@ export class Main extends VuexModule {
   @Action
   async addLayer() {
     if (!this.isLoggedIn) {
-      this.createNotLoggedInNotification();
+      createNotLoggedInNotification();
       return;
     }
     if (!this.configuration || !this.dataset) {
@@ -4100,6 +4243,211 @@ export class Main extends VuexModule {
       (this.configuration.scales as any)[itemId] = scale;
     }
     await this.syncConfiguration({ key: "scales", throwOnError });
+  }
+
+  // On a failed save the policy goes back to what it was, so the viewer does
+  // not draw with a choice the collection does not hold.
+  @Action({ rawError: true })
+  async savePixelSizePolicy(
+    payload:
+      | TPixelSizePolicy
+      | { policy: TPixelSizePolicy; throwOnError?: boolean },
+  ) {
+    const { policy, throwOnError = false } =
+      typeof payload === "string" ? { policy: payload } : payload;
+    const configuration = this.configuration;
+    if (!configuration) {
+      return;
+    }
+    const previous = configuration.pixelSizePolicy;
+    configuration.pixelSizePolicy = policy;
+    try {
+      await this.syncConfiguration({
+        key: "pixelSizePolicy",
+        throwOnError: true,
+      });
+    } catch (error) {
+      if (configuration.pixelSizePolicy === policy) {
+        configuration.pixelSizePolicy = previous;
+      }
+      if (throwOnError) {
+        throw error;
+      }
+    }
+  }
+
+  /**
+   * Save a pixel size in the collection so that it takes effect here. On a
+   * calibrated file the collection value only applies when the collection
+   * overrides calibration, so saving one that differs from the file's also
+   * sets that policy (it then applies to every image of the collection).
+   * Both are written in one request, so a failure or a collection switch
+   * cannot leave the size saved without the policy that makes it apply. On
+   * failure the policy goes back to what it was.
+   */
+  @Action({ rawError: true })
+  async saveCollectionPixelSize({
+    pixelSize,
+    otherScales = {},
+    throwOnError = false,
+  }: {
+    pixelSize: IScaleInformation<TUnitLength>;
+    otherScales?: Partial<
+      Record<keyof IScales, IScaleInformation<TUnitLength | TUnitTime>>
+    >;
+    throwOnError?: boolean;
+  }) {
+    const configuration = this.configuration;
+    if (!configuration) {
+      return;
+    }
+    const calibration = this.datasetCalibratedPixelSize;
+    const known = knownPixelSize(pixelSize);
+    const needsOverride =
+      !!calibration &&
+      !!known &&
+      !isSamePixelSize(known, calibration) &&
+      configuration.pixelSizePolicy !== "collection";
+    const previousPolicy = configuration.pixelSizePolicy;
+    for (const [itemId, scale] of Object.entries({
+      ...otherScales,
+      pixelSize,
+    })) {
+      (configuration.scales as any)[itemId] = scale;
+    }
+    if (needsOverride) {
+      configuration.pixelSizePolicy = "collection";
+    }
+    try {
+      await this.syncConfiguration({
+        key: needsOverride ? ["scales", "pixelSizePolicy"] : "scales",
+        throwOnError: true,
+      });
+    } catch (error) {
+      if (needsOverride && configuration.pixelSizePolicy === "collection") {
+        configuration.pixelSizePolicy = previousPolicy;
+      }
+      if (throwOnError) {
+        throw error;
+      }
+    }
+  }
+
+  /**
+   * The scales each dataset's jobs measure with, in the given configuration:
+   * its own file calibration, its view's override and the
+   * collection's (see resolveDatasetScales). One configuration holds
+   * datasets of different pixel sizes, so the open dataset's scales are
+   * right for it alone. The open dataset keeps the store's scales; the
+   * others' calibrations come from one request. A dataset the server does
+   * not report (one the user cannot read) gets no calibration: its job is
+   * refused by the server anyway. Throws when a request fails, so no job
+   * runs with a pixel size that was never checked.
+   */
+  @Action({ rawError: true })
+  async resolveScalesForDatasets({
+    configurationId,
+    datasetIds,
+    datasetViews,
+  }: {
+    configurationId: string;
+    datasetIds: string[];
+    // The configuration's views when the caller already has them.
+    datasetViews?: IDatasetView[];
+  }): Promise<Map<string, IScales>> {
+    const result = new Map<string, IScales>();
+    const openDatasetId = this.openScalesView(configurationId)?.datasetId;
+    const others = datasetIds.filter((id) => id !== openDatasetId);
+    if (openDatasetId && datasetIds.includes(openDatasetId)) {
+      result.set(openDatasetId, this.scales);
+    }
+    if (others.length === 0) {
+      return result;
+    }
+    const [configuration, calibrations, views] = await Promise.all([
+      this.configurationForScales(configurationId),
+      this.api.getPixelCalibrations(others),
+      datasetViews ?? this.api.findDatasetViews({ configurationId }),
+    ]);
+    for (const datasetId of others) {
+      // The dataset's view in this configuration, as the collection's
+      // dataset list opens it. Views are shared: creating one reuses any
+      // view of the pair the caller can write, so a pair normally has one.
+      // With several, prefer one the user can write.
+      const pairViews = views.filter(
+        (candidate: IDatasetView) =>
+          candidate.datasetId === datasetId &&
+          candidate.configurationId === configurationId,
+      );
+      const scales = resolveCalibratedScales({
+        configuration,
+        calibration: calibrations[datasetId],
+        view:
+          pairViews.find(
+            (candidate: IDatasetView) => (candidate._accessLevel ?? 0) >= 1,
+          ) ?? pairViews[0],
+      });
+      if (scales) {
+        result.set(datasetId, scales);
+      }
+    }
+    return result;
+  }
+
+  /**
+   * Each view's scales, keyed by view id, for a caller that knows the exact
+   * views (a snapshot records the view it was taken in), so a dataset with
+   * several views in the configuration is measured with the right one. A
+   * view whose dataset's file could not be read is left out. Throws when a
+   * request fails, like resolveScalesForDatasets.
+   */
+  @Action({ rawError: true })
+  async resolveScalesForViews({
+    configurationId,
+    datasetViews,
+  }: {
+    configurationId: string;
+    datasetViews: IDatasetView[];
+  }): Promise<Map<string, IScales>> {
+    const result = new Map<string, IScales>();
+    const openViewId = this.openScalesView(configurationId)?.id;
+    const others = datasetViews.filter((view) => view.id !== openViewId);
+    if (openViewId && others.length < datasetViews.length) {
+      result.set(openViewId, this.scales);
+    }
+    if (others.length === 0) {
+      return result;
+    }
+    const [configuration, calibrations] = await Promise.all([
+      this.configurationForScales(configurationId),
+      this.api.getPixelCalibrations([
+        ...new Set(others.map((view) => view.datasetId)),
+      ]),
+    ]);
+    for (const view of others) {
+      const scales = resolveCalibratedScales({
+        configuration,
+        calibration: calibrations[view.datasetId],
+        view,
+      });
+      if (scales) {
+        result.set(view.id, scales);
+      }
+    }
+    return result;
+  }
+
+  // The configuration whose scales a batch resolves against.
+  @Action({ rawError: true })
+  async configurationForScales(configurationId: string) {
+    const configuration =
+      this.configuration?.id === configurationId
+        ? this.configuration
+        : await girderResources.getConfiguration(configurationId);
+    if (!configuration) {
+      throw new Error("The collection's pixel size could not be read.");
+    }
+    return configuration;
   }
 
   @Action

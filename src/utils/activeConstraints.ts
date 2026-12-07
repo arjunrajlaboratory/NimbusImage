@@ -81,7 +81,9 @@ const isEnabled = (filter: IAnnotationFilter) => filter.enabled;
 // (dropNoOpPropertyFilters). Counting it would announce narrowing that the
 // viewer contradicts — the same reason an unresolved gate is not counted.
 // Range mode always narrows: the client shape always carries numeric bounds.
-const narrowsAnything = (filter: IPropertyAnnotationFilter) =>
+export const propertyFilterNarrowsAnything = (
+  filter: IPropertyAnnotationFilter,
+): boolean =>
   filter.valuesOrRange !== PropertyFilterMode.Values ||
   (filter.values?.length ?? 0) > 0;
 
@@ -109,7 +111,7 @@ export function collectActiveConstraints(
   }
   for (const filter of input.propertyFilters
     .filter(isEnabled)
-    .filter(narrowsAnything)) {
+    .filter(propertyFilterNarrowsAnything)) {
     constraints.push({
       source: "filters",
       kind: "property",

@@ -17,6 +17,8 @@ import {
   idHasHydratableShape,
   materializeStubAnnotation,
   shouldRetainFeature,
+  styleValuesEqual,
+  styleMatches,
 } from "../annotation";
 import {
   IAnnotation,
@@ -100,6 +102,16 @@ describe("selectStableSubset", () => {
     expect(selectStableSubset([largerId, smallerId], 1)).toEqual([smallerId]);
     expect(selectStableSubset([smallerId, largerId], 1)).toEqual([smallerId]);
   });
+
+  it("uses a provided cached hashOf callback and yields identical results", () => {
+    const ids = Array.from({ length: 60 }, (_, i) => `id-${i}`);
+    const cache = new Map(ids.map((id) => [id, hashString(id)]));
+    const hashOf = vi.fn((id: string) => cache.get(id)!);
+    expect(selectStableSubset(ids, 15, hashOf)).toEqual(
+      selectStableSubset(ids, 15),
+    );
+    expect(hashOf).toHaveBeenCalledTimes(ids.length);
+  });
 });
 
 describe("selectLargestBySize", () => {
@@ -173,6 +185,17 @@ describe("selectLargestBySize", () => {
       new Set(reference),
     );
   });
+
+  it("uses a provided cached hashOf callback and yields identical results", () => {
+    const ids = Array.from({ length: 120 }, (_, i) => `id-${i}`);
+    const sizeOf2 = (id: string) => Number(id.slice(3)) % 4;
+    const cache = new Map(ids.map((id) => [id, hashString(id)]));
+    const hashOf = vi.fn((id: string) => cache.get(id)!);
+    expect(new Set(selectLargestBySize(ids, sizeOf2, 20, hashOf))).toEqual(
+      new Set(selectLargestBySize(ids, sizeOf2, 20)),
+    );
+    expect(hashOf).toHaveBeenCalledTimes(ids.length);
+  });
 });
 
 describe("coordinatesFingerprint", () => {
@@ -224,6 +247,43 @@ describe("coordinatesFingerprint", () => {
       coordinatesFingerprint(after),
     );
   });
+
+  it("caches the fingerprint by array identity and recomputes for a new array", () => {
+    let xReads = 0;
+    const v0 = { x: 10, y: 20 };
+    Object.defineProperty(v0, "x", {
+      enumerable: true,
+      get() {
+        xReads++;
+        return 10;
+      },
+    });
+    const coords = [v0, { x: 30, y: 40 }];
+
+    const first = coordinatesFingerprint(coords);
+    expect(xReads).toBe(1);
+
+    // Repeat call with the same array reference must hit the WeakMap cache
+    // without reading vertices again.
+    expect(coordinatesFingerprint(coords)).toBe(first);
+    expect(xReads).toBe(1);
+
+    // geometryKeyForRender on a hydrated annotation sharing that coordinates
+    // array must also hit the cache with zero additional vertex reads.
+    const hydrated = {
+      id: "h1",
+      color: "red",
+      coordinates: coords,
+    } as any;
+    expect(geometryKeyForRender(hydrated)).toBe(first);
+    expect(xReads).toBe(1);
+
+    // Replacing the coordinates array misses the cache and re-reads vertices.
+    const replaced = [v0, { x: 30, y: 41 }];
+    const updated = coordinatesFingerprint(replaced);
+    expect(xReads).toBe(2);
+    expect(updated).not.toBe(first);
+  });
 });
 
 describe("geometryKeyForRender", () => {
@@ -245,6 +305,94 @@ describe("geometryKeyForRender", () => {
     const before = { id: "a", color: "red", centroid: { x: 0, y: 0 } } as any;
     const after = { id: "a", color: "red", centroid: { x: 9, y: 9 } } as any;
     expect(geometryKeyForRender(before)).not.toBe(geometryKeyForRender(after));
+  });
+
+  it("produces the same key for 2D and 3D stubs as coordinatesFingerprint([stub.centroid])", () => {
+    const stub2d = {
+      id: "s2",
+      color: "red",
+      centroid: { x: 12.345, y: 67.89 },
+    } as any;
+    const stub3d = {
+      id: "s3",
+      color: "red",
+      centroid: { x: 12.345, y: 67.89, z: 3 },
+    } as any;
+    expect(geometryKeyForRender(stub2d)).toBe(
+      coordinatesFingerprint([stub2d.centroid]),
+    );
+    expect(geometryKeyForRender(stub3d)).toBe(
+      coordinatesFingerprint([stub3d.centroid]),
+    );
+  });
+});
+
+describe("styleValuesEqual and styleMatches", () => {
+  it("compares primitives and null/undefined", () => {
+    expect(styleValuesEqual(4, 4)).toBe(true);
+    expect(styleValuesEqual(4, 5)).toBe(false);
+    expect(styleValuesEqual("#ff0000", "#ff0000")).toBe(true);
+    expect(styleValuesEqual(true, false)).toBe(false);
+    expect(styleValuesEqual(null, null)).toBe(true);
+    expect(styleValuesEqual(null, { r: 0, g: 0, b: 0 })).toBe(false);
+    expect(styleValuesEqual(undefined, 0)).toBe(false);
+  });
+
+  it("compares RGB and RGBA color objects by value rather than identity", () => {
+    expect(
+      styleValuesEqual({ r: 0.75, g: 0.25, b: 0 }, { r: 0.75, g: 0.25, b: 0 }),
+    ).toBe(true);
+    expect(
+      styleValuesEqual(
+        { r: 0.75, g: 0.25, b: 0, a: 0.5 },
+        { r: 0.75, g: 0.25, b: 0, a: 0.5 },
+      ),
+    ).toBe(true);
+    expect(
+      styleValuesEqual({ r: 0.75, g: 0.25, b: 0 }, { r: 1, g: 0.25, b: 0 }),
+    ).toBe(false);
+    expect(
+      styleValuesEqual(
+        { r: 0.75, g: 0.25, b: 0, a: 0.5 },
+        { r: 0.75, g: 0.25, b: 0, a: 1 },
+      ),
+    ).toBe(false);
+    expect(styleValuesEqual({ r: 1, g: 0, b: 0 }, "#ff0000")).toBe(false);
+  });
+
+  it("compares numeric arrays such as lineDash", () => {
+    expect(styleValuesEqual([4, 2], [4, 2])).toBe(true);
+    expect(styleValuesEqual([4, 2], [4, 3])).toBe(false);
+    expect(styleValuesEqual([4, 2], [4])).toBe(false);
+    expect(styleValuesEqual([4, 2], { r: 4, g: 2, b: 0 })).toBe(false);
+  });
+
+  it("checks whether every key in nextStyle matches currentStyle", () => {
+    const current = {
+      stroke: true,
+      strokeColor: { r: 0.75, g: 0, b: 0 },
+      strokeWidth: 4,
+      fillOpacity: 0.5,
+      closed: true, // extra GeoJS default key not in nextStyle
+    };
+    expect(
+      styleMatches(current, {
+        stroke: true,
+        strokeColor: { r: 0.75, g: 0, b: 0 },
+        strokeWidth: 4,
+        fillOpacity: 0.5,
+      }),
+    ).toBe(true);
+    expect(
+      styleMatches(current, {
+        stroke: true,
+        strokeColor: { r: 0.75, g: 0, b: 0 },
+        strokeWidth: 6,
+        fillOpacity: 0.5,
+      }),
+    ).toBe(false);
+    expect(styleMatches(undefined, { stroke: true })).toBe(false);
+    expect(styleMatches(null, { stroke: true })).toBe(false);
   });
 });
 

@@ -10,8 +10,10 @@
  */
 export interface IDebouncedAbortableTask<T> {
   // Schedule a run with `payload`. Resets the debounce timer; only the latest
-  // payload runs when the timer fires.
-  schedule(payload: T): void;
+  // payload runs when the timer fires. Optional `overrideDelayMs` lets callers
+  // use a shorter coalesce window (e.g. 16 ms after a camera debounce so
+  // multiple mounted viewers collapse into one request).
+  schedule(payload: T, overrideDelayMs?: number): void;
   // Cancel a pending run and abort the most recent in-flight run's signal.
   cancel(): void;
 }
@@ -40,8 +42,17 @@ export function createDebouncedAbortableTask<T>(
   let controller: AbortController | null = null;
   let pending: { payload: T } | null = null;
 
+  const execute = (payload: T) => {
+    // Supersede any still-in-flight run; its result is now stale.
+    if (controller) {
+      controller.abort();
+    }
+    controller = new AbortController();
+    run(payload, controller.signal);
+  };
+
   return {
-    schedule(payload: T) {
+    schedule(payload: T, overrideDelayMs?: number) {
       pending = { payload };
       if (timer !== null) {
         clearTimeout(timer);
@@ -53,13 +64,8 @@ export function createDebouncedAbortableTask<T>(
         if (!current) {
           return;
         }
-        // Supersede any still-in-flight run; its result is now stale.
-        if (controller) {
-          controller.abort();
-        }
-        controller = new AbortController();
-        run(current.payload, controller.signal);
-      }, delayMs);
+        execute(current.payload);
+      }, overrideDelayMs ?? delayMs);
     },
     cancel() {
       if (timer !== null) {

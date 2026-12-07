@@ -2,7 +2,7 @@ import type { IDimensionLabels, TUnitLength } from "@/store/model";
 import { convertLength } from "@/utils/conversion";
 import { medianPositiveSpacing } from "@/utils/stats";
 
-function normalizeLengthUnit(rawUnit: string): TUnitLength | null {
+export function normalizeLengthUnit(rawUnit: string): TUnitLength | null {
   const unit = rawUnit.trim().toLowerCase().replace("μ", "µ");
   if (unit === "nm" || unit === "nanometer" || unit === "nanometers") {
     return "nm";

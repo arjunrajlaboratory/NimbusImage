@@ -4,6 +4,7 @@
  * real annotation store actions.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import type { IScales } from "@/store/model";
 
 const mocks = vi.hoisted(() => ({
   main: {
@@ -15,6 +16,12 @@ const mocks = vi.hoisted(() => ({
     xy: 0,
     z: 0,
     time: 0,
+    // Each batch dataset's own scales (see main.resolveScalesForDatasets).
+    resolveScalesForDatasets: async ({
+      datasetIds,
+    }: {
+      datasetIds: string[];
+    }) => new Map(datasetIds.map((id) => [id, {}])),
     getLayerFromId: () => null,
     layerSliceIndexes: () => null,
     loadLargeImages: vi.fn(),
@@ -282,6 +289,7 @@ describe("worker compute actions report back on every path", () => {
           values: { ...tool.values, workerInterfaceValues: {} },
         },
         datasetId: "ds-1",
+        scales: mocks.main.scales as IScales,
       });
       await answerAfterLogout();
       const submitted = await submit;
@@ -357,7 +365,11 @@ describe("annotation actions keep the real reason of a failure", () => {
       new Error("worker image not found"),
     );
     const error = await rejectionOf(
-      annotationStore.submitAnnotationWorkerJob({ tool, datasetId: "ds-1" }),
+      annotationStore.submitAnnotationWorkerJob({
+        tool,
+        datasetId: "ds-1",
+        scales: mocks.main.scales as IScales,
+      }),
     );
     expect(error.message).toBe("worker image not found");
   });
