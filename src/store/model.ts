@@ -552,6 +552,18 @@ export interface IScaleInformation<TUnit> {
   unit: TUnit;
 }
 
+/**
+ * Whose pixel size wins for a dataset whose file is calibrated:
+ *  - "calibration": the file's own calibration; the collection's pixel size
+ *    only fills in for uncalibrated files. New configurations get this.
+ *  - "collection": the collection's pixel size for every dataset, a
+ *    deliberate correction of files whose calibration is wrong.
+ *  - undefined: a configuration from before the choice existed. Behaves as
+ *    "calibration", but a collection value that disagrees with the file is
+ *    surfaced, since someone may have set it on purpose.
+ */
+export type TPixelSizePolicy = "calibration" | "collection";
+
 export interface IScales {
   pixelSize: IScaleInformation<TUnitLength>;
   zStep: IScaleInformation<TUnitLength>;
@@ -662,6 +674,9 @@ export interface IDatasetConfigurationBase {
   propertyIds: string[];
   pipelines: IPipeline[];
   scales: IScales;
+  // Whether a calibrated file's own pixel size or the collection's wins.
+  // Absent on configurations that predate the choice (see TPixelSizePolicy).
+  pixelSizePolicy?: TPixelSizePolicy;
   // Shared annotation-rendering tuning for this configuration. Optional for
   // compatibility with configurations created before these settings were
   // persisted.
@@ -683,6 +698,9 @@ export interface IDatasetConfiguration extends IDatasetConfigurationBase {
   readonly id: string;
   readonly name: string;
   readonly description: string;
+  // The caller's access level (0 read, 1 write, 2 admin), when the server
+  // reported it.
+  readonly _accessLevel?: number;
 }
 
 export interface IDatasetViewBase {
@@ -3027,6 +3045,9 @@ export function exampleConfigurationBase(): IDatasetConfigurationBase {
       zStep: { value: 1, unit: "µm" },
       tStep: { value: 1, unit: "s" },
     },
+    // Listed (as absent) so it is a configuration key that syncs; a
+    // configuration without it stays a legacy one (see TPixelSizePolicy).
+    pixelSizePolicy: undefined,
     visibilityConfig: resolveVisibilityConfig(),
     overviewConfig: resolveAnnotationOverviewConfig(),
     annotationBrowserConfig: {

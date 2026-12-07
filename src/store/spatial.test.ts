@@ -14,7 +14,8 @@ vi.mock("@/store/index", async () => {
       id: "cfg1",
       scales: { pixelSize: { value: 0, unit: "mm" } },
     } as any,
-    canEditDatasetView: true,
+    canEditConfiguration: true,
+    datasetCalibratedPixelSize: null as any,
     spatialAPI: { fetchInfo: (...a: any[]) => mocks.fetchInfo(...a) },
     // Mirrors the real action: it assigns into configuration.scales before
     // syncing, and the "write once" guard reads that value back.
@@ -47,7 +48,8 @@ describe("spatial store: the configuration scale pulls from the registry", () =>
     mocks.fetchInfo.mockReset().mockResolvedValue(INFO);
     mocks.saveScalesInConfiguration.mockReset();
     mocks.main.dataset = { id: "ds1" };
-    mocks.main.canEditDatasetView = true;
+    mocks.main.canEditConfiguration = true;
+    mocks.main.datasetCalibratedPixelSize = null;
     mocks.main.configuration = {
       id: "cfg1",
       scales: { pixelSize: { value: 0, unit: "mm" } },
@@ -86,8 +88,16 @@ describe("spatial store: the configuration scale pulls from the registry", () =>
     expect(mocks.saveScalesInConfiguration).not.toHaveBeenCalled();
   });
 
+  it("does not adopt over a calibrated file's own pixel size", async () => {
+    // The dataset already measures with it; a different collection value
+    // would only show up as a conflict.
+    mocks.main.datasetCalibratedPixelSize = { value: 0.00065, unit: "mm" };
+    await spatialStore.refreshInfo();
+    expect(mocks.saveScalesInConfiguration).not.toHaveBeenCalled();
+  });
+
   it("does not write for a read-only viewer or a share link", async () => {
-    mocks.main.canEditDatasetView = false;
+    mocks.main.canEditConfiguration = false;
     await spatialStore.refreshInfo();
     expect(mocks.saveScalesInConfiguration).not.toHaveBeenCalled();
   });
@@ -136,7 +146,7 @@ describe("spatial store: overlapping refreshes", () => {
   beforeEach(() => {
     mocks.fetchInfo.mockReset();
     mocks.main.dataset = { id: "ds1" };
-    mocks.main.canEditDatasetView = false;
+    mocks.main.canEditConfiguration = false;
     spatialStore.setInfo({ datasetId: "", info: null });
     spatialStore.setError(null);
   });

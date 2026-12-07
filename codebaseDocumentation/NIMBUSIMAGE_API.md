@@ -23,7 +23,7 @@ A unified Python API package for programmatic access to NimbusImage. Replaces th
 - The `Collection` class represents a collection/configuration
 - `client.list_collections()` and `client.collection(id)` access them at the top level
 - `ds.collections.get()` and `ds.collections.list()` access them via a dataset
-- `ds.collections.layers` is a shortcut to the default collection's layer settings (used by `get_composite`): the configuration of the caller's own view, else of any view they can read. `ds.collections.layer_contrasts` and `ds.collections.scales` give that view's contrast overrides and its scales over the configuration's, as the app uses them
+- `ds.collections.layers` is a shortcut to the default collection's layer settings (used by `get_composite`): the configuration of the caller's own view, else of any view they can read. `ds.collections.layer_contrasts` and `ds.collections.scales` give that view's contrast overrides and its scales over the configuration's (whose pixel size is the collection's, not necessarily this dataset's: use `ds.scales` / `ds.pixel_size`)
 - Datasets and collections have a **many-to-many relationship** — one dataset can have multiple collections, and one collection can be shared across datasets. They are linked by `dataset_view` documents.
 
 ## Package Structure
@@ -138,7 +138,8 @@ ds = client.dataset(dataset_id)
 - `.id`, `.name` — str
 - `.num_channels`, `.num_z`, `.num_time`, `.num_xy` — int
 - `.channels` — list[str]
-- `.pixel_size` — PixelSize | None (the app's scales: view over configuration, then the file's `mm_x`; None when unknown)
+- `.pixel_size` — PixelSize | None (as the app resolves it, see `nimbusimage/scales.py`: the view override, else the file's calibration (mean of `mm_x`/`mm_y`), else the configuration's pixel size, which overrides the file only when the configuration's `pixelSizePolicy` is `"collection"`; None when unknown)
+- `.scales` — the app's scales for this dataset with that pixel size, in stored form (unknown is `{"value": 0, "unit": "mm"}`); what the MCP server passes to workers
 - `.shape` — tuple[int, int] (height, width)
 - `.dtype` — str
 - `.mm_x`, `.mm_y`, `.magnification` — float | None
@@ -667,8 +668,9 @@ Rendering, query, and listing invariants established on PR #1390 across four rev
 **Views, scales, and the default collection**
 - The default collection is the caller's own view's configuration, falling back to any readable view — *"test_prefers_the_callers_own_view"*, *"test_falls_back_to_any_readable_view"*.
 - Scales put the view over the configuration — *"test_scales_put_the_view_over_the_configuration"*.
-- `pixel_size` prefers the configuration over the file — *"test_pixel_size_prefers_configuration_scales"*; the view over the configuration — *"test_pixel_size_view_scales_override_configuration"*; is None when unknown, never an invented 1 µm — *"test_pixel_size_is_none_when_unknown"*; treats 0 / null / unknown units / the 1 m placeholder as unknown — *"test_uncalibrated_configuration_falls_back_to_the_file"*.
-- Only an inaccessible or missing configuration falls back to the file; server errors propagate — *"test_unreadable_configuration_falls_back_to_the_file"*, *"test_server_errors_reading_scales_propagate"*.
+- `pixel_size` uses a calibrated file's own size over a different collection value — *"test_file_calibration_wins_over_a_different_collection_size"* — unless the collection overrides it — *"test_collection_policy_overrides_file_calibration"*; uses the configuration for an uncalibrated file — *"test_pixel_size_prefers_configuration_scales"*; the view over the configuration — *"test_pixel_size_view_scales_override_configuration"*; is None when unknown, never an invented 1 µm — *"test_pixel_size_is_none_when_unknown"*; treats 0 / null / unknown units / the 1 m placeholder as unknown — *"test_uncalibrated_configuration_falls_back_to_the_file"*.
+- Only an inaccessible or missing configuration falls back to the file; server errors propagate — *"test_unreadable_configuration_falls_back_to_the_file"*, *"test_server_errors_reading_scales_propagate"*. The caller's own view override survives that fallback, and `scales` falls back to the view's scales instead of raising — *"test_unreadable_configuration_keeps_the_view_override"*.
+- A view override that is not a size (0, the 1 m placeholder) overrides nothing, and unit spellings such as `"um"` read as the app's `"µm"` — *"test_an_unknown_view_override_does_not_hide_the_calibration"*, *"test_unit_spellings_read_as_the_apps_unit"*.
 - `configure()`/upload invalidation drops the cached view, configuration, and frame map — *"test_invalidation_drops_view_configuration_and_frame_map"*.
 - View URLs look the view up fresh — *"test_view_url_sees_a_view_created_after_caching"*.
 

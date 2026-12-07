@@ -73,12 +73,15 @@ const mockDomWidget = (el?: string) => {
 const mockLayer = () => {
   let isVisible = false;
   let layerOpacity = 1;
-  return {
+  const layer: any = {
     node: vi.fn().mockReturnValue({ css: vi.fn() }),
     createFeature: vi.fn().mockReturnValue({}),
-    createWidget: vi.fn((_widgetName: string, arg?: any) =>
-      mockDomWidget(arg?.el),
-    ),
+    // Scale and dom widgets answer options() and layer() as GeoJS does.
+    createWidget: vi.fn((_widgetName: string, arg?: any) => ({
+      ...mockDomWidget(arg?.el),
+      options: vi.fn((key: string) => arg?.[key]),
+      layer: () => layer,
+    })),
     deleteWidget: vi.fn(),
     moveToTop: vi.fn(),
     zIndex: vi.fn().mockReturnValue(0),
@@ -104,6 +107,7 @@ const mockLayer = () => {
     baseQuad: null,
     displayToLevel: vi.fn((pt: any) => pt),
   };
+  return layer;
 };
 
 // Use reactive() so the computed properties are reactive
@@ -129,6 +133,13 @@ vi.mock("@/store", () => {
       compositionMode: "lighten",
       backgroundColor: "black",
       scales: { pixelSize: { value: 0.5, unit: "µm" } },
+      pixelSizeResolution: {
+        pixelSize: { value: 0.5, unit: "µm" },
+        source: "calibration",
+        calibration: { value: 0.5, unit: "µm" },
+        collection: null,
+        conflict: null,
+      },
       overview: false,
       unroll: false,
       unrollXY: false,
@@ -255,7 +266,8 @@ vi.mock("@/utils/setFrameQuad", () => ({
   cancelFrameQuad: vi.fn(),
 }));
 
-vi.mock("@/utils/conversion", () => ({
+vi.mock("@/utils/conversion", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/utils/conversion")>()),
   convertLength: vi.fn().mockReturnValue(0.0005),
 }));
 
@@ -1535,6 +1547,135 @@ describe("ImageViewer", () => {
 
     it("does not create pixel scale widget when showPixelScalebar is false", () => {
       expect((wrapper.vm as any).scalePixelWidget).toBeNull();
+    });
+  });
+
+  describe("pixel size warning beside the scale bar", () => {
+    const conflict = {
+      pixelSize: { value: 0.00065, unit: "mm" },
+      source: "calibration",
+      calibration: { value: 0.00065, unit: "mm" },
+      collection: { value: 0.325, unit: "µm" },
+      conflict: "collectionIgnored",
+    };
+
+    function mountWithScalebar() {
+      mockedStore.layerStackImages = [createLayerStackImage()];
+      mockedStore.showScalebar = true;
+      wrapper = mountComponent();
+      return (mockedStore.maps[0] as any).uiLayer;
+    }
+
+    function widgetsOf(uiLayer: any, name: string) {
+      const deleted = new Set(
+        uiLayer.deleteWidget.mock.calls.map((call: any[]) => call[0]),
+      );
+      return uiLayer.createWidget.mock.calls
+        .map((call: any[], i: number) => ({
+          name: call[0],
+          arg: call[1],
+          widget: uiLayer.createWidget.mock.results[i].value,
+        }))
+        .filter((entry: any) => entry.name === name)
+        .filter((entry: any) => !deleted.has(entry.widget));
+    }
+
+    afterEach(() => {
+      mockedStore.pixelSizeResolution = {
+        ...conflict,
+        collection: null,
+        conflict: null,
+      } as any;
+    });
+
+    it("shows a warning icon and moves the scale bar left when the pixel size conflicts", async () => {
+      const uiLayer = mountWithScalebar();
+      expect(widgetsOf(uiLayer, "dom")).toHaveLength(0);
+      expect(widgetsOf(uiLayer, "scale")[0].arg.position.right).toBe(10);
+
+      mockedStore.pixelSizeResolution = conflict as any;
+      await nextTick();
+
+      // Assert on the newest widgets: the store mock is shared, so another
+      // instance an earlier test left behind may also react.
+      const warnings = widgetsOf(uiLayer, "dom");
+      const warning = warnings[warnings.length - 1];
+      expect(warning.widget.canvas().classList).toContain("scale-bar-warning");
+      expect((wrapper.vm as any).scaleWarningElement).toBe(
+        warning.widget.canvas(),
+      );
+      const scaleBars = widgetsOf(uiLayer, "scale");
+      expect(scaleBars.map((entry: any) => entry.arg.position.right)).toEqual(
+        scaleBars.map(() => 38),
+      );
+      expect((wrapper.vm as any).pixelSizeWarning).toContain(
+        "file is calibrated at",
+      );
+
+      warning.widget.canvas().click();
+      expect((wrapper.vm as any).scaleDialog).toBe(true);
+    });
+
+    it("removes the warning icon once the conflict is resolved", async () => {
+      mockedStore.pixelSizeResolution = conflict as any;
+      const uiLayer = mountWithScalebar();
+      expect(widgetsOf(uiLayer, "dom")).toHaveLength(1);
+
+      mockedStore.pixelSizeResolution = { ...conflict, conflict: null } as any;
+      await nextTick();
+
+      expect(widgetsOf(uiLayer, "dom")).toHaveLength(0);
+      expect(widgetsOf(uiLayer, "scale")[0].arg.position.right).toBe(10);
+    });
+
+    it("moves the warning icon to a reset map without deleting it from the exited layer", async () => {
+      mockedStore.pixelSizeResolution = conflict as any;
+      const oldLayer = mountWithScalebar();
+      const oldWarning = widgetsOf(oldLayer, "dom").pop()!.widget;
+      oldLayer.deleteWidget.mockClear();
+
+      // A dataset switch exits map 0 (GeoJS deletes its widgets, and a
+      // second deleteWidget throws on the null canvas) and builds a new one.
+      const newLayer = mockLayer();
+      (mockedStore.maps[0] as any).uiLayer = newLayer;
+      // A new scales object redraws the scale bar (convertLength is mocked
+      // to a constant, so a different size would not change the warning).
+      mockedStore.scales = { pixelSize: { value: 0.5, unit: "µm" } } as any;
+      await nextTick();
+
+      expect(oldLayer.deleteWidget).not.toHaveBeenCalledWith(oldWarning);
+      // (Another instance an earlier test left behind may also react.)
+      const warnings = widgetsOf(newLayer, "dom");
+      expect(warnings.length).toBeGreaterThan(0);
+      expect((wrapper.vm as any).scaleWarningElement).toBe(
+        warnings[warnings.length - 1].widget.canvas(),
+      );
+    });
+
+    it("shows no warning for a pixel size someone chose on purpose", async () => {
+      const uiLayer = mountWithScalebar();
+      for (const deliberate of [
+        { source: "collection", conflict: "collectionOverridesCalibration" },
+        { source: "view", conflict: "viewOverridesCalibration" },
+      ]) {
+        mockedStore.pixelSizeResolution = {
+          ...conflict,
+          ...deliberate,
+        } as any;
+        await nextTick();
+        expect((wrapper.vm as any).pixelSizeWarning).toBeNull();
+        expect(widgetsOf(uiLayer, "dom")).toHaveLength(0);
+      }
+    });
+
+    it("shows no warning while the scale bar is hidden", async () => {
+      mockedStore.pixelSizeResolution = conflict as any;
+      mockedStore.layerStackImages = [createLayerStackImage()];
+      wrapper = mountComponent();
+      await nextTick();
+      expect(
+        widgetsOf((mockedStore.maps[0] as any).uiLayer, "dom"),
+      ).toHaveLength(0);
     });
   });
 

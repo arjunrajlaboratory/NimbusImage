@@ -432,7 +432,7 @@ async def ni_worker_run(
             )
         # A location outside the dataset would start a job that fails.
         check_location(ds, xy, z, time)
-        return names, ds.collections.scales
+        return names, ds.scales
 
     channels, scales = await in_thread(read_dataset)
     values = worker_values.resolve(

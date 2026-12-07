@@ -177,4 +177,42 @@ describe("configuration visibility metadata", () => {
     expect(client.put).toHaveBeenCalledTimes(2);
     expect(settled).toEqual(["earlier", "latest"]);
   });
+
+  it("writes several keys in one request, queued behind each key's earlier save", async () => {
+    let finishFirstSave!: (value: { data: object }) => void;
+    const firstSave = new Promise<{ data: object }>((resolve) => {
+      finishFirstSave = resolve;
+    });
+    const client = {
+      put: vi
+        .fn()
+        .mockReturnValueOnce(firstSave)
+        .mockResolvedValueOnce({ data: {} }),
+    } as any;
+    const api = new GirderAPI(client);
+    const configuration = makeConfiguration();
+    const earlierSave = api.updateConfigurationKey(
+      configuration,
+      "visibilityConfig",
+    );
+    const bothSave = api.updateConfigurationKeys(configuration, [
+      "scales",
+      "visibilityConfig",
+    ]);
+    await vi.waitFor(() => expect(client.put).toHaveBeenCalledTimes(1));
+    // Not sent until the earlier save of one of its keys settles.
+    await Promise.resolve();
+    expect(client.put).toHaveBeenCalledTimes(1);
+    finishFirstSave({ data: {} });
+    await earlierSave;
+    await bothSave;
+    expect(client.put).toHaveBeenCalledTimes(2);
+    expect(
+      Object.keys(
+        JSON.parse(
+          (client.put.mock.calls[1][1] as FormData).get("metadata") as string,
+        ),
+      ).sort(),
+    ).toEqual(["scales", "visibilityConfig"]);
+  });
 });

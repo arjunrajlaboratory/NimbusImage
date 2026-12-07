@@ -185,9 +185,13 @@ class CollectionAccessor:
                 return {}
         return self._gc.get(f"upenn_collection/{collection_id}")
 
+    def _ensure_view(self):
+        if self._view is None:
+            self._view = self.default_view() or {}
+
     def _ensure_cached(self):
         if self._cache is None:
-            self._view = self.default_view() or {}
+            self._ensure_view()
             collection_id = self._view.get("configurationId")
             self._cache = self.get_raw(collection_id) if collection_id else {}
 
@@ -198,8 +202,10 @@ class CollectionAccessor:
 
     @property
     def view(self) -> dict:
-        """The default view (see default_view), or {} when there is none."""
-        self._ensure_cached()
+        """The default view (see default_view), or {} when there is none.
+        Read without its collection, so it is there even when the
+        collection is not readable."""
+        self._ensure_view()
         return self._view
 
     @property
@@ -220,13 +226,29 @@ class CollectionAccessor:
 
     @property
     def scales(self) -> dict:
-        """Pixel size, z step, and time step as the app uses them: the
-        view's scales over the default collection's."""
+        """The view's scales over the default collection's. The pixel
+        size here is the collection's, which is not the one a calibrated
+        dataset uses: read ``Dataset.scales`` or ``Dataset.pixel_size``."""
         self._ensure_cached()
         return {
             **self._cache.get("meta", {}).get("scales", {}),
             **(self._view.get("scales") or {}),
         }
+
+    @property
+    def configuration_scales(self) -> dict:
+        """The default collection's own scales, without the view's
+        overrides."""
+        self._ensure_cached()
+        return self._cache.get("meta", {}).get("scales", {})
+
+    @property
+    def pixel_size_policy(self) -> str | None:
+        """Whether a calibrated file's own pixel size (``"calibration"``)
+        or the collection's (``"collection"``) wins; None on collections
+        that predate the choice, which behave as ``"calibration"``."""
+        self._ensure_cached()
+        return self._cache.get("meta", {}).get("pixelSizePolicy")
 
     @property
     def property_ids(self) -> list[str]:

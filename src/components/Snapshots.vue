@@ -355,7 +355,7 @@
                     >
                       <v-radio
                         value="dataset"
-                        :label="`Pixel size from dataset: ${formattedConfigurationPixelSize}`"
+                        :label="`Pixel size from dataset: ${formattedDatasetPixelSize}`"
                       />
                       <v-radio
                         value="manual"
@@ -661,6 +661,7 @@ import {
 } from "@/utils/snapshotDimensions";
 import {
   IDatasetLocation,
+  IDatasetView,
   IDisplayLayer,
   IGeoJSAnnotation,
   IGeoJSAnnotationLayer,
@@ -671,6 +672,7 @@ import {
   NotificationType,
   ProgressType,
   TUnitLength,
+  IScaleInformation,
 } from "@/store/model";
 import { DeflateOptions, Zip, ZipDeflate } from "fflate";
 import girderResources from "@/store/girderResources";
@@ -1031,16 +1033,24 @@ const manualPixelSizeUnit = computed({
   },
 });
 
-const configurationPixelSize = computed((): IScalebarSettings => {
-  const scale = store.configuration?.scales.pixelSize;
+// The pixel size the viewer uses for this dataset (its own calibration,
+// the collection's or a personal override), not the collection's raw value:
+// a collection can hold datasets with different pixel sizes.
+function scalebarPixelSize(
+  scale: IScaleInformation<TUnitLength> | undefined,
+): IScalebarSettings {
   if (!isKnownPixelSize(scale)) {
     return { length: 1.0, unit: TScalebarUnit.PX };
   }
   return { length: scale.value, unit: scale.unit as TScalebarUnit };
-});
+}
 
-const formattedConfigurationPixelSize = computed((): string => {
-  return prettyScalebarSettings(configurationPixelSize.value);
+const datasetPixelSize = computed(
+  (): IScalebarSettings => scalebarPixelSize(store.scales.pixelSize),
+);
+
+const formattedDatasetPixelSize = computed((): string => {
+  return prettyScalebarSettings(datasetPixelSize.value);
 });
 
 const formattedScalebarSettings = computed((): string => {
@@ -1051,7 +1061,7 @@ const pixelSize = computed((): IScalebarSettings => {
   if (pixelSizeMode.value === "manual" && manualPixelSize.value) {
     return manualPixelSize.value;
   }
-  return configurationPixelSize.value;
+  return datasetPixelSize.value;
 });
 
 // The current view's bounding box assembled from the bbox refs. Used wherever a
@@ -1319,7 +1329,16 @@ function computeScalebarForBbox(
   manualSettings: IScalebarSettings | null,
 ): { settings: IScalebarSettings; lengthInPixels: number } {
   let settings: IScalebarSettings;
-  if (mode === ScalebarMode.MANUAL && manualSettings) {
+  // A manual length in µm cannot be drawn on an image of unknown pixel size
+  // (a multi-snapshot download can mix calibrated and uncalibrated
+  // datasets): that image gets the automatic bar in px instead of a px bar
+  // labeled µm.
+  const manualApplies =
+    mode === ScalebarMode.MANUAL &&
+    manualSettings &&
+    (manualSettings.unit === TScalebarUnit.PX ||
+      pixelSize.unit !== TScalebarUnit.PX);
+  if (manualApplies) {
     settings = manualSettings;
   } else {
     const ideal = idealScalebarForBbox(bboxWidthInDatasetPixels, pixelSize);
@@ -1356,20 +1375,37 @@ function computeScalebarForBbox(
 // Build the spec needed to draw a scalebar for a specific bounding box, using
 // the currently selected pixel size and scalebar mode (those are global UI
 // choices that apply to the whole download operation).
-function buildScalebarSpec(bbox: IGeoJSBounds): IScalebarSpec {
+// The scale bar settings a download uses, read once when it starts so that
+// edits during a long download do not change its later images.
+function scalebarSpecInputs() {
+  return {
+    mode: scalebarMode.value,
+    manualSettings: manualScalebarSettings.value
+      ? { ...manualScalebarSettings.value }
+      : null,
+    color: snapshotScalebarColor.value,
+    showText: addScalebarText.value,
+  };
+}
+
+function buildScalebarSpec(
+  bbox: IGeoJSBounds,
+  datasetPixel: IScalebarSettings = pixelSize.value,
+  inputs = scalebarSpecInputs(),
+): IScalebarSpec {
   const datasetPixelWidth = bbox.right - bbox.left;
   const { settings, lengthInPixels } = computeScalebarForBbox(
     datasetPixelWidth,
-    pixelSize.value,
-    scalebarMode.value,
-    manualScalebarSettings.value,
+    datasetPixel,
+    inputs.mode,
+    inputs.manualSettings,
   );
   return {
     lengthInDatasetPixels: lengthInPixels,
     datasetPixelWidth,
     label: `${settings.length}${settings.unit}`,
-    color: snapshotScalebarColor.value,
-    showText: addScalebarText.value,
+    color: inputs.color,
+    showText: inputs.showText,
   };
 }
 
@@ -1384,7 +1420,7 @@ function prettyScalebarSettings(settings: IScalebarSettings): string {
 
 function handlePixelSizeModeChange() {
   if (pixelSizeMode.value === "manual") {
-    manualPixelSize.value = configurationPixelSize.value;
+    manualPixelSize.value = datasetPixelSize.value;
   }
 }
 
@@ -1977,7 +2013,10 @@ async function downloadImagesForSelectedSnapshots() {
 async function downloadImagesForSetOfSnapshots(snapshots: ISnapshot[]) {
   if (downloading.value || snapshots.length === 0) return;
   const configurationName = store.configuration?.name;
-  if (configurationName === undefined) return;
+  const configurationId = store.configuration?.id;
+  if (configurationName === undefined || configurationId === undefined) {
+    return;
+  }
   const options = imageDownloadOptions();
   const exports = snapshots.map((snapshot) => ({
     ...snapshot,
@@ -1985,10 +2024,17 @@ async function downloadImagesForSetOfSnapshots(snapshots: ISnapshot[]) {
       cloneDeep(copyLayerWithoutPrivateAttributes(layer)),
     ),
     screenshot: { bbox: { ...snapshot.screenshot.bbox } },
-    scalebarSpec: imageDownloadScalebar.value
-      ? buildScalebarSpec(snapshot.screenshot.bbox)
-      : null,
   }));
+  // Snapshots can be of different datasets of the collection, each drawn at
+  // its own pixel size (unless the user typed one in), so each scale bar is
+  // sized once every snapshot's dataset is known.
+  const scalebarInputs = imageDownloadScalebar.value
+    ? scalebarSpecInputs()
+    : null;
+  const manualPixel =
+    pixelSizeMode.value === "manual" && manualPixelSize.value
+      ? { ...manualPixelSize.value }
+      : null;
   downloading.value = true;
   downloadError.value = "";
 
@@ -1998,7 +2044,11 @@ async function downloadImagesForSetOfSnapshots(snapshots: ISnapshot[]) {
       type: ProgressType.SNAPSHOT_BATCH_DOWNLOAD,
       title: "Downloading snapshot images",
     });
-    const allUrls: IDownloadUrlItem[] = [];
+    const snapshotUrls: {
+      urls: URL[];
+      datasetView: IDatasetView;
+      bbox: IGeoJSBounds;
+    }[] = [];
     const totalSnapshots = exports.length;
 
     for (let i = 0; i < totalSnapshots; i++) {
@@ -2023,13 +2073,42 @@ async function downloadImagesForSetOfSnapshots(snapshots: ISnapshot[]) {
         configurationName,
         options,
       );
-      allUrls.push(
-        ...currentUrls.map((url) => ({
-          url,
-          scalebarSpec: snapshot.scalebarSpec,
-        })),
-      );
+      snapshotUrls.push({
+        urls: currentUrls,
+        datasetView,
+        bbox: snapshot.screenshot.bbox,
+      });
     }
+
+    // Each snapshot's bar is sized with the view it was taken in: a dataset
+    // can have several views in one collection.
+    const scalesByView =
+      scalebarInputs && !manualPixel
+        ? await store.resolveScalesForViews({
+            configurationId,
+            datasetViews: [
+              ...new Map(
+                snapshotUrls.map(({ datasetView }) => [
+                  datasetView.id,
+                  datasetView,
+                ]),
+              ).values(),
+            ],
+          })
+        : null;
+    const allUrls: IDownloadUrlItem[] = snapshotUrls.flatMap(
+      ({ urls, datasetView, bbox }) => {
+        const scalebarSpec = scalebarInputs
+          ? buildScalebarSpec(
+              bbox,
+              manualPixel ??
+                scalebarPixelSize(scalesByView?.get(datasetView.id)?.pixelSize),
+              scalebarInputs,
+            )
+          : null;
+        return urls.map((url) => ({ url, scalebarSpec }));
+      },
+    );
 
     progress.update({
       id: progressId,
@@ -3229,8 +3308,8 @@ defineExpose({
   manualScalebarSettingsUnit,
   manualPixelSizeLength,
   manualPixelSizeUnit,
-  configurationPixelSize,
-  formattedConfigurationPixelSize,
+  datasetPixelSize,
+  formattedDatasetPixelSize,
   formattedScalebarSettings,
   pixelSize,
   scalebarSettings,
