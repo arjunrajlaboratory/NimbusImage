@@ -51,6 +51,7 @@ import {
   toRaw,
 } from "vue";
 import store from "@/store";
+import sync from "@/store/sync";
 import annotationStore from "@/store/annotation";
 import connectionListStore from "@/store/connectionList";
 import timelapseStore from "@/store/timelapse";
@@ -3510,9 +3511,12 @@ function abortStalePendingSnaps() {
   });
 }
 
-watch([() => props.maps, dataset, xy, z, time], () => {
-  abortStalePendingSnaps();
-});
+watch(
+  [() => props.maps, dataset, xy, z, time, () => sync.datasetLoading],
+  () => {
+    abortStalePendingSnaps();
+  },
+);
 
 async function addAnnotationFromSnapping(annotation: IGeoJSAnnotation) {
   if (!annotation || props.maps.length !== 1) {
@@ -3650,6 +3654,7 @@ async function addAnnotationFromSnapping(annotation: IGeoJSAnnotation) {
   const isSnapContextCurrent = () =>
     !layerTornDown &&
     !isUnmounted &&
+    !sync.datasetLoading &&
     dataset.value?.id === snapContext.datasetId &&
     xy.value === snapContext.xy &&
     z.value === snapContext.z &&
@@ -3660,6 +3665,65 @@ async function addAnnotationFromSnapping(annotation: IGeoJSAnnotation) {
     toRaw(props.maps[0]) === toRaw(mapentry) &&
     toRaw(mapentry.imageLayers[layerIndex * 2]) === toRaw(layerImage) &&
     fullUrlsUnchanged();
+
+  if (!isSnapContextCurrent()) {
+    return;
+  }
+
+  const viewportEvents = [
+    geojs.event.pan,
+    geojs.event.zoom,
+    geojs.event.rotate,
+    geojs.event.resize,
+  ].filter(Boolean) as string[];
+
+  const awaitCancellable = (
+    start: (onReady: () => void) => (() => void) | void,
+  ) =>
+    new Promise<boolean>((resolve) => {
+      let settled = false;
+      let unregisterTeardown: (() => void) | null = null;
+      let cleanupStart: (() => void) | null = null;
+      const canListenViewport =
+        typeof mapentry.map.geoOn === "function" &&
+        typeof mapentry.map.geoOff === "function" &&
+        viewportEvents.length > 0;
+      const onViewportChange = () => {
+        if (!cameraUnchanged()) {
+          settle(false);
+        }
+      };
+      const waiter: IPendingSnapWaiter = {
+        isCurrent: isSnapContextCurrent,
+        abort: () => settle(false),
+      };
+      const settle = (value: boolean) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        pendingSnapWaiters.delete(waiter);
+        unregisterTeardown?.();
+        if (canListenViewport) {
+          viewportEvents.forEach((evt) =>
+            mapentry.map.geoOff(evt, onViewportChange),
+          );
+        }
+        cleanupStart?.();
+        resolve(value);
+      };
+      pendingSnapWaiters.add(waiter);
+      unregisterTeardown = registerFullLayerTeardown(layerImage, () => {
+        layerTornDown = true;
+        settle(false);
+      });
+      if (canListenViewport) {
+        viewportEvents.forEach((evt) =>
+          mapentry.map.geoOn(evt, onViewportChange),
+        );
+      }
+      cleanupStart = start(() => settle(true)) ?? null;
+    });
 
   // `fullLayer` is kept `visible(false)` when idle to avoid duplicate tile
   // fetches on pan/zoom; GeoJS `map.screenshot` skips layers with
@@ -3678,28 +3742,8 @@ async function addAnnotationFromSnapping(annotation: IGeoJSAnnotation) {
         layerImage.visible(true);
       }
       if (typeof layerImage.onIdle === "function") {
-        const ready = await new Promise<boolean>((resolve) => {
-          let settled = false;
-          let unregisterTeardown: (() => void) | null = null;
-          const waiter: IPendingSnapWaiter = {
-            isCurrent: isSnapContextCurrent,
-            abort: () => settle(false),
-          };
-          const settle = (value: boolean) => {
-            if (settled) {
-              return;
-            }
-            settled = true;
-            pendingSnapWaiters.delete(waiter);
-            unregisterTeardown?.();
-            resolve(value);
-          };
-          pendingSnapWaiters.add(waiter);
-          unregisterTeardown = registerFullLayerTeardown(layerImage, () => {
-            layerTornDown = true;
-            settle(false);
-          });
-          layerImage.onIdle(() => settle(true));
+        const ready = await awaitCancellable((onReady) => {
+          layerImage.onIdle(onReady);
         });
         if (!ready || !isSnapContextCurrent()) {
           return;
@@ -3709,32 +3753,9 @@ async function addAnnotationFromSnapping(annotation: IGeoJSAnnotation) {
       // Canvas-rendered GeoJS layers schedule painting on the next animation
       // frame via map.scheduleAnimationFrame(), so wait one frame before
       // reading pixels via map.screenshot().
-      const painted = await new Promise<boolean>((resolve) => {
-        let settled = false;
-        let rafId: number | null = null;
-        let unregisterTeardown: (() => void) | null = null;
-        const waiter: IPendingSnapWaiter = {
-          isCurrent: isSnapContextCurrent,
-          abort: () => settle(false),
-        };
-        const settle = (value: boolean) => {
-          if (settled) {
-            return;
-          }
-          settled = true;
-          pendingSnapWaiters.delete(waiter);
-          unregisterTeardown?.();
-          if (rafId !== null) {
-            window.cancelAnimationFrame?.(rafId);
-          }
-          resolve(value);
-        };
-        pendingSnapWaiters.add(waiter);
-        unregisterTeardown = registerFullLayerTeardown(layerImage, () => {
-          layerTornDown = true;
-          settle(false);
-        });
-        rafId = window.requestAnimationFrame(() => settle(true));
+      const painted = await awaitCancellable((onReady) => {
+        const rafId = window.requestAnimationFrame(onReady);
+        return () => window.cancelAnimationFrame?.(rafId);
       });
       if (!painted || !isSnapContextCurrent()) {
         return;

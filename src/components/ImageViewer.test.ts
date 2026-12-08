@@ -3520,6 +3520,32 @@ describe("ImageViewer", () => {
         vi.mocked(geojs.map).mockImplementation(() => mockMap());
       }
     });
+
+    it("keeps visible channels unready while their histogram is loading, while hidden channels resolve ready", async () => {
+      mockedStore.maps = [];
+      mockedStore.layerStackImages = [
+        createLayerStackImage({
+          layer: { id: "visible-pending-hist", visible: true },
+          urls: [undefined],
+          fullUrls: [undefined],
+          hist: null,
+          baseQuadOptions: undefined,
+        }),
+        createLayerStackImage({
+          layer: { id: "hidden-pending-hist", visible: false },
+          urls: [undefined],
+          fullUrls: [undefined],
+          hist: null,
+          baseQuadOptions: undefined,
+        }),
+      ];
+      wrapper = mountComponent();
+      await nextTick();
+
+      expect((wrapper.vm as any).readyLayers).toEqual([false, true]);
+      expect((wrapper.vm as any).layersReady).toBe(false);
+      expect(wrapper.emitted("layers-ready")).toBeUndefined();
+    });
   });
 
   // ---- 14. draw() ----

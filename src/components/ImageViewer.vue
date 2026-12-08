@@ -2541,10 +2541,20 @@ function draw() {
       ++layerIdx
     ) {
       const capturedIdx = readyLayersIdx++;
+      const lsi = currentMapLayerList[mllidx][layerIdx];
       const fullLayer = mapentry.imageLayers[2 * layerIdx];
       const adjLayer = mapentry.imageLayers[2 * layerIdx + 1];
       localReadyLayers[capturedIdx] = false;
-      layerPairs.push({ fullLayer, adjLayer, capturedIdx });
+      // A visible channel whose histogram is still loading has both tile layers
+      // temporarily disabled in `_setTileUrls`; keep it unready so
+      // `layers-ready` does not fire on a blank viewport before real URLs load.
+      const isPendingHistogram =
+        lsi.layer.visible &&
+        lsi.images.length > 0 &&
+        (!lsi.fullUrls[0] || !lsi.urls[0] || !lsi.baseQuadOptions);
+      if (!isPendingHistogram) {
+        layerPairs.push({ fullLayer, adjLayer, capturedIdx });
+      }
     }
   }
   // Assign BEFORE registering callbacks so synchronous onIdle splices the

@@ -310,7 +310,10 @@ vi.mock("geojs", () => ({
       mousedown: "geojs.mousedown",
       mousemove: "geojs.mousemove",
       mouseup: "geojs.mouseup",
+      pan: "geojs.pan",
       zoom: "geojs.zoom",
+      rotate: "geojs.rotate",
+      resize: "geojs.resize",
       annotation: {
         mode: "geojs.annotation.mode",
         add: "geojs.annotation.add",
@@ -9344,6 +9347,124 @@ describe("AnnotationViewer", () => {
           ).not.toHaveBeenCalled();
           expect(hasFullLayerHold(fullLayer)).toBe(false);
           expect(fullLayer.visible).not.toHaveBeenCalledWith(false);
+        } finally {
+          rafSpy.mockRestore();
+        }
+      });
+
+      it("cancels a pending snap immediately when datasetLoading starts without waiting for onIdle", async () => {
+        const { hasFullLayerHold } = await import("@/utils/fullLayerHold");
+        const { default: syncStore } = await import("@/store/sync");
+        mockedStore.selectedTool = {
+          configuration: snapTool,
+          state: {},
+        } as any;
+
+        const rafSpy = vi
+          .spyOn(window, "requestAnimationFrame")
+          .mockImplementation((cb: FrameRequestCallback) => {
+            cb(0);
+            return 1;
+          });
+
+        const { fullLayer } = makeSnapFullLayer();
+        const mapentry = {
+          imageLayers: [fullLayer, {}],
+          map: {
+            screenshot: vi.fn(),
+          },
+        };
+        try {
+          wrapper = mountComponent({ maps: [mapentry] });
+          (mockedStore.getLayerIndexFromId as any).mockReturnValue(0);
+
+          const done = (wrapper.vm as any).addAnnotationFromSnapping(
+            mockGeoJSAnnotation("point"),
+          );
+          expect(hasFullLayerHold(fullLayer)).toBe(true);
+
+          // Dataset transition starts before store.dataset swaps and without
+          // onIdle ever firing: snap must immediately cancel and release hold.
+          syncStore.setDatasetLoading(true);
+          await done;
+
+          expect(mapentry.map.screenshot).not.toHaveBeenCalled();
+          expect(
+            mockedAnnotationStore.addAnnotationFromTool,
+          ).not.toHaveBeenCalled();
+          expect(hasFullLayerHold(fullLayer)).toBe(false);
+          expect(fullLayer.visible()).toBe(false);
+        } finally {
+          syncStore.setDatasetLoading(false);
+          rafSpy.mockRestore();
+        }
+      });
+
+      it("wakes and cancels a pending snap immediately on GeoJS pan/zoom/resize without waiting for onIdle", async () => {
+        const { hasFullLayerHold } = await import("@/utils/fullLayerHold");
+        mockedStore.selectedTool = {
+          configuration: snapTool,
+          state: {},
+        } as any;
+
+        const rafSpy = vi
+          .spyOn(window, "requestAnimationFrame")
+          .mockImplementation((cb: FrameRequestCallback) => {
+            cb(0);
+            return 1;
+          });
+
+        const handlers = new Map<string, Set<Function>>();
+        let currentZoom = 4;
+        const currentCenter = { x: 100, y: 200 };
+        const currentSize = { width: 800, height: 600 };
+        const { fullLayer } = makeSnapFullLayer();
+        const mapentry = {
+          imageLayers: [fullLayer, {}],
+          map: {
+            zoom: vi.fn(() => currentZoom),
+            center: vi.fn(() => currentCenter),
+            rotation: vi.fn(() => 0),
+            size: vi.fn(() => currentSize),
+            geoOn: vi.fn((evt: string, handler: Function) => {
+              if (!handlers.has(evt)) {
+                handlers.set(evt, new Set());
+              }
+              handlers.get(evt)!.add(handler);
+            }),
+            geoOff: vi.fn((evt: string, handler: Function) => {
+              handlers.get(evt)?.delete(handler);
+            }),
+            screenshot: vi.fn(),
+          },
+        };
+        try {
+          wrapper = mountComponent({ maps: [mapentry] });
+          (mockedStore.getLayerIndexFromId as any).mockReturnValue(0);
+
+          const done = (wrapper.vm as any).addAnnotationFromSnapping(
+            mockGeoJSAnnotation("point"),
+          );
+          expect(hasFullLayerHold(fullLayer)).toBe(true);
+          expect(handlers.get("geojs.pan")?.size).toBe(1);
+          expect(handlers.get("geojs.zoom")?.size).toBe(1);
+          expect(handlers.get("geojs.resize")?.size).toBe(1);
+
+          // User zooms mid-wait: GeoJS pan/zoom listener cancels immediately
+          // without onIdle ever firing, releases hold, and detaches listeners.
+          currentZoom = 5;
+          handlers.get("geojs.zoom")!.forEach((cb) => cb());
+          await done;
+
+          expect(mapentry.map.screenshot).not.toHaveBeenCalled();
+          expect(
+            mockedAnnotationStore.addAnnotationFromTool,
+          ).not.toHaveBeenCalled();
+          expect(hasFullLayerHold(fullLayer)).toBe(false);
+          expect(fullLayer.visible()).toBe(false);
+          expect(handlers.get("geojs.pan")?.size).toBe(0);
+          expect(handlers.get("geojs.zoom")?.size).toBe(0);
+          expect(handlers.get("geojs.resize")?.size).toBe(0);
         } finally {
           rafSpy.mockRestore();
         }
