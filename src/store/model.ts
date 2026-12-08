@@ -1282,6 +1282,8 @@ export interface IGeoJSOsmLayer extends IGeoJSLayer {
   ) => IGeoJSTile & { catch: (callback: (reason?: unknown) => void) => void };
   // The tile cache; `get(hash, true)` reads without touching its LRU order.
   cache?: { get: (hash: string, noMove?: boolean) => unknown };
+  // Currently drawn tiles keyed by tile hash (GeoJS tileLayer#activeTiles).
+  readonly activeTiles?: Record<string, IGeoJSTile>;
   _options?: {
     minLevel?: number;
     maxLevel?: number;

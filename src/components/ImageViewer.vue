@@ -314,6 +314,7 @@ import setFrameQuad, {
   cancelFrameQuad,
   ISetQuadStatus,
 } from "@/utils/setFrameQuad";
+import { hasFullLayerHold } from "@/utils/fullLayerHold";
 
 import AnnotationViewer from "@/components/AnnotationViewer.vue";
 import ConnectionActionPanel from "@/components/ConnectionActionPanel.vue";
@@ -2177,7 +2178,17 @@ function _setTileUrls(
     adjLayer: IGeoJSOsmLayer;
     fullUrls: (string | undefined)[];
     urls: (string | undefined)[];
+    showFullFallback: boolean;
   }[] = [];
+
+  const hideFullLayer = (fullLayer: IGeoJSOsmLayer) => {
+    // Keep GeoJS visibility enabled while another consumer (e.g. a snapping
+    // screenshot) holds the layer; that consumer restores `visible(false)` once
+    // its hold releases if CSS visibility is still hidden.
+    if (!hasFullLayerHold(fullLayer)) {
+      fullLayer.visible(false);
+    }
+  };
 
   const initFrameQuad = (
     fullLayer: IGeoJSOsmLayer,
@@ -2209,21 +2220,24 @@ function _setTileUrls(
         if (!hist && images.length) {
           requestLayerHistogram(layer);
         }
-        const hasLoadedFrameQuad =
-          singleFrame !== null &&
-          Boolean(fullLayer.setFrameQuad) &&
-          fullLayer.setFrameQuad?.status?.loaded !== false;
-        if (layer.visible && hasLoadedFrameQuad) {
-          fullLayer.setFrameQuad!(singleFrame);
-          fullLayer.visible(true);
-          fullLayer.node().css("visibility", "visible");
-        } else {
-          // Disable before mutating baseQuad so GeoJS skips _update().
-          fullLayer.visible(false);
-          fullLayer.node().css("visibility", "hidden");
-          if (singleFrame !== null && fullLayer.setFrameQuad) {
+        if (singleFrame !== null && fullLayer.setFrameQuad) {
+          if (layer.visible) {
+            // Enable even while the atlas is still loading: `_imageUrls` is
+            // unset/blank so no extra tiles are fetched, and `redrawOnFirstLoad`
+            // can paint the quad immediately once the atlas finishes before the
+            // histogram arrives.
+            fullLayer.setFrameQuad(singleFrame);
+            fullLayer.visible(true);
+            fullLayer.node().css("visibility", "visible");
+          } else {
+            // Disable before mutating baseQuad so GeoJS skips _update().
+            hideFullLayer(fullLayer);
+            fullLayer.node().css("visibility", "hidden");
             fullLayer.setFrameQuad(singleFrame);
           }
+        } else {
+          hideFullLayer(fullLayer);
+          fullLayer.node().css("visibility", "hidden");
         }
         adjLayer.visible(false);
         adjLayer.node().css("visibility", "hidden");
@@ -2249,7 +2263,7 @@ function _setTileUrls(
         // _update() and fetches zero tiles for toggled-off channels, while
         // still updating URLs/reset so toggling the channel back on never
         // flashes stale tiles.
-        fullLayer.visible(false);
+        hideFullLayer(fullLayer);
         adjLayer.visible(false);
         fullLayer.node().css("visibility", "hidden");
         adjLayer.node().css("visibility", "hidden");
@@ -2269,27 +2283,42 @@ function _setTileUrls(
         return;
       }
 
-      // Only enable fullLayer when it serves as a transient fallback while
-      // adjLayer reloads:
-      // - Case A: contrast/color change on the same frame (instant SVG #recolor)
-      // - Case B: multi-frame change with a loaded setFrameQuad baseQuad atlas
-      // - Or preserve an already-active fallback while adjLayer is still loading
-      // Otherwise keep fullLayer.visible(false) so 100% of sockets go to adjLayer
-      // and subsequent pans/zooms never fetch hidden fullLayer tiles.
+      // Only enable fullLayer when it actually has pixels to serve as a
+      // transient fallback while adjLayer reloads:
+      // - Case A: contrast/color change on the same frame when fullLayer
+      //   already has cached pixels (a loaded baseQuad or active tiles) for
+      //   instant SVG #recolor preview.
+      // - Case B: multi-frame change with a loaded setFrameQuad baseQuad atlas.
+      // - Or preserve an already-visibly-shown fallback while adjLayer is still
+      //   loading (ignoring hidden snap holds).
+      // Otherwise keep fullLayer.visible(false) so 100% of sockets go to
+      // adjLayer, adjLayer is never hidden behind an empty layer, and
+      // subsequent pans/zooms never fetch hidden fullLayer tiles.
       const hasLoadedFrameQuad =
         fullUrls.length === 1 &&
         singleFrame !== null &&
         Boolean(fullLayer.setFrameQuad) &&
         fullLayer.setFrameQuad?.status?.loaded !== false;
+      const fullLayerHasPixels =
+        Boolean(fullLayer.baseQuad) ||
+        Object.keys(fullLayer.activeTiles ?? {}).length > 0;
+      const hadVisibleFullFallback =
+        fullLayer.visible() === true &&
+        !adjLayer.idle &&
+        (!hasFullLayerHold(fullLayer) ||
+          fullLayer.node().css("visibility") === "visible");
       const shouldShowFullLayer =
-        (adjUrlsChanged && !fullUrlsChanged && hadFullUrls) ||
+        (adjUrlsChanged &&
+          !fullUrlsChanged &&
+          hadFullUrls &&
+          fullLayerHasPixels) ||
         (hasLoadedFrameQuad && (adjUrlsChanged || fullUrlsChanged)) ||
-        (fullLayer.visible() === true && !adjLayer.idle);
+        hadVisibleFullFallback;
 
       if (!shouldShowFullLayer) {
         // Disable fullLayer BEFORE updating baseQuad so GeoJS's baseQuad
         // setter (which invokes _update()) cannot trigger fullLayer fetches.
-        fullLayer.visible(false);
+        hideFullLayer(fullLayer);
       }
 
       if (fullUrlsChanged) {
@@ -2328,6 +2357,7 @@ function _setTileUrls(
         adjLayer,
         fullUrls,
         urls,
+        showFullFallback: shouldShowFullLayer,
       });
     },
   );
@@ -2341,15 +2371,20 @@ function _setTileUrls(
   // finishes loading.
   mapentry.map.draw();
 
-  for (const { fullLayer, adjLayer, fullUrls, urls } of pendingLayers) {
+  for (const {
+    fullLayer,
+    adjLayer,
+    fullUrls,
+    urls,
+    showFullFallback,
+  } of pendingLayers) {
     if (adjLayer.idle) {
       // adjLayer is already ready: disable fullLayer so subsequent pans/zooms
       // fetch zero fullLayer tiles.
-      fullLayer.visible(false);
+      hideFullLayer(fullLayer);
       fullLayer.node().css("visibility", "hidden");
       adjLayer.node().css("visibility", "visible");
     } else {
-      const showFullFallback = fullLayer.visible() === true;
       fullLayer
         .node()
         .css("visibility", showFullFallback ? "visible" : "hidden");
@@ -2361,7 +2396,7 @@ function _setTileUrls(
           fullUrls.every((url, idx) => url === fullLayer._imageUrls?.[idx]) &&
           urls.every((url, idx) => url === adjLayer._imageUrls?.[idx])
         ) {
-          fullLayer.visible(false);
+          hideFullLayer(fullLayer);
           fullLayer.node().css("visibility", "hidden");
           adjLayer
             .node()
@@ -2508,7 +2543,9 @@ function draw() {
         return;
       }
       if (
-        (fullLayer.idle || fullLayer.visible() !== true) &&
+        (fullLayer.idle ||
+          fullLayer.visible() !== true ||
+          hasFullLayerHold(fullLayer)) &&
         (adjLayer.idle || adjLayer.visible() !== true)
       ) {
         readyLayers.value.splice(capturedIdx, 1, true);

@@ -302,6 +302,10 @@ import {
   SamAnnotationToolStateSymbol,
 } from "@/store/model";
 import { logWarning } from "@/utils/log";
+import {
+  acquireFullLayerHold,
+  releaseFullLayerHold,
+} from "@/utils/fullLayerHold";
 import geojs from "geojs";
 import ImageViewer from "./ImageViewer.vue";
 
@@ -2847,7 +2851,7 @@ describe("ImageViewer", () => {
       expect(adjLayer.visible()).toBe(true);
     });
 
-    it("transiently enables fullLayer on contrast change until adjLayer goes idle", () => {
+    it("only enables fullLayer on contrast change when fullLayer has cached pixels or a baseQuad", () => {
       wrapper = mountComponent();
       vi.clearAllMocks();
 
@@ -2855,6 +2859,8 @@ describe("ImageViewer", () => {
       const adjCss = vi.fn();
       const fullLayer = mockLayer();
       fullLayer.setFrameQuad = undefined;
+      fullLayer.baseQuad = null;
+      fullLayer.activeTiles = {};
       fullLayer.node = vi.fn().mockReturnValue({ css: fullCss });
 
       const adjLayer = mockLayer();
@@ -2903,17 +2909,39 @@ describe("ImageViewer", () => {
       queuedIdleCallbacks.splice(0).forEach((cb) => cb());
       expect(fullLayer.visible()).toBe(false);
 
-      // Contrast change on the same frame (adjUrlsChanged && !fullUrlsChanged):
-      // fullLayer becomes transiently visible for instant SVG #recolor preview.
+      // Contrast change while fullLayer has NO cached tiles and NO baseQuad:
+      // keep fullLayer disabled and do not hide adjLayer behind an empty layer.
       fullLayer.visible.mockClear();
-      const contrastLsi = createLayerStackImage({
+      const coldContrastLsi = createLayerStackImage({
         urls: ["http://localhost/api/v1/tile/frame0/{z}/{x}/{y}?c=2"],
         fullUrls,
       });
       (wrapper.vm as any)._setTileUrls(
-        [contrastLsi],
+        [coldContrastLsi],
         0,
-        contrastLsi.images[0],
+        coldContrastLsi.images[0],
+        0,
+      );
+      expect(fullLayer.visible).not.toHaveBeenCalledWith(true);
+      expect(fullLayer.visible()).toBe(false);
+      expect(fullCss).toHaveBeenLastCalledWith("visibility", "hidden");
+      expect(adjCss).toHaveBeenLastCalledWith("visibility", "visible");
+      adjLayer.idle = true;
+      queuedIdleCallbacks.splice(0).forEach((cb) => cb());
+
+      // Contrast change when fullLayer DOES have cached active tiles:
+      // fullLayer becomes transiently visible for instant SVG #recolor preview
+      // until adjLayer goes idle, then disables again.
+      fullLayer.activeTiles = { "0_0_0": {} };
+      fullLayer.visible.mockClear();
+      const warmContrastLsi = createLayerStackImage({
+        urls: ["http://localhost/api/v1/tile/frame0/{z}/{x}/{y}?c=3"],
+        fullUrls,
+      });
+      (wrapper.vm as any)._setTileUrls(
+        [warmContrastLsi],
+        0,
+        warmContrastLsi.images[0],
         0,
       );
       expect(fullLayer.visible).toHaveBeenCalledWith(true);
@@ -2929,6 +2957,155 @@ describe("ImageViewer", () => {
       expect(fullLayer.visible()).toBe(false);
       expect(fullCss).toHaveBeenLastCalledWith("visibility", "hidden");
       expect(adjCss).toHaveBeenLastCalledWith("visibility", "visible");
+    });
+
+    it("keeps fullLayer enabled while a snap hold is active across redraws and idle callbacks", () => {
+      wrapper = mountComponent();
+      vi.clearAllMocks();
+
+      let fullCssVisibility = "hidden";
+      const fullCss = vi.fn((prop: string, val?: string) => {
+        if (prop === "visibility" && val !== undefined) {
+          fullCssVisibility = val;
+        }
+        return fullCssVisibility;
+      });
+      const fullLayer = mockLayer();
+      fullLayer.setFrameQuad = undefined;
+      fullLayer.visible(true);
+      fullLayer.node = vi.fn().mockReturnValue({ css: fullCss });
+
+      const adjLayer = mockLayer();
+      const queuedIdleCallbacks: Function[] = [];
+      adjLayer.idle = true;
+      adjLayer.onIdle = vi.fn((cb: Function) => {
+        if (adjLayer.idle) {
+          cb();
+        } else {
+          queuedIdleCallbacks.push(cb);
+        }
+      });
+
+      const map = mockMap();
+      map.draw.mockImplementation(() => {
+        adjLayer.idle = false;
+        return map;
+      });
+
+      mockedStore.maps = [
+        {
+          map,
+          imageLayers: [fullLayer, adjLayer],
+          params: {},
+        } as any,
+      ];
+
+      acquireFullLayerHold(fullLayer);
+      try {
+        fullLayer.visible.mockClear();
+        const lsi = createLayerStackImage({
+          urls: ["http://localhost/api/v1/tile/snap/{z}/{x}/{y}"],
+          fullUrls: ["http://localhost/api/v1/tile/snap/{z}/{x}/{y}?full=1"],
+        });
+        (wrapper.vm as any)._setTileUrls([lsi], 0, lsi.images[0], 0);
+
+        // Must stay GeoJS-visible for the snap, while CSS remains hidden.
+        expect(fullLayer.visible).not.toHaveBeenCalledWith(false);
+        expect(fullLayer.visible()).toBe(true);
+        expect(fullCssVisibility).toBe("hidden");
+
+        // adjLayer going idle must also respect the hold.
+        adjLayer.idle = true;
+        queuedIdleCallbacks.splice(0).forEach((cb) => cb());
+        expect(fullLayer.visible).not.toHaveBeenCalledWith(false);
+        expect(fullLayer.visible()).toBe(true);
+        expect(fullCssVisibility).toBe("hidden");
+
+        // Toggling the channel off while held still keeps GeoJS visible until
+        // the snap releases its hold.
+        (wrapper.vm as any)._setTileUrls(
+          [{ ...lsi, layer: { ...lsi.layer, visible: false } }],
+          0,
+          lsi.images[0],
+          0,
+        );
+        expect(fullLayer.visible).not.toHaveBeenCalledWith(false);
+        expect(fullLayer.visible()).toBe(true);
+      } finally {
+        releaseFullLayerHold(fullLayer);
+      }
+
+      // Once released, normal hiding disables fullLayer again.
+      const lsiAfter = createLayerStackImage({
+        layer: { visible: false },
+        urls: ["http://localhost/api/v1/tile/snap/{z}/{x}/{y}"],
+        fullUrls: ["http://localhost/api/v1/tile/snap/{z}/{x}/{y}?full=1"],
+      });
+      (wrapper.vm as any)._setTileUrls([lsiAfter], 0, lsiAfter.images[0], 0);
+      expect(fullLayer.visible).toHaveBeenCalledWith(false);
+      expect(fullLayer.visible()).toBe(false);
+    });
+
+    it("enables fullLayer while waiting on histogram when a visible layer has a loading frame atlas", () => {
+      wrapper = mountComponent();
+      vi.clearAllMocks();
+
+      const fullCss = vi.fn();
+      const fullLayer = mockLayer();
+      fullLayer.setFrameQuad = Object.assign(vi.fn(), {
+        status: { loaded: false },
+      });
+      fullLayer.node = vi.fn().mockReturnValue({ css: fullCss });
+      const adjLayer = mockLayer();
+
+      mockedStore.maps = [
+        {
+          map: mockMap(),
+          imageLayers: [fullLayer, adjLayer],
+          params: {},
+        } as any,
+      ];
+
+      const visibleWaitingLsi = createLayerStackImage({
+        layer: { visible: true },
+        urls: [],
+        fullUrls: [],
+        hist: null,
+        singleFrame: 0,
+        baseQuadOptions: undefined,
+      });
+      (wrapper.vm as any)._setTileUrls(
+        [visibleWaitingLsi],
+        0,
+        visibleWaitingLsi.images[0],
+        0,
+      );
+
+      expect(fullLayer.setFrameQuad).toHaveBeenCalledWith(0);
+      expect(fullLayer.visible).toHaveBeenCalledWith(true);
+      expect(fullCss).toHaveBeenLastCalledWith("visibility", "visible");
+      expect(adjLayer.visible).toHaveBeenCalledWith(false);
+
+      // Hidden channel waiting on histogram stays disabled.
+      fullLayer.visible.mockClear();
+      const hiddenWaitingLsi = createLayerStackImage({
+        layer: { visible: false },
+        urls: [],
+        fullUrls: [],
+        hist: null,
+        singleFrame: 0,
+        baseQuadOptions: undefined,
+      });
+      (wrapper.vm as any)._setTileUrls(
+        [hiddenWaitingLsi],
+        0,
+        hiddenWaitingLsi.images[0],
+        0,
+      );
+
+      expect(fullLayer.visible).toHaveBeenCalledWith(false);
+      expect(fullLayer.visible).not.toHaveBeenCalledWith(true);
+      expect(fullCss).toHaveBeenLastCalledWith("visibility", "hidden");
     });
 
     it("disables both fullLayer and adjLayer when a channel is hidden and restores cleanly when shown", () => {

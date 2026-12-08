@@ -60,6 +60,10 @@ import lineScanStore, { newLineScanViewerId } from "@/store/lineScan";
 
 import geojs from "geojs";
 import { snapCoordinates } from "@/utils/itk";
+import {
+  acquireFullLayerHold,
+  releaseFullLayerHold,
+} from "@/utils/fullLayerHold";
 
 import { throttle, debounce } from "lodash";
 const THROTTLE = 100;
@@ -3478,11 +3482,6 @@ async function addAnnotationFromGeoJsAnnotation(annotation: IGeoJSAnnotation) {
   await createAnnotationFromTool(coordinates, toolConfiguration);
 }
 
-// Reference count of overlapping snapping screenshots that temporarily enabled
-// a lazy-hidden fullLayer (`imageLayers[layerIndex * 2]`) so we only restore
-// `visible(false)` once the last concurrent snap finishes.
-const snapVisibleFullLayerCount = new WeakMap<object, number>();
-
 async function addAnnotationFromSnapping(annotation: IGeoJSAnnotation) {
   if (!annotation || props.maps.length !== 1) {
     return;
@@ -3509,57 +3508,85 @@ async function addAnnotationFromSnapping(annotation: IGeoJSAnnotation) {
   if (!layerImage) {
     return;
   }
+  // Capture dataset and slice before awaiting cold fullLayer tiles / paint /
+  // snapping so a navigation or slice change mid-snap cancels cleanly instead
+  // of snapping against or saving onto the wrong frame.
+  const snapContext = {
+    datasetId: dataset.value?.id,
+    xy: xy.value,
+    z: z.value,
+    time: time.value,
+  };
+  const isSnapContextCurrent = () =>
+    dataset.value?.id === snapContext.datasetId &&
+    xy.value === snapContext.xy &&
+    z.value === snapContext.z &&
+    time.value === snapContext.time &&
+    props.maps.length === 1 &&
+    toRaw(props.maps[0]) === toRaw(mapentry) &&
+    toRaw(mapentry.imageLayers[layerIndex * 2]) === toRaw(layerImage);
+
   // `fullLayer` is kept `visible(false)` when idle to avoid duplicate tile
   // fetches on pan/zoom; GeoJS `map.screenshot` skips layers with
-  // `visible() === false`, so temporarily enable it (while keeping CSS
-  // `visibility: hidden` to avoid flashing grayscale over `adjLayer`).
-  const hadSnapHold = (snapVisibleFullLayerCount.get(layerImage) ?? 0) > 0;
-  const wasHidden =
-    typeof layerImage.visible === "function" && layerImage.visible() !== true;
-  const shouldManageVisibility = wasHidden || hadSnapHold;
+  // `visible() === false`. Acquire a shared hold so ImageViewer cannot disable
+  // `fullLayer` mid-snap (e.g. when toggling another channel), keeping CSS
+  // `visibility: hidden` when the layer was not already shown.
+  const canManageVisibility = typeof layerImage.visible === "function";
   let canvas: HTMLCanvasElement;
-  if (shouldManageVisibility) {
-    snapVisibleFullLayerCount.set(
-      layerImage,
-      (snapVisibleFullLayerCount.get(layerImage) ?? 0) + 1,
-    );
+  if (canManageVisibility) {
+    acquireFullLayerHold(layerImage);
   }
   try {
-    if (shouldManageVisibility) {
-      if (wasHidden) {
+    if (canManageVisibility) {
+      if (layerImage.visible() !== true) {
         layerImage.node?.().css("visibility", "hidden");
         layerImage.visible(true);
       }
       if (typeof layerImage.onIdle === "function") {
         await new Promise<void>((resolve) => layerImage.onIdle(resolve));
       }
+      if (!isSnapContextCurrent()) {
+        return;
+      }
       layerImage.draw?.();
+      // Canvas-rendered GeoJS layers schedule painting on the next animation
+      // frame via map.scheduleAnimationFrame(), so wait one frame before
+      // reading pixels via map.screenshot().
+      await new Promise<void>((resolve) =>
+        window.requestAnimationFrame(() => resolve()),
+      );
+      if (!isSnapContextCurrent()) {
+        return;
+      }
     }
     canvas = await mapentry.map.screenshot(layerImage, "canvas");
   } finally {
-    if (shouldManageVisibility) {
-      const remaining = (snapVisibleFullLayerCount.get(layerImage) ?? 1) - 1;
-      if (remaining <= 0) {
-        snapVisibleFullLayerCount.delete(layerImage);
-        if (layerImage.node?.().css("visibility") !== "visible") {
-          layerImage.visible(false);
-        }
-      } else {
-        snapVisibleFullLayerCount.set(layerImage, remaining);
+    if (canManageVisibility && releaseFullLayerHold(layerImage) === 0) {
+      if (layerImage.node?.().css("visibility") !== "visible") {
+        layerImage.visible(false);
       }
     }
   }
+  if (!isSnapContextCurrent()) {
+    return;
+  }
   const blob: Blob | null = await new Promise((r) => canvas.toBlob(r));
-  if (!blob) {
+  if (!blob || !isSnapContextCurrent()) {
     return;
   }
   const array = new Uint8Array(await blob.arrayBuffer());
+  if (!isSnapContextCurrent()) {
+    return;
+  }
   const snappedCoordinates = await snapCoordinates(
     coordinates,
     array,
     toolConfiguration,
     mapentry.map,
   );
+  if (!isSnapContextCurrent()) {
+    return;
+  }
   if (!snappedCoordinates || !snappedCoordinates.length) {
     logError("Failed to compute new coordinates for the snapping tool");
     return;
