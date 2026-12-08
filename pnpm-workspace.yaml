@@ -18,7 +18,7 @@ overrides:
   # maps to vtk.js@29.4.2/vtk.js, and the output is byte-identical with and
   # without this override. That code is only exploitable by parsing untrusted
   # YAML through xmlbuilder2's reader, which this app never does.
-  "js-yaml@3": "3.15.0"
+  "js-yaml@3": "^3.15.0"
 
   # --- Transitive security advisories (pnpm audit) -------------------------
   # Every entry below is a same-major bump of a package we do not depend on
@@ -77,7 +77,6 @@ overrides:
   "ws": "^8.21.0"
   "yaml": "^2.8.3"
 patchedDependencies:
-  "@girder/components@4.0.0": patches/@girder__components.patch
   "d3@3.5.17": patches/d3@3.5.17.patch
   "mousetrap@1.6.5": patches/mousetrap@1.6.5.patch
 # pnpm 10+ blocks dependency build scripts by default (pnpm 9 ran them).

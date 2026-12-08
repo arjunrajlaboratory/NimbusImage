@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { mount } from "@vue/test-utils";
 
 vi.mock("@/store", () => ({
@@ -68,8 +68,10 @@ const baseTool = {
   values: {},
 } as any;
 
+const mountedWrappers: ReturnType<typeof mount>[] = [];
+
 function mountComponent(props = {}) {
-  return mount(ToolItem, {
+  const wrapper = mount(ToolItem, {
     props: {
       tool: baseTool,
       ...props,
@@ -81,9 +83,16 @@ function mountComponent(props = {}) {
       },
     },
   });
+  mountedWrappers.push(wrapper);
+  return wrapper;
 }
 
 describe("ToolItem", () => {
+  afterEach(() => {
+    while (mountedWrappers.length > 0) {
+      mountedWrappers.pop()!.unmount();
+    }
+  });
   beforeEach(() => {
     vi.clearAllMocks();
     (store as any).selectedTool = null;

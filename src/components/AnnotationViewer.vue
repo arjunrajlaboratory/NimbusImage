@@ -48,6 +48,7 @@ import {
   onBeforeUnmount,
   nextTick,
   markRaw,
+  toRaw,
 } from "vue";
 import store from "@/store";
 import annotationStore from "@/store/annotation";
@@ -470,7 +471,7 @@ const samToolState = computed((): ISamAnnotationToolState | null => {
   // Read from the reactive mapEntry property instead of the raw pipeline node
   // output. Pipeline nodes are markRaw'd so their outputs are not reactive.
   const samMapEntry = state.mapEntry;
-  if (!samMapEntry || samMapEntry.map !== props.map) {
+  if (!samMapEntry || toRaw(samMapEntry.map) !== toRaw(props.map)) {
     return null;
   }
   return state;
@@ -489,7 +490,7 @@ const objectSegmentationToolState = computed(
     // Read from the reactive mapEntry property instead of the raw pipeline
     // node output, same rationale as samToolState above.
     const mapEntry = state.mapEntry;
-    if (!mapEntry || mapEntry.map !== props.map) {
+    if (!mapEntry || toRaw(mapEntry.map) !== toRaw(props.map)) {
       return null;
     }
     return state;

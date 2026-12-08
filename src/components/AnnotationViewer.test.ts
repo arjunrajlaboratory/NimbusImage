@@ -604,6 +604,8 @@ function makeLayer(overrides: Partial<any> = {}): any {
 
 // ---- Mount Helper ----
 
+const mountedWrappers: ReturnType<typeof shallowMount>[] = [];
+
 function mountComponent(propsOverrides: Record<string, any> = {}) {
   const app = document.createElement("div");
   app.setAttribute("data-app", "true");
@@ -649,6 +651,7 @@ function mountComponent(propsOverrides: Record<string, any> = {}) {
     attachTo: app,
   });
 
+  mountedWrappers.push(w);
   return w;
 }
 
@@ -769,13 +772,14 @@ describe("AnnotationViewer", () => {
   afterEach(() => {
     vi.useRealTimers();
     annotationSpatialIndex.clear();
-    // Unmount the mounted component so its watchers, GeoJS layer refs, and
+    // Unmount every mounted component so its watchers, GeoJS layer refs, and
     // reactive subscriptions are released. Without this the ~246 mounted
     // instances accumulate across the run and OOM the vitest worker. Also clear
     // the `attachTo` divs mountComponent appends to document.body.
-    if (wrapper) {
-      wrapper.unmount();
+    while (mountedWrappers.length > 0) {
+      mountedWrappers.pop()!.unmount();
     }
+    wrapper = undefined as any;
     createdThrottles.length = 0;
     document.body.innerHTML = "";
   });
