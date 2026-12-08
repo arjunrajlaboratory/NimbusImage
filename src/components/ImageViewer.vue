@@ -2162,15 +2162,19 @@ function requestLayerHistogram(layer: ILayerStackImage["layer"]) {
   );
 }
 
-function clearLayerFrameQuad(layer: IGeoJSOsmLayer) {
-  cancelFrameQuad(layer);
-  delete layer.setFrameQuad;
-  // GeoJS's `baseQuad` setter immediately invokes `_update()`, which queues
-  // tile fetches before the batched `map.draw()`. Only clear when a quad was
-  // actually set.
+// GeoJS's `baseQuad` setter immediately invokes `_update()`, which queues
+// tile fetches before the batched `map.draw()`. Only clear when a quad was
+// actually set.
+function clearLayerBaseQuad(layer: IGeoJSOsmLayer) {
   if (layer.baseQuad !== null && layer.baseQuad !== undefined) {
     layer.baseQuad = null;
   }
+}
+
+function clearLayerFrameQuad(layer: IGeoJSOsmLayer) {
+  cancelFrameQuad(layer);
+  delete layer.setFrameQuad;
+  clearLayerBaseQuad(layer);
 }
 
 /**
@@ -2228,13 +2232,16 @@ function _setTileUrls(
             .css("visibility", layer.visible ? "visible" : "hidden");
           adjLayer.node().css("visibility", "hidden");
         } else {
+          // Hide the layer before clearing `baseQuad`: GeoJS's `baseQuad`
+          // setter synchronously invokes `_update()`, which early-returns when
+          // the layer is hidden instead of enqueueing stale `_imageUrls`.
+          fullLayer.visible(false);
           if (
             !hasMultipleFrames &&
             (fullLayer.baseQuad || fullLayer.setFrameQuad)
           ) {
             clearLayerFrameQuad(fullLayer);
           }
-          fullLayer.visible(false);
         }
         adjLayer.visible(false);
         adjLayer.node().css("visibility", "hidden");
@@ -2261,11 +2268,8 @@ function _setTileUrls(
         ) {
           if (!hasMultipleFrames) {
             clearLayerFrameQuad(fullLayer);
-          } else if (
-            fullLayer.baseQuad !== null &&
-            fullLayer.baseQuad !== undefined
-          ) {
-            fullLayer.baseQuad = null;
+          } else {
+            clearLayerBaseQuad(fullLayer);
           }
         } else {
           if (!fullLayer.setFrameQuad) {

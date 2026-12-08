@@ -2982,6 +2982,7 @@ describe("ImageViewer", () => {
 
       const fullLayer = mockLayer();
       delete fullLayer.setFrameQuad;
+      const baseQuadTracker = attachBaseQuadSetter(fullLayer);
       const adjLayer = mockLayer();
       mockedStore.maps = [
         {
@@ -2995,7 +2996,221 @@ describe("ImageViewer", () => {
       (wrapper.vm as any)._setTileUrls([lsi], 0, lsi.images[0], 0);
 
       expect(mockedSetFrameQuad).not.toHaveBeenCalled();
+      expect(baseQuadTracker.onWrite).not.toHaveBeenCalled();
+      expect(baseQuadTracker._update).not.toHaveBeenCalled();
+      expect(fullLayer.baseQuad).toBeUndefined();
+    });
+
+    it("avoids baseQuad writes on initial multi-frame max-merge/unroll load and clears baseQuad while preserving setFrameQuad on single-slice to max-merge transition", () => {
+      mockedStore.dataset = {
+        id: "multi-frame-max-merge",
+        name: "Multi Frame",
+        width: 1000,
+        height: 800,
+        xy: [0],
+        z: [0, 1],
+        time: [0],
+      } as any;
+      wrapper = mountComponent();
+      vi.clearAllMocks();
+
+      // Part 1: Initial load in max-merge / unroll mode (no prior quad).
+      const initialFullLayer = mockLayer();
+      delete initialFullLayer.setFrameQuad;
+      const initialTracker = attachBaseQuadSetter(initialFullLayer);
+      const initialAdjLayer = mockLayer();
+      mockedStore.maps = [
+        {
+          map: mockMap(),
+          imageLayers: [initialFullLayer, initialAdjLayer],
+          params: {},
+        } as any,
+      ];
+
+      const maxMergeLsi = createLayerStackImage({
+        singleFrame: null,
+        urls: [
+          "http://localhost/api/v1/tile/0/{z}/{x}/{y}",
+          "http://localhost/api/v1/tile/1/{z}/{x}/{y}",
+        ],
+        fullUrls: [
+          "http://localhost/api/v1/tile/0/{z}/{x}/{y}?full=1",
+          "http://localhost/api/v1/tile/1/{z}/{x}/{y}?full=1",
+        ],
+      });
+      (wrapper.vm as any)._setTileUrls(
+        [maxMergeLsi],
+        0,
+        maxMergeLsi.images[0],
+        0,
+      );
+
+      expect(mockedSetFrameQuad).not.toHaveBeenCalled();
+      expect(mockedCancelFrameQuad).not.toHaveBeenCalled();
+      expect(initialTracker.onWrite).not.toHaveBeenCalled();
+      expect(initialTracker._update).not.toHaveBeenCalled();
+
+      // Part 2: Single-slice -> max-merge transition clears baseQuad once
+      // while preserving setFrameQuad and without canceling the quad loader.
+      const fullLayer = mockLayer();
+      delete fullLayer.setFrameQuad;
+      const tracker = attachBaseQuadSetter(fullLayer);
+      const adjLayer = mockLayer();
+      mockedStore.maps = [
+        {
+          map: mockMap(),
+          imageLayers: [fullLayer, adjLayer],
+          params: {},
+        } as any,
+      ];
+
+      const layerSetFrameQuad = vi.fn();
+      mockedSetFrameQuad.mockImplementationOnce((_tileinfo, layer) => {
+        layer.setFrameQuad = layerSetFrameQuad;
+        layer.baseQuad = { ul: { x: 0, y: 0 } } as any;
+        return Promise.resolve({} as any);
+      });
+
+      const singleSliceLsi = createLayerStackImage({
+        singleFrame: 0,
+        urls: ["http://localhost/api/v1/tile/slice/{z}/{x}/{y}"],
+        fullUrls: ["http://localhost/api/v1/tile/slice/{z}/{x}/{y}?full=1"],
+      });
+      (wrapper.vm as any)._setTileUrls(
+        [singleSliceLsi],
+        0,
+        singleSliceLsi.images[0],
+        0,
+      );
+
+      expect(fullLayer.baseQuad).not.toBeNull();
+      mockedSetFrameQuad.mockClear();
+      mockedCancelFrameQuad.mockClear();
+      tracker.onWrite.mockClear();
+      tracker._update.mockClear();
+
+      const transitionedMaxMergeLsi = createLayerStackImage({
+        singleFrame: null,
+        urls: ["http://localhost/api/v1/tile/maxmerge/{z}/{x}/{y}"],
+        fullUrls: ["http://localhost/api/v1/tile/maxmerge/{z}/{x}/{y}?full=1"],
+      });
+      (wrapper.vm as any)._setTileUrls(
+        [transitionedMaxMergeLsi],
+        0,
+        transitionedMaxMergeLsi.images[0],
+        0,
+      );
+
+      expect(mockedSetFrameQuad).not.toHaveBeenCalled();
+      expect(mockedCancelFrameQuad).not.toHaveBeenCalled();
+      expect(tracker.onWrite).toHaveBeenCalledTimes(1);
+      expect(tracker.onWrite).toHaveBeenCalledWith(null);
+      expect(tracker._update).toHaveBeenCalledTimes(1);
       expect(fullLayer.baseQuad).toBeNull();
+      expect(fullLayer.setFrameQuad).toBe(layerSetFrameQuad);
+    });
+
+    it("hides fullLayer before clearing stale quad state on the !urlsReady branch for a single-frame dataset", () => {
+      mockedStore.dataset = {
+        id: "single-frame",
+        name: "Single Frame",
+        width: 1000,
+        height: 800,
+        xy: [0],
+        z: [0],
+        time: [0],
+      } as any;
+      wrapper = mountComponent();
+      vi.clearAllMocks();
+
+      const fullLayer = mockLayer();
+      const staleSetFrameQuad = vi.fn();
+      fullLayer.setFrameQuad = staleSetFrameQuad;
+      fullLayer.visible(true);
+      const visibleDuringUpdate: boolean[] = [];
+      const tracker = attachBaseQuadSetter(fullLayer, { ul: { x: 0, y: 0 } });
+      tracker._update.mockImplementation(() => {
+        visibleDuringUpdate.push(fullLayer.visible());
+      });
+      const adjLayer = mockLayer();
+      mockedStore.maps = [
+        {
+          map: mockMap(),
+          imageLayers: [fullLayer, adjLayer],
+          params: {},
+        } as any,
+      ];
+
+      const pendingLsi = createLayerStackImage({
+        urls: [],
+        fullUrls: [],
+        hist: null,
+        singleFrame: 0,
+        baseQuadOptions: undefined,
+      });
+      (wrapper.vm as any)._setTileUrls(
+        [pendingLsi],
+        0,
+        pendingLsi.images[0],
+        0,
+      );
+
+      expect(staleSetFrameQuad).not.toHaveBeenCalled();
+      expect(mockedCancelFrameQuad).toHaveBeenCalledWith(fullLayer);
+      expect(tracker.onWrite).toHaveBeenCalledTimes(1);
+      expect(tracker.onWrite).toHaveBeenCalledWith(null);
+      expect(visibleDuringUpdate).toEqual([false]);
+      expect(fullLayer.visible()).toBe(false);
+      expect(fullLayer.baseQuad).toBeNull();
+      expect(fullLayer.setFrameQuad).toBeUndefined();
+    });
+
+    it("clears stale quad state for a single-frame dataset even when fullUrls are unchanged", () => {
+      mockedStore.dataset = {
+        id: "single-frame",
+        name: "Single Frame",
+        width: 1000,
+        height: 800,
+        xy: [0],
+        z: [0],
+        time: [0],
+      } as any;
+      wrapper = mountComponent();
+      vi.clearAllMocks();
+
+      const unchangedFullUrls = [
+        "http://localhost/api/v1/tile/same/{z}/{x}/{y}?full=1",
+      ];
+      const fullLayer = mockLayer();
+      fullLayer._imageUrls = [...unchangedFullUrls];
+      const staleSetFrameQuad = vi.fn();
+      fullLayer.setFrameQuad = staleSetFrameQuad;
+      const tracker = attachBaseQuadSetter(fullLayer, { ul: { x: 0, y: 0 } });
+      const adjLayer = mockLayer();
+      mockedStore.maps = [
+        {
+          map: mockMap(),
+          imageLayers: [fullLayer, adjLayer],
+          params: {},
+        } as any,
+      ];
+
+      const lsi = createLayerStackImage({
+        singleFrame: 0,
+        urls: ["http://localhost/api/v1/tile/same/{z}/{x}/{y}"],
+        fullUrls: unchangedFullUrls,
+      });
+      (wrapper.vm as any)._setTileUrls([lsi], 0, lsi.images[0], 0);
+
+      expect(fullLayer.reset).not.toHaveBeenCalled();
+      expect(mockedSetFrameQuad).not.toHaveBeenCalled();
+      expect(staleSetFrameQuad).not.toHaveBeenCalled();
+      expect(mockedCancelFrameQuad).toHaveBeenCalledWith(fullLayer);
+      expect(tracker.onWrite).toHaveBeenCalledTimes(1);
+      expect(tracker.onWrite).toHaveBeenCalledWith(null);
+      expect(tracker._update).toHaveBeenCalledTimes(1);
+      expect(fullLayer.baseQuad).toBeNull();
+      expect(fullLayer.setFrameQuad).toBeUndefined();
     });
   });
 
