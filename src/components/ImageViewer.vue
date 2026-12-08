@@ -2049,6 +2049,10 @@ function _setupTileLayers(
       mapentry.params.layer.queue = mapentry.imageLayers[0].queue;
     }
     const newMap = markRaw(map.createLayer("osm", mapentry.params.layer));
+    // Start newly created tile layers disabled so `layer.url(...)` below does
+    // not queue placeholder `blankUrl` fetches or leave `adjLayer.idle === false`
+    // before `_setTileUrls` applies real URLs and visibility.
+    newMap.visible(false);
     readDepthBitsNow(newMap);
     newMap.node().css({ "mix-blend-mode": compositionMode.value });
     mapentry.imageLayers.push(newMap);
@@ -2238,6 +2242,10 @@ function _setTileUrls(
         } else {
           hideFullLayer(fullLayer);
           fullLayer.node().css("visibility", "hidden");
+          if (fullLayer._imageUrls?.length) {
+            fullLayer._imageUrls = [];
+            fullLayer.reset();
+          }
         }
         adjLayer.visible(false);
         adjLayer.node().css("visibility", "hidden");
@@ -2305,6 +2313,7 @@ function _setTileUrls(
           Object.keys(fullLayer.activeTiles ?? {}).length > 0);
       const hadVisibleFullFallback =
         fullLayer.visible() === true &&
+        fullLayerHasPixels &&
         !adjLayer.idle &&
         (!hasFullLayerHold(fullLayer) ||
           fullLayer.node().css("visibility") === "visible");

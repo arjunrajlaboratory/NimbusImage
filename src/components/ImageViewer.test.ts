@@ -2563,6 +2563,52 @@ describe("ImageViewer", () => {
         });
       });
     });
+
+    it("initializes newly created tile layers as visible(false) before installing url()", () => {
+      const callOrder: string[] = [];
+      const map1 = mockMap();
+      map1.createLayer.mockImplementation(() => {
+        const layer = mockLayer();
+        layer.visible(true);
+        layer.visible.mockClear();
+        const baseVisible = layer.visible.getMockImplementation()!;
+        layer.visible.mockImplementation((v?: boolean) => {
+          if (v !== undefined) {
+            callOrder.push(`visible(${v})`);
+          }
+          return baseVisible(v);
+        });
+        layer.url.mockImplementation(() => {
+          callOrder.push("url");
+          return layer;
+        });
+        return layer;
+      });
+      const mapentry = {
+        map: map1,
+        imageLayers: markRaw([]),
+        params: markRaw({
+          map: { maxBounds: { right: 1024, bottom: 1024 }, min: 0, max: 10 },
+          layer: {},
+        }),
+        baseLayerIndex: 0,
+      } as any;
+      mockedStore.maps = [mapentry];
+      wrapper = mountComponent();
+
+      const mll = [createLayerStackImage()];
+      (wrapper.vm as any)._setupTileLayers(mll, 0, mll[0].images[0], 0);
+
+      expect(callOrder).toEqual([
+        "visible(false)",
+        "url",
+        "visible(false)",
+        "url",
+      ]);
+      mapentry.imageLayers.forEach((layer: any) => {
+        expect(layer.visible()).toBe(false);
+      });
+    });
   });
 
   // ---- 13. _setTileUrls ----
@@ -3196,6 +3242,94 @@ describe("ImageViewer", () => {
       expect(fullLayer.visible).toHaveBeenCalledWith(false);
       expect(fullLayer.visible).not.toHaveBeenCalledWith(true);
       expect(fullCss).toHaveBeenLastCalledWith("visibility", "hidden");
+
+      // Max-merge / no-setFrameQuad else branch also clears stale _imageUrls
+      // and calls reset() after hiding fullLayer so previous-frame URLs are
+      // never retained while the new frame's histogram is loading.
+      const maxMergeOrder: string[] = [];
+      const maxMergeFull = mockLayer();
+      maxMergeFull.visible(true);
+      maxMergeFull.visible.mockClear();
+      maxMergeFull.setFrameQuad = undefined;
+      maxMergeFull._imageUrls = [
+        "http://localhost/api/v1/tile/frame0/{z}/{x}/{y}?full=1",
+      ];
+      const baseMaxMergeVisible = maxMergeFull.visible.getMockImplementation()!;
+      maxMergeFull.visible.mockImplementation((v?: boolean) => {
+        if (v !== undefined) {
+          maxMergeOrder.push(`visible(${v})`);
+        }
+        return baseMaxMergeVisible(v);
+      });
+      maxMergeFull.reset.mockImplementation(() => {
+        maxMergeOrder.push("reset");
+      });
+      const maxMergeAdj = mockLayer();
+      mockedStore.maps = [
+        {
+          map: mockMap(),
+          imageLayers: [maxMergeFull, maxMergeAdj],
+          params: {},
+        } as any,
+      ];
+      const maxMergeWaitingLsi = createLayerStackImage({
+        layer: { visible: true },
+        urls: [],
+        fullUrls: [],
+        hist: null,
+        singleFrame: null,
+        baseQuadOptions: undefined,
+      });
+      (wrapper.vm as any)._setTileUrls(
+        [maxMergeWaitingLsi],
+        0,
+        maxMergeWaitingLsi.images[0],
+        0,
+      );
+
+      expect(maxMergeFull._imageUrls).toEqual([]);
+      expect(maxMergeFull.reset).toHaveBeenCalledTimes(1);
+      expect(maxMergeFull.visible()).toBe(false);
+      expect(maxMergeOrder).toEqual(["visible(false)", "reset"]);
+    });
+
+    it("does not treat a freshly visible empty fullLayer with busy adjLayer as an active fallback", () => {
+      wrapper = mountComponent();
+      vi.clearAllMocks();
+
+      const fullCss = vi.fn();
+      const adjCss = vi.fn();
+      const fullLayer = mockLayer();
+      fullLayer.setFrameQuad = undefined;
+      fullLayer.baseQuad = null;
+      fullLayer.activeTiles = {};
+      fullLayer.visible(true);
+      fullLayer.visible.mockClear();
+      fullLayer.node = vi.fn().mockReturnValue({ css: fullCss });
+
+      const adjLayer = mockLayer();
+      adjLayer.idle = false;
+      adjLayer.node = vi.fn().mockReturnValue({ css: adjCss });
+
+      mockedStore.maps = [
+        {
+          map: mockMap(),
+          imageLayers: [fullLayer, adjLayer],
+          params: {},
+        } as any,
+      ];
+
+      const lsi = createLayerStackImage({
+        urls: ["http://localhost/api/v1/tile/initial/{z}/{x}/{y}"],
+        fullUrls: ["http://localhost/api/v1/tile/initial/{z}/{x}/{y}?full=1"],
+      });
+      (wrapper.vm as any)._setTileUrls([lsi], 0, lsi.images[0], 0);
+
+      expect(fullLayer.visible).toHaveBeenCalledWith(false);
+      expect(fullLayer.visible).not.toHaveBeenCalledWith(true);
+      expect(fullLayer.visible()).toBe(false);
+      expect(fullCss).toHaveBeenLastCalledWith("visibility", "hidden");
+      expect(adjCss).toHaveBeenLastCalledWith("visibility", "visible");
     });
 
     it("disables both fullLayer and adjLayer when a channel is hidden and restores cleanly when shown", () => {
@@ -3351,8 +3485,13 @@ describe("ImageViewer", () => {
             const layer = makeBusyLayer(false);
             if (layerType === "osm" && !heldFull) {
               heldFull = layer;
-              layer.visible(true);
-              acquireFullLayerHold(layer);
+              // Simulate a snap acquiring a hold and enabling fullLayer after
+              // _setupTileLayers initializes the layer as visible(false).
+              layer.url.mockImplementation(() => {
+                layer.visible(true);
+                acquireFullLayerHold(layer);
+                return layer;
+              });
             }
             return layer;
           });

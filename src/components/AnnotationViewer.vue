@@ -3486,6 +3486,25 @@ async function addAnnotationFromGeoJsAnnotation(annotation: IGeoJSAnnotation) {
 // 2D viewer to 3D VolumeViewer) so async snap flows abandon cleanly.
 let isUnmounted = false;
 
+// Abort callbacks for snaps currently awaiting `layerImage.onIdle` or RAF.
+// GeoJS `map.deleteLayer()` / `map.exit()` discards `m_idleHandlers` without
+// firing them, so waking waiters on unmount or map/dataset/slice transitions
+// guarantees `finally` always releases `fullLayerHold`.
+const pendingSnapAborts = new Set<() => void>();
+
+function abortPendingSnaps() {
+  if (!pendingSnapAborts.size) {
+    return;
+  }
+  const aborts = Array.from(pendingSnapAborts);
+  pendingSnapAborts.clear();
+  aborts.forEach((abort) => abort());
+}
+
+watch([() => props.maps, dataset, xy, z, time], () => {
+  abortPendingSnaps();
+});
+
 async function addAnnotationFromSnapping(annotation: IGeoJSAnnotation) {
   if (!annotation || props.maps.length !== 1) {
     return;
@@ -3512,16 +3531,77 @@ async function addAnnotationFromSnapping(annotation: IGeoJSAnnotation) {
   if (!layerImage) {
     return;
   }
-  // Capture dataset, slice, layer binding, and fullLayer URLs before awaiting
-  // cold fullLayer tiles / paint / snapping so unmount, navigation, slice
-  // change, or layer reconfiguration mid-snap cancels cleanly instead of
-  // snapping against or saving onto the wrong frame/channel.
+  // Reject snaps when `fullLayer` has no tile URLs for the current frame
+  // (e.g. while a new frame's histogram is still loading or before `_setTileUrls`
+  // has updated `_imageUrls` to match `store.layerStackImages`).
+  if (
+    Array.isArray(layerImage._imageUrls) &&
+    layerImage._imageUrls.length === 0
+  ) {
+    return;
+  }
+  const matchingLayerStack = store.layerStackImages?.find(
+    (l) => l.layer.id === layerId,
+  );
+  if (matchingLayerStack) {
+    const expectedFullUrls = matchingLayerStack.fullUrls;
+    if (!expectedFullUrls?.[0]) {
+      return;
+    }
+    if (
+      layerImage._imageUrls !== undefined &&
+      (layerImage._imageUrls.length !== expectedFullUrls.length ||
+        expectedFullUrls.some(
+          (url, idx) => url !== layerImage._imageUrls?.[idx],
+        ))
+    ) {
+      return;
+    }
+  }
+
+  // Capture dataset, slice, camera, layer binding, and fullLayer URLs before
+  // awaiting cold fullLayer tiles / paint / snapping so unmount, navigation,
+  // slice/camera change, or layer reconfiguration mid-snap cancels cleanly
+  // instead of snapping against or saving onto the wrong frame/viewport.
+  const captureCamera = () => {
+    const map = mapentry.map;
+    const zoom = typeof map.zoom === "function" ? map.zoom() : undefined;
+    const rawCenter =
+      typeof map.center === "function" ? map.center() : undefined;
+    const center =
+      rawCenter && typeof rawCenter === "object"
+        ? { x: rawCenter.x, y: rawCenter.y }
+        : undefined;
+    const rotation =
+      typeof map.rotation === "function" ? map.rotation() : undefined;
+    return { zoom, center, rotation };
+  };
   const snapContext = {
     datasetId: dataset.value?.id,
     xy: xy.value,
     z: z.value,
     time: time.value,
+    camera: captureCamera(),
     initialFullUrls: layerImage._imageUrls ? [...layerImage._imageUrls] : null,
+  };
+  const cameraUnchanged = () => {
+    const current = captureCamera();
+    if (
+      snapContext.camera.zoom !== current.zoom ||
+      snapContext.camera.rotation !== current.rotation
+    ) {
+      return false;
+    }
+    if (
+      snapContext.camera.center === undefined ||
+      current.center === undefined
+    ) {
+      return snapContext.camera.center === current.center;
+    }
+    return (
+      snapContext.camera.center.x === current.center.x &&
+      snapContext.camera.center.y === current.center.y
+    );
   };
   const fullUrlsUnchanged = () => {
     const current = layerImage._imageUrls ?? null;
@@ -3534,12 +3614,20 @@ async function addAnnotationFromSnapping(annotation: IGeoJSAnnotation) {
       snapContext.initialFullUrls.every((url, idx) => url === current[idx])
     );
   };
+  const isLayerStillAttached = () =>
+    !isUnmounted &&
+    props.maps.some(
+      (entry) =>
+        toRaw(entry) === toRaw(mapentry) &&
+        entry.imageLayers.some((l) => toRaw(l) === toRaw(layerImage)),
+    );
   const isSnapContextCurrent = () =>
     !isUnmounted &&
     dataset.value?.id === snapContext.datasetId &&
     xy.value === snapContext.xy &&
     z.value === snapContext.z &&
     time.value === snapContext.time &&
+    cameraUnchanged() &&
     store.getLayerIndexFromId(layerId) === layerIndex &&
     props.maps.length === 1 &&
     toRaw(props.maps[0]) === toRaw(mapentry) &&
@@ -3563,7 +3651,19 @@ async function addAnnotationFromSnapping(annotation: IGeoJSAnnotation) {
         layerImage.visible(true);
       }
       if (typeof layerImage.onIdle === "function") {
-        await new Promise<void>((resolve) => layerImage.onIdle(resolve));
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) {
+              return;
+            }
+            settled = true;
+            pendingSnapAborts.delete(finish);
+            resolve();
+          };
+          pendingSnapAborts.add(finish);
+          layerImage.onIdle(finish);
+        });
       }
       if (!isSnapContextCurrent()) {
         return;
@@ -3572,9 +3672,23 @@ async function addAnnotationFromSnapping(annotation: IGeoJSAnnotation) {
       // Canvas-rendered GeoJS layers schedule painting on the next animation
       // frame via map.scheduleAnimationFrame(), so wait one frame before
       // reading pixels via map.screenshot().
-      await new Promise<void>((resolve) =>
-        window.requestAnimationFrame(() => resolve()),
-      );
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        let rafId: number | null = null;
+        const finish = () => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          pendingSnapAborts.delete(finish);
+          if (rafId !== null) {
+            window.cancelAnimationFrame?.(rafId);
+          }
+          resolve();
+        };
+        pendingSnapAborts.add(finish);
+        rafId = window.requestAnimationFrame(finish);
+      });
       if (!isSnapContextCurrent()) {
         return;
       }
@@ -3582,7 +3696,10 @@ async function addAnnotationFromSnapping(annotation: IGeoJSAnnotation) {
     canvas = await mapentry.map.screenshot(layerImage, "canvas");
   } finally {
     if (canManageVisibility && releaseFullLayerHold(layerImage) === 0) {
-      if (layerImage.node?.().css("visibility") !== "visible") {
+      if (
+        isLayerStillAttached() &&
+        layerImage.node?.().css("visibility") !== "visible"
+      ) {
         layerImage.visible(false);
       }
     }
@@ -5900,6 +6017,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   isUnmounted = true;
+  abortPendingSnaps();
   window.removeEventListener("mouseup", handleWindowMouseUp, true);
   window.removeEventListener("blur", handleWindowBlur);
   window.removeEventListener("keydown", handleWindowKeyDown);
