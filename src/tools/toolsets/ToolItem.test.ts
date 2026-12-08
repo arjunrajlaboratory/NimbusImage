@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { mount } from "@vue/test-utils";
+import { enableAutoUnmount, mount } from "@vue/test-utils";
 
 vi.mock("@/store", () => ({
   default: {
@@ -68,10 +68,10 @@ const baseTool = {
   values: {},
 } as any;
 
-const mountedWrappers: ReturnType<typeof mount>[] = [];
+enableAutoUnmount(afterEach);
 
 function mountComponent(props = {}) {
-  const wrapper = mount(ToolItem, {
+  return mount(ToolItem, {
     props: {
       tool: baseTool,
       ...props,
@@ -83,16 +83,9 @@ function mountComponent(props = {}) {
       },
     },
   });
-  mountedWrappers.push(wrapper);
-  return wrapper;
 }
 
 describe("ToolItem", () => {
-  afterEach(() => {
-    while (mountedWrappers.length > 0) {
-      mountedWrappers.pop()!.unmount();
-    }
-  });
   beforeEach(() => {
     vi.clearAllMocks();
     (store as any).selectedTool = null;
