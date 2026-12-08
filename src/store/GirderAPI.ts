@@ -394,7 +394,11 @@ export default class GirderAPI {
     const url = new URL(
       `${this.client.apiRoot}/item/${toId(image.item)}/tiles/zxy`,
     );
-    url.searchParams.set("encoding", "PNG");
+    // Display tiles are opaque (edge=crop, black-to-color palette), so JPEG at
+    // q=90 with 4:4:4 subsampling avoids chroma bleed while cutting encode CPU and bytes.
+    url.searchParams.set("encoding", "JPEG");
+    url.searchParams.set("jpegQuality", "90");
+    url.searchParams.set("jpegSubsampling", "0");
     const style = <ITileOptionsBands>(
       toStyle(color, contrast, hist, layer, ds, image)
     );
