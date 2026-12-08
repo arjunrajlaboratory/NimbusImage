@@ -2567,6 +2567,28 @@ describe("ImageViewer", () => {
   // ---- 13. _setTileUrls ----
 
   describe("_setTileUrls", () => {
+    // Model GeoJS's `tileLayer.baseQuad` property: any write invokes `_update()`
+    // immediately (which enqueues tiles outside the batched `map.draw()`).
+    function attachBaseQuadSetter(layer: any, initialValue: any = undefined) {
+      let current = initialValue;
+      const onWrite = vi.fn();
+      const _update = vi.fn();
+      layer._update = _update;
+      Object.defineProperty(layer, "baseQuad", {
+        configurable: true,
+        enumerable: true,
+        get() {
+          return current;
+        },
+        set(value) {
+          current = value;
+          onWrite(value);
+          _update();
+        },
+      });
+      return { onWrite, _update };
+    }
+
     it("assigns unrolled tile URLs and skips histogram fetch when hist is ready", () => {
       wrapper = mountComponent();
       vi.clearAllMocks();
@@ -2642,9 +2664,12 @@ describe("ImageViewer", () => {
 
       const map = mockMap();
       const imageLayers: ReturnType<typeof mockLayer>[] = [];
+      const baseQuadTrackers: ReturnType<typeof attachBaseQuadSetter>[] = [];
       const stack: ReturnType<typeof createLayerStackImage>[] = [];
       for (let i = 0; i < 4; i++) {
         const fullLayer = mockLayer();
+        delete fullLayer.setFrameQuad;
+        baseQuadTrackers.push(attachBaseQuadSetter(fullLayer));
         const adjLayer = mockLayer();
         imageLayers.push(fullLayer, adjLayer);
         stack.push(
@@ -2677,6 +2702,8 @@ describe("ImageViewer", () => {
         const adjLayer = imageLayers[i * 2 + 1];
         expect(adjLayer.reset).toHaveBeenCalledTimes(1);
         expect(adjLayer.map().draw).not.toHaveBeenCalled();
+        expect(baseQuadTrackers[i].onWrite).not.toHaveBeenCalled();
+        expect(baseQuadTrackers[i]._update).not.toHaveBeenCalled();
       }
     });
 
@@ -2741,7 +2768,7 @@ describe("ImageViewer", () => {
       expect(adjCss).toHaveBeenLastCalledWith("visibility", "visible");
     });
 
-    it("skips setFrameQuad for a single-frame dataset across multiple channels", () => {
+    it("skips setFrameQuad and avoids baseQuad writes for a single-frame dataset across multiple channels", () => {
       mockedStore.dataset = {
         id: "single-frame-dataset",
         name: "Single Frame",
@@ -2757,10 +2784,15 @@ describe("ImageViewer", () => {
 
       const map = mockMap();
       const imageLayers: ReturnType<typeof mockLayer>[] = [];
+      const baseQuadTrackers: ReturnType<typeof attachBaseQuadSetter>[] = [];
       const stack: ReturnType<typeof createLayerStackImage>[] = [];
       for (let i = 0; i < 4; i++) {
         const fullLayer = mockLayer();
         delete fullLayer.setFrameQuad;
+        // Cover both fresh GeoJS layers (baseQuad === undefined) and already-cleared layers (null).
+        baseQuadTrackers.push(
+          attachBaseQuadSetter(fullLayer, i % 2 === 0 ? undefined : null),
+        );
         const adjLayer = mockLayer();
         imageLayers.push(fullLayer, adjLayer);
         stack.push(
@@ -2787,7 +2819,8 @@ describe("ImageViewer", () => {
       for (let i = 0; i < 4; i++) {
         const fullLayer = imageLayers[i * 2];
         expect(fullLayer.setFrameQuad).toBeUndefined();
-        expect(fullLayer.baseQuad).toBeNull();
+        expect(baseQuadTrackers[i].onWrite).not.toHaveBeenCalled();
+        expect(baseQuadTrackers[i]._update).not.toHaveBeenCalled();
         expect(fullLayer._imageUrls).toEqual(stack[i].fullUrls);
       }
       expect(map.draw).toHaveBeenCalledTimes(1);
@@ -2861,6 +2894,7 @@ describe("ImageViewer", () => {
 
       const fullLayer = mockLayer();
       delete fullLayer.setFrameQuad;
+      const baseQuadTracker = attachBaseQuadSetter(fullLayer);
       const adjLayer = mockLayer();
       mockedStore.maps = [
         {
@@ -2890,6 +2924,8 @@ describe("ImageViewer", () => {
       mockedSetFrameQuad.mockClear();
       mockedCancelFrameQuad.mockClear();
       layerSetFrameQuad.mockClear();
+      baseQuadTracker.onWrite.mockClear();
+      baseQuadTracker._update.mockClear();
 
       mockedStore.dataset = {
         id: "single-frame",
@@ -2910,8 +2946,28 @@ describe("ImageViewer", () => {
       expect(mockedSetFrameQuad).not.toHaveBeenCalled();
       expect(layerSetFrameQuad).not.toHaveBeenCalled();
       expect(mockedCancelFrameQuad).toHaveBeenCalledWith(fullLayer);
+      expect(baseQuadTracker.onWrite).toHaveBeenCalledTimes(1);
+      expect(baseQuadTracker.onWrite).toHaveBeenCalledWith(null);
+      expect(baseQuadTracker._update).toHaveBeenCalledTimes(1);
       expect(fullLayer.baseQuad).toBeNull();
       expect(fullLayer.setFrameQuad).toBeUndefined();
+
+      // A subsequent single-frame URL update must not re-write baseQuad once cleared.
+      baseQuadTracker.onWrite.mockClear();
+      baseQuadTracker._update.mockClear();
+      const nextSingleLsi = createLayerStackImage({
+        singleFrame: 0,
+        urls: ["http://localhost/api/v1/tile/single-2/{z}/{x}/{y}"],
+        fullUrls: ["http://localhost/api/v1/tile/single-2/{z}/{x}/{y}?full=1"],
+      });
+      (wrapper.vm as any)._setTileUrls(
+        [nextSingleLsi],
+        0,
+        nextSingleLsi.images[0],
+        0,
+      );
+      expect(baseQuadTracker.onWrite).not.toHaveBeenCalled();
+      expect(baseQuadTracker._update).not.toHaveBeenCalled();
     });
 
     it("handles datasets with undefined xy/z/time gracefully without invoking setFrameQuad", () => {

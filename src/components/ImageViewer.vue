@@ -2165,7 +2165,12 @@ function requestLayerHistogram(layer: ILayerStackImage["layer"]) {
 function clearLayerFrameQuad(layer: IGeoJSOsmLayer) {
   cancelFrameQuad(layer);
   delete layer.setFrameQuad;
-  layer.baseQuad = null;
+  // GeoJS's `baseQuad` setter immediately invokes `_update()`, which queues
+  // tile fetches before the batched `map.draw()`. Only clear when a quad was
+  // actually set.
+  if (layer.baseQuad !== null && layer.baseQuad !== undefined) {
+    layer.baseQuad = null;
+  }
 }
 
 /**
@@ -2256,7 +2261,10 @@ function _setTileUrls(
         ) {
           if (!hasMultipleFrames) {
             clearLayerFrameQuad(fullLayer);
-          } else {
+          } else if (
+            fullLayer.baseQuad !== null &&
+            fullLayer.baseQuad !== undefined
+          ) {
             fullLayer.baseQuad = null;
           }
         } else {
