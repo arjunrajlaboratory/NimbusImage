@@ -8646,6 +8646,81 @@ describe("AnnotationViewer", () => {
           expect.objectContaining({ toolConfiguration: snapTool }),
         );
       });
+
+      it("temporarily enables a lazy-hidden fullLayer for snapping and hides it again afterwards", async () => {
+        const snapTool = {
+          id: "snap1",
+          type: "snap",
+          values: {
+            snapTo: { value: "circleToDot" },
+            annotation: { coordinateAssignments: { layer: "layer1" } },
+          },
+        };
+        mockedStore.selectedTool = {
+          configuration: snapTool,
+          state: {},
+        } as any;
+
+        let isVisible = false;
+        let cssVisibility = "hidden";
+        const idleCallbacks: Function[] = [];
+        const fullLayer = {
+          visible: vi.fn((v?: boolean) => {
+            if (v !== undefined) isVisible = v;
+            return isVisible;
+          }),
+          node: vi.fn(() => ({
+            css: vi.fn((prop: string, val?: string) => {
+              if (prop === "visibility" && val !== undefined) {
+                cssVisibility = val;
+              }
+              return cssVisibility;
+            }),
+          })),
+          onIdle: vi.fn((cb: Function) => idleCallbacks.push(cb)),
+          draw: vi.fn(),
+        };
+        let finishScreenshot!: (canvas: any) => void;
+        const mapentry = {
+          imageLayers: [fullLayer, {}],
+          map: {
+            screenshot: vi.fn(() => {
+              // Layer must be GeoJS-visible when GeoJS screenshots it
+              expect(fullLayer.visible()).toBe(true);
+              expect(cssVisibility).toBe("hidden");
+              return new Promise((resolve) => (finishScreenshot = resolve));
+            }),
+          },
+        };
+        wrapper = mountComponent({ maps: [mapentry] });
+        (mockedStore.getLayerIndexFromId as any).mockReturnValueOnce(0);
+        const { snapCoordinates } = await import("@/utils/itk");
+        (snapCoordinates as any).mockResolvedValueOnce([{ x: 1, y: 2 }]);
+
+        const done = (wrapper.vm as any).addAnnotationFromSnapping(
+          mockGeoJSAnnotation("point"),
+        );
+        expect(fullLayer.visible).toHaveBeenCalledWith(true);
+        expect(idleCallbacks).toHaveLength(1);
+        expect(mapentry.map.screenshot).not.toHaveBeenCalled();
+
+        idleCallbacks[0]();
+        await Promise.resolve();
+        expect(fullLayer.draw).toHaveBeenCalledTimes(1);
+        expect(mapentry.map.screenshot).toHaveBeenCalledWith(
+          fullLayer,
+          "canvas",
+        );
+
+        finishScreenshot({
+          toBlob: (callback: (blob: any) => void) =>
+            callback({ arrayBuffer: async () => new ArrayBuffer(4) }),
+        });
+        await done;
+
+        expect(fullLayer.visible).toHaveBeenLastCalledWith(false);
+        expect(fullLayer.visible()).toBe(false);
+      });
     });
 
     describe("onUnrollChanged", () => {

@@ -2173,13 +2173,26 @@ function _setTileUrls(
 ) {
   const mapentry = maps.value[mllidx];
   const pendingLayers: {
-    layer: ILayerStackImage["layer"];
     fullLayer: IGeoJSOsmLayer;
     adjLayer: IGeoJSOsmLayer;
     fullUrls: (string | undefined)[];
     urls: (string | undefined)[];
-    adjUrlsChanged: boolean;
   }[] = [];
+
+  const initFrameQuad = (
+    fullLayer: IGeoJSOsmLayer,
+    baseQuadOptions: NonNullable<ILayerStackImage["baseQuadOptions"]>,
+    frame: number,
+  ) => {
+    const progressObject = { progress: 0, total: 0 };
+    setFrameQuad(someImage.tileinfo, fullLayer, baseQuadOptions, {
+      progress: (status: ISetQuadStatus) => {
+        progressObject.progress = status.loadedCount;
+        progressObject.total = status.totalToLoad;
+      },
+    });
+    fullLayer.setFrameQuad?.(frame);
+  };
 
   mll.forEach(
     (
@@ -2196,31 +2209,90 @@ function _setTileUrls(
         if (!hist && images.length) {
           requestLayerHistogram(layer);
         }
-        if (singleFrame !== null && fullLayer.setFrameQuad) {
-          fullLayer.setFrameQuad(singleFrame);
+        const hasLoadedFrameQuad =
+          singleFrame !== null &&
+          Boolean(fullLayer.setFrameQuad) &&
+          fullLayer.setFrameQuad?.status?.loaded !== false;
+        if (layer.visible && hasLoadedFrameQuad) {
+          fullLayer.setFrameQuad!(singleFrame);
           fullLayer.visible(true);
-          fullLayer
-            .node()
-            .css("visibility", layer.visible ? "visible" : "hidden");
-          adjLayer.node().css("visibility", "hidden");
+          fullLayer.node().css("visibility", "visible");
         } else {
+          // Disable before mutating baseQuad so GeoJS skips _update().
           fullLayer.visible(false);
+          fullLayer.node().css("visibility", "hidden");
+          if (singleFrame !== null && fullLayer.setFrameQuad) {
+            fullLayer.setFrameQuad(singleFrame);
+          }
         }
         adjLayer.visible(false);
         adjLayer.node().css("visibility", "hidden");
         return;
       }
       generateFilterURL(layerIndex, layer.contrast, layer.color, hist);
-      fullLayer.visible(true);
-      adjLayer.visible(true);
-      // use css visibility so that geojs will still load tiles when not
-      // visible.
+
       const layerImageUrls = fullLayer._imageUrls;
-      if (
+      const hadFullUrls = Boolean(layerImageUrls?.length);
+      const fullUrlsChanged =
         !layerImageUrls ||
         fullUrls.length !== layerImageUrls.length ||
-        fullUrls.some((url, idx) => url !== layerImageUrls[idx])
-      ) {
+        fullUrls.some((url, idx) => url !== layerImageUrls[idx]);
+
+      const adjImageUrls = adjLayer._imageUrls;
+      const adjUrlsChanged =
+        !adjImageUrls ||
+        urls.length !== adjImageUrls.length ||
+        urls.some((url, idx) => url !== adjImageUrls[idx]);
+
+      if (!layer.visible) {
+        // Hide both layers BEFORE mutating URLs or baseQuad so GeoJS skips
+        // _update() and fetches zero tiles for toggled-off channels, while
+        // still updating URLs/reset so toggling the channel back on never
+        // flashes stale tiles.
+        fullLayer.visible(false);
+        adjLayer.visible(false);
+        fullLayer.node().css("visibility", "hidden");
+        adjLayer.node().css("visibility", "hidden");
+        if (fullUrlsChanged) {
+          fullLayer._imageUrls = fullUrls;
+          fullLayer.reset();
+          if (fullUrls.length !== 1 || singleFrame === null) {
+            fullLayer.baseQuad = null;
+          } else if (fullLayer.setFrameQuad) {
+            fullLayer.setFrameQuad(singleFrame);
+          }
+        }
+        if (adjUrlsChanged) {
+          adjLayer._imageUrls = urls;
+          adjLayer.reset();
+        }
+        return;
+      }
+
+      // Only enable fullLayer when it serves as a transient fallback while
+      // adjLayer reloads:
+      // - Case A: contrast/color change on the same frame (instant SVG #recolor)
+      // - Case B: multi-frame change with a loaded setFrameQuad baseQuad atlas
+      // - Or preserve an already-active fallback while adjLayer is still loading
+      // Otherwise keep fullLayer.visible(false) so 100% of sockets go to adjLayer
+      // and subsequent pans/zooms never fetch hidden fullLayer tiles.
+      const hasLoadedFrameQuad =
+        fullUrls.length === 1 &&
+        singleFrame !== null &&
+        Boolean(fullLayer.setFrameQuad) &&
+        fullLayer.setFrameQuad?.status?.loaded !== false;
+      const shouldShowFullLayer =
+        (adjUrlsChanged && !fullUrlsChanged && hadFullUrls) ||
+        (hasLoadedFrameQuad && (adjUrlsChanged || fullUrlsChanged)) ||
+        (fullLayer.visible() === true && !adjLayer.idle);
+
+      if (!shouldShowFullLayer) {
+        // Disable fullLayer BEFORE updating baseQuad so GeoJS's baseQuad
+        // setter (which invokes _update()) cannot trigger fullLayer fetches.
+        fullLayer.visible(false);
+      }
+
+      if (fullUrlsChanged) {
         fullLayer._imageUrls = fullUrls;
         fullLayer.reset();
         // or max-merge
@@ -2228,33 +2300,34 @@ function _setTileUrls(
           fullLayer.baseQuad = null;
         } else {
           if (!fullLayer.setFrameQuad) {
-            const progessObject = { progress: 0, total: 0 };
-            setFrameQuad(someImage.tileinfo, fullLayer, baseQuadOptions, {
-              progress: (status: ISetQuadStatus) => {
-                progessObject.progress = status.loadedCount;
-                progessObject.total = status.totalToLoad;
-              },
-            });
+            initFrameQuad(fullLayer, baseQuadOptions, singleFrame);
+          } else {
+            fullLayer.setFrameQuad(singleFrame);
           }
-          fullLayer.setFrameQuad!(singleFrame);
         }
+      } else if (
+        fullUrls.length === 1 &&
+        singleFrame !== null &&
+        !fullLayer.setFrameQuad
+      ) {
+        initFrameQuad(fullLayer, baseQuadOptions, singleFrame);
       }
-      const adjImageUrls = adjLayer._imageUrls;
-      const adjUrlsChanged =
-        !adjImageUrls ||
-        urls.length !== adjImageUrls.length ||
-        urls.some((url, idx) => url !== adjImageUrls[idx]);
+
+      if (shouldShowFullLayer) {
+        fullLayer.visible(true);
+      }
+
       if (adjUrlsChanged) {
         adjLayer._imageUrls = urls;
         adjLayer.reset();
       }
+      adjLayer.visible(true);
+
       pendingLayers.push({
-        layer,
         fullLayer,
         adjLayer,
         fullUrls,
         urls,
-        adjUrlsChanged,
       });
     },
   );
@@ -2268,34 +2341,37 @@ function _setTileUrls(
   // finishes loading.
   mapentry.map.draw();
 
-  for (const {
-    layer,
-    fullLayer,
-    adjLayer,
-    fullUrls,
-    urls,
-    adjUrlsChanged,
-  } of pendingLayers) {
-    if (adjUrlsChanged) {
+  for (const { fullLayer, adjLayer, fullUrls, urls } of pendingLayers) {
+    if (adjLayer.idle) {
+      // adjLayer is already ready: disable fullLayer so subsequent pans/zooms
+      // fetch zero fullLayer tiles.
+      fullLayer.visible(false);
+      fullLayer.node().css("visibility", "hidden");
+      adjLayer.node().css("visibility", "visible");
+    } else {
+      const showFullFallback = fullLayer.visible() === true;
+      fullLayer
+        .node()
+        .css("visibility", showFullFallback ? "visible" : "hidden");
+      adjLayer
+        .node()
+        .css("visibility", showFullFallback ? "hidden" : "visible");
       adjLayer.onIdle(() => {
         if (
           fullUrls.every((url, idx) => url === fullLayer._imageUrls?.[idx]) &&
           urls.every((url, idx) => url === adjLayer._imageUrls?.[idx])
         ) {
+          fullLayer.visible(false);
           fullLayer.node().css("visibility", "hidden");
           adjLayer
             .node()
-            .css("visibility", layer.visible ? "visible" : "hidden");
+            .css(
+              "visibility",
+              adjLayer.visible() === true ? "visible" : "hidden",
+            );
         }
       });
     }
-    const idle = adjLayer.idle;
-    fullLayer
-      .node()
-      .css("visibility", !idle && layer.visible ? "visible" : "hidden");
-    adjLayer
-      .node()
-      .css("visibility", idle && layer.visible ? "visible" : "hidden");
   }
 }
 
@@ -2431,12 +2507,18 @@ function draw() {
       if (toRaw(readyLayers.value) !== localReadyLayers) {
         return;
       }
-      if (fullLayer.idle && adjLayer.idle) {
+      if (
+        (fullLayer.idle || fullLayer.visible() !== true) &&
+        (adjLayer.idle || adjLayer.visible() !== true)
+      ) {
         readyLayers.value.splice(capturedIdx, 1, true);
       }
     };
-    fullLayer.onIdle(setReady);
-    adjLayer.onIdle(setReady);
+    setReady();
+    if (!readyLayers.value[capturedIdx]) {
+      fullLayer.onIdle(setReady);
+      adjLayer.onIdle(setReady);
+    }
   }
 }
 

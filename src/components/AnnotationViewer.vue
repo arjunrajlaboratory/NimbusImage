@@ -3478,6 +3478,11 @@ async function addAnnotationFromGeoJsAnnotation(annotation: IGeoJSAnnotation) {
   await createAnnotationFromTool(coordinates, toolConfiguration);
 }
 
+// Reference count of overlapping snapping screenshots that temporarily enabled
+// a lazy-hidden fullLayer (`imageLayers[layerIndex * 2]`) so we only restore
+// `visible(false)` once the last concurrent snap finishes.
+const snapVisibleFullLayerCount = new WeakMap<object, number>();
+
 async function addAnnotationFromSnapping(annotation: IGeoJSAnnotation) {
   if (!annotation || props.maps.length !== 1) {
     return;
@@ -3504,7 +3509,46 @@ async function addAnnotationFromSnapping(annotation: IGeoJSAnnotation) {
   if (!layerImage) {
     return;
   }
-  const canvas = await mapentry.map.screenshot(layerImage, "canvas");
+  // `fullLayer` is kept `visible(false)` when idle to avoid duplicate tile
+  // fetches on pan/zoom; GeoJS `map.screenshot` skips layers with
+  // `visible() === false`, so temporarily enable it (while keeping CSS
+  // `visibility: hidden` to avoid flashing grayscale over `adjLayer`).
+  const hadSnapHold = (snapVisibleFullLayerCount.get(layerImage) ?? 0) > 0;
+  const wasHidden =
+    typeof layerImage.visible === "function" && layerImage.visible() !== true;
+  const shouldManageVisibility = wasHidden || hadSnapHold;
+  let canvas: HTMLCanvasElement;
+  if (shouldManageVisibility) {
+    snapVisibleFullLayerCount.set(
+      layerImage,
+      (snapVisibleFullLayerCount.get(layerImage) ?? 0) + 1,
+    );
+  }
+  try {
+    if (shouldManageVisibility) {
+      if (wasHidden) {
+        layerImage.node?.().css("visibility", "hidden");
+        layerImage.visible(true);
+      }
+      if (typeof layerImage.onIdle === "function") {
+        await new Promise<void>((resolve) => layerImage.onIdle(resolve));
+      }
+      layerImage.draw?.();
+    }
+    canvas = await mapentry.map.screenshot(layerImage, "canvas");
+  } finally {
+    if (shouldManageVisibility) {
+      const remaining = (snapVisibleFullLayerCount.get(layerImage) ?? 1) - 1;
+      if (remaining <= 0) {
+        snapVisibleFullLayerCount.delete(layerImage);
+        if (layerImage.node?.().css("visibility") !== "visible") {
+          layerImage.visible(false);
+        }
+      } else {
+        snapVisibleFullLayerCount.set(layerImage, remaining);
+      }
+    }
+  }
   const blob: Blob | null = await new Promise((r) => canvas.toBlob(r));
   if (!blob) {
     return;
