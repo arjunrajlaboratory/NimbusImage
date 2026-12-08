@@ -643,7 +643,6 @@ export enum ScalebarMode {
 <script setup lang="ts">
 import { ref, computed, watch, markRaw } from "vue";
 import TagPicker from "@/components/TagPicker.vue";
-// eslint-disable-next-line @typescript-eslint/no-unused-vars
 import MovieDialog from "@/components/MovieDialog.vue";
 import ColorPickerMenu from "@/components/ColorPickerMenu.vue";
 import store from "@/store";

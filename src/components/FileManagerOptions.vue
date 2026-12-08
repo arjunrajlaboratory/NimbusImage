@@ -174,7 +174,7 @@ import store from "@/store";
 import girderResources from "@/store/girderResources";
 import { IGirderFolder, IGirderSelectAble } from "@/girder";
 import { downloadToClient } from "@/utils/download";
-import AddToProjectDialog from "@/components/AddToProjectDialog.vue"; // eslint-disable-line @typescript-eslint/no-unused-vars
+import AddToProjectDialog from "@/components/AddToProjectDialog.vue";
 
 // Async import to break the circular dependency:
 // FileManagerOptions -> GirderLocationChooser -> CustomFileManager -> FileManagerOptions

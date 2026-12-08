@@ -276,7 +276,7 @@ describe("RenderCoverageIndicator", () => {
     const label = wrapper.find(".render-coverage__label");
     expect(label.text()).toBe("Raster overview");
     expect(wrapper.find(".render-coverage__fill").attributes("style")).toBe(
-      "width: 100.0%;",
+      "width: 100%;",
     );
     const title = label.attributes("title");
     expect(title).toContain("raster overview");
@@ -313,7 +313,7 @@ describe("RenderCoverageIndicator", () => {
     const label = wrapper.find(".render-coverage__label");
     expect(label.text()).toBe("Raster overview");
     expect(wrapper.find(".render-coverage__fill").attributes("style")).toBe(
-      "width: 100.0%;",
+      "width: 100%;",
     );
     expect(label.attributes("title")).toContain("raster overview");
   });
@@ -356,7 +356,7 @@ describe("RenderCoverageIndicator", () => {
     const label = wrapper.find(".render-coverage__label");
     expect(label.text()).toBe("No annotations in view");
     expect(wrapper.find(".render-coverage__fill").attributes("style")).toBe(
-      "width: 0.0%;",
+      "width: 0%;",
     );
     expect(label.attributes("title")).toContain("only a subset is drawn");
   });
@@ -371,7 +371,7 @@ describe("RenderCoverageIndicator", () => {
     const label = wrapper.find(".render-coverage__label");
     expect(label.text()).toBe("No annotations in view");
     expect(wrapper.find(".render-coverage__fill").attributes("style")).toBe(
-      "width: 0.0%;",
+      "width: 0%;",
     );
     expect(label.attributes("title")).toContain("only a subset is drawn");
   });

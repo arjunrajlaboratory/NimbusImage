@@ -6,19 +6,10 @@ overrides:
   "uc.micro": "2.0.0"
   # GHSA-52cp-r559-cp3m (high), GHSA-h67p-54hq-rp68, GHSA-mh29-5h37-fv8m:
   # merge-key DoS and prototype pollution, all patched in the 3.x line at
-  # 3.15.0. Two consumers are stuck on js-yaml 3: yaml-front-matter (^3.14.1)
-  # and xmlbuilder2@3.0.2, which pins 3.14.0 exactly and so cannot float on
-  # its own. Scoped to the 3.x range so js-yaml 4 build-tool consumers and
-  # the direct js-yaml 5 dependency retain their own APIs.
-  #
-  # This clears `pnpm audit`, but note what it does NOT reach: the copy that
-  # actually ships to the browser is inlined inside vtk.js@29.4.2's prebuilt
-  # vtk.js (pulled in by geojs > geo.lean.js), so no js-yaml version override
-  # can touch it. Confirmed via a --sourcemap build: the bundled YAML reader
-  # maps to vtk.js@29.4.2/vtk.js, and the output is byte-identical with and
-  # without this override. That code is only exploitable by parsing untrusted
-  # YAML through xmlbuilder2's reader, which this app never does.
-  "js-yaml@3": "3.15.0"
+  # 3.15.0. Keeps the remaining dev-only js-yaml 3 consumer (yaml-front-matter,
+  # ^3.14.1) on >=3.15.0 while leaving js-yaml 4 consumers (e.g. xmlbuilder2@4)
+  # and the direct js-yaml 5 dependency on their own major lines.
+  "js-yaml@3": "^3.15.0"
 
   # --- Transitive security advisories (pnpm audit) -------------------------
   # Every entry below is a same-major bump of a package we do not depend on
@@ -37,16 +28,14 @@ overrides:
   #                  itk-wasm > @itk-wasm/dam, the CLI data fetcher.
   #   brace-expansion  one advisory wants 5.x; the tree has 1.x/2.x under
   #                  @kitware/vtk.js > shelljs > glob > minimatch.
-  #   webpack, @babel/core  overrides measurably do not take effect — both are
-  #                  peer-resolved under vtk.js / worker-loader and stay at
-  #                  5.89.0 / 7.23.7. Omitted rather than left as no-ops.
+  #   webpack        override measurably does not take effect — peer-resolved
+  #                  under worker-loader and stays at 5.89.0. Omitted rather
+  #                  than left as a no-op.
   #
-  # Caveat worth keeping in mind (see the js-yaml note above): a clean
-  # `pnpm audit` means the dependency graph moved, not necessarily that the
-  # shipped bundle did. Packages reached through geojs/vtk.js prebuilt files
-  # may still carry inlined copies.
-  # @babel/runtime takes effect (geojs > vtk.js); @babel/core does not — see above.
-  "@babel/runtime": "^7.26.10"
+  # Caveat worth keeping in mind: a clean `pnpm audit` means the dependency
+  # graph moved, not necessarily that the shipped bundle did. Packages reached
+  # through prebuilt third-party bundles (e.g. geojs/vtk.js) may still carry
+  # inlined copies.
   "ajv@6": "^6.14.0"
   "brace-expansion@1": "^1.1.16"
   "brace-expansion@2": "^2.1.2"
@@ -63,7 +52,6 @@ overrides:
   "micromatch": "^4.0.8"
   "minimatch@3": "^3.1.4"
   "minimatch@5": "^5.1.8"
-  "minimatch@9": "^9.0.7"
   "picomatch@2": "^2.3.2"
   "picomatch@4": "^4.0.4"
   "postcss": "^8.5.18"
@@ -77,7 +65,6 @@ overrides:
   "ws": "^8.21.0"
   "yaml": "^2.8.3"
 patchedDependencies:
-  "@girder/components@4.0.0": patches/@girder__components.patch
   "d3@3.5.17": patches/d3@3.5.17.patch
   "mousetrap@1.6.5": patches/mousetrap@1.6.5.patch
 # pnpm 10+ blocks dependency build scripts by default (pnpm 9 ran them).

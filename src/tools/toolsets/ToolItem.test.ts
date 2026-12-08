@@ -1,5 +1,5 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
-import { mount } from "@vue/test-utils";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { enableAutoUnmount, mount } from "@vue/test-utils";
 
 vi.mock("@/store", () => ({
   default: {
@@ -67,6 +67,8 @@ const baseTool = {
   template: { name: "test" },
   values: {},
 } as any;
+
+enableAutoUnmount(afterEach);
 
 function mountComponent(props = {}) {
   return mount(ToolItem, {
