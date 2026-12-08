@@ -311,7 +311,10 @@ import {
   TToolState,
 } from "../store/model";
 import setFrameQuad, { cancelFrameQuad } from "@/utils/setFrameQuad";
-import { hasFullLayerHold } from "@/utils/fullLayerHold";
+import {
+  hasFullLayerHold,
+  notifyFullLayerTeardown,
+} from "@/utils/fullLayerHold";
 
 import AnnotationViewer from "@/components/AnnotationViewer.vue";
 import ConnectionActionPanel from "@/components/ConnectionActionPanel.vue";
@@ -1698,7 +1701,10 @@ function updateUnrollLabels() {
 }
 
 function cancelMapImageLayerQuads(mapentry: IMapEntry | undefined) {
-  mapentry?.imageLayers?.forEach((layer) => cancelFrameQuad(layer));
+  mapentry?.imageLayers?.forEach((layer) => {
+    cancelFrameQuad(layer);
+    notifyFullLayerTeardown(layer);
+  });
 }
 
 function _setupMap(
@@ -2023,6 +2029,7 @@ function _setupTileLayers(
   ) {
     const removedLayer = mapentry.imageLayers.pop()!;
     cancelFrameQuad(removedLayer);
+    notifyFullLayerTeardown(removedLayer);
     map.deleteLayer(removedLayer);
   }
   mapentry.baseLayerIndex = baseLayerIndex;

@@ -6,6 +6,7 @@ import { IGeoJSOsmLayer } from "@/store/model";
 // ImageViewer wants it lazily disabled. Keyed by `toRaw(layer)` so reactive
 // proxies from Vuex/props and raw GeoJS layer instances share the same entry.
 const fullLayerHoldCounts = new WeakMap<object, number>();
+const fullLayerTeardownCallbacks = new WeakMap<object, Set<() => void>>();
 
 function rawLayerKey(layer: IGeoJSOsmLayer): object {
   return toRaw(layer);
@@ -31,4 +32,37 @@ export function releaseFullLayerHold(layer: IGeoJSOsmLayer): number {
 
 export function hasFullLayerHold(layer: IGeoJSOsmLayer): boolean {
   return (fullLayerHoldCounts.get(rawLayerKey(layer)) ?? 0) > 0;
+}
+
+export function registerFullLayerTeardown(
+  layer: IGeoJSOsmLayer,
+  cb: () => void,
+): () => void {
+  const key = rawLayerKey(layer);
+  let callbacks = fullLayerTeardownCallbacks.get(key);
+  if (!callbacks) {
+    callbacks = new Set();
+    fullLayerTeardownCallbacks.set(key, callbacks);
+  }
+  callbacks.add(cb);
+  return () => {
+    const current = fullLayerTeardownCallbacks.get(key);
+    if (!current) {
+      return;
+    }
+    current.delete(cb);
+    if (current.size === 0) {
+      fullLayerTeardownCallbacks.delete(key);
+    }
+  };
+}
+
+export function notifyFullLayerTeardown(layer: IGeoJSOsmLayer): void {
+  const key = rawLayerKey(layer);
+  const callbacks = fullLayerTeardownCallbacks.get(key);
+  if (!callbacks) {
+    return;
+  }
+  fullLayerTeardownCallbacks.delete(key);
+  Array.from(callbacks).forEach((cb) => cb());
 }
