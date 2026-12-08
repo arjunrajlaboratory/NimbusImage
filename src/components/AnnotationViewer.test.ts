@@ -8596,15 +8596,64 @@ describe("AnnotationViewer", () => {
     });
 
     describe("addAnnotationFromSnapping", () => {
-      it("creates the annotation with the tool it was drawn with, even if the selection changes during the snap", async () => {
-        const snapTool = {
-          id: "snap1",
-          type: "snap",
-          values: {
-            snapTo: { value: "circleToDot" },
-            annotation: { coordinateAssignments: { layer: "layer1" } },
-          },
+      const snapTool = {
+        id: "snap1",
+        type: "snap",
+        values: {
+          snapTo: { value: "circleToDot" },
+          annotation: { coordinateAssignments: { layer: "layer1" } },
+        },
+      };
+
+      const makeCanvas = () => ({
+        toBlob: (callback: (blob: any) => void) =>
+          callback({ arrayBuffer: async () => new ArrayBuffer(4) }),
+      });
+
+      const makeSnapFullLayer = (opts?: {
+        initialVisible?: boolean;
+        initialCssVisibility?: string;
+        imageUrls?: string[];
+        syncIdle?: boolean;
+      }) => {
+        let isVisible = opts?.initialVisible ?? false;
+        let cssVisibility = opts?.initialCssVisibility ?? "hidden";
+        const idleCallbacks: Function[] = [];
+        const fullLayer: any = {
+          _imageUrls: opts?.imageUrls,
+          visible: vi.fn((v?: boolean) => {
+            if (v !== undefined) isVisible = v;
+            return isVisible;
+          }),
+          node: vi.fn(() => ({
+            css: vi.fn((prop: string, val?: string) => {
+              if (prop === "visibility" && val !== undefined) {
+                cssVisibility = val;
+              }
+              return cssVisibility;
+            }),
+          })),
+          onIdle: vi.fn((cb: Function) => {
+            if (opts?.syncIdle) {
+              cb();
+            } else {
+              idleCallbacks.push(cb);
+            }
+          }),
+          draw: vi.fn(),
         };
+        return {
+          fullLayer,
+          idleCallbacks,
+          getCssVisibility: () => cssVisibility,
+        };
+      };
+
+      afterEach(() => {
+        (mockedStore.getLayerIndexFromId as any).mockReturnValue(null);
+      });
+
+      it("creates the annotation with the tool it was drawn with, even if the selection changes during the snap", async () => {
         mockedStore.selectedTool = {
           configuration: snapTool,
           state: {},
@@ -8619,7 +8668,7 @@ describe("AnnotationViewer", () => {
           },
         };
         wrapper = mountComponent({ maps: [mapentry] });
-        (mockedStore.getLayerIndexFromId as any).mockReturnValueOnce(0);
+        (mockedStore.getLayerIndexFromId as any).mockReturnValue(0);
         const { snapCoordinates } = await import("@/utils/itk");
         (snapCoordinates as any).mockResolvedValueOnce([{ x: 1, y: 2 }]);
 
@@ -8628,10 +8677,7 @@ describe("AnnotationViewer", () => {
         );
         // The user deselects the tool while the screenshot is taken
         mockedStore.selectedTool = null;
-        finishScreenshot({
-          toBlob: (callback: (blob: any) => void) =>
-            callback({ arrayBuffer: async () => new ArrayBuffer(4) }),
-        });
+        finishScreenshot(makeCanvas());
         await done;
 
         expect(snapCoordinates).toHaveBeenCalledWith(
@@ -8649,14 +8695,6 @@ describe("AnnotationViewer", () => {
 
       it("temporarily enables a lazy-hidden fullLayer, waits for paint, holds it during capture, and hides it afterwards", async () => {
         const { hasFullLayerHold } = await import("@/utils/fullLayerHold");
-        const snapTool = {
-          id: "snap1",
-          type: "snap",
-          values: {
-            snapTo: { value: "circleToDot" },
-            annotation: { coordinateAssignments: { layer: "layer1" } },
-          },
-        };
         mockedStore.selectedTool = {
           configuration: snapTool,
           state: {},
@@ -8670,25 +8708,8 @@ describe("AnnotationViewer", () => {
             return rafCallbacks.length;
           });
 
-        let isVisible = false;
-        let cssVisibility = "hidden";
-        const idleCallbacks: Function[] = [];
-        const fullLayer: any = {
-          visible: vi.fn((v?: boolean) => {
-            if (v !== undefined) isVisible = v;
-            return isVisible;
-          }),
-          node: vi.fn(() => ({
-            css: vi.fn((prop: string, val?: string) => {
-              if (prop === "visibility" && val !== undefined) {
-                cssVisibility = val;
-              }
-              return cssVisibility;
-            }),
-          })),
-          onIdle: vi.fn((cb: Function) => idleCallbacks.push(cb)),
-          draw: vi.fn(),
-        };
+        const { fullLayer, idleCallbacks, getCssVisibility } =
+          makeSnapFullLayer();
         let finishScreenshot!: (canvas: any) => void;
         const mapentry = {
           imageLayers: [fullLayer, {}],
@@ -8697,14 +8718,14 @@ describe("AnnotationViewer", () => {
               // Layer must be GeoJS-visible and held when GeoJS screenshots it
               expect(fullLayer.visible()).toBe(true);
               expect(hasFullLayerHold(fullLayer)).toBe(true);
-              expect(cssVisibility).toBe("hidden");
+              expect(getCssVisibility()).toBe("hidden");
               return new Promise((resolve) => (finishScreenshot = resolve));
             }),
           },
         };
         try {
           wrapper = mountComponent({ maps: [mapentry] });
-          (mockedStore.getLayerIndexFromId as any).mockReturnValueOnce(0);
+          (mockedStore.getLayerIndexFromId as any).mockReturnValue(0);
           const { snapCoordinates } = await import("@/utils/itk");
           (snapCoordinates as any).mockResolvedValueOnce([{ x: 1, y: 2 }]);
 
@@ -8731,10 +8752,7 @@ describe("AnnotationViewer", () => {
             "canvas",
           );
 
-          finishScreenshot({
-            toBlob: (callback: (blob: any) => void) =>
-              callback({ arrayBuffer: async () => new ArrayBuffer(4) }),
-          });
+          finishScreenshot(makeCanvas());
           await done;
 
           expect(hasFullLayerHold(fullLayer)).toBe(false);
@@ -8747,14 +8765,6 @@ describe("AnnotationViewer", () => {
 
       it("cancels a pending snap if slice or dataset changes while awaiting tiles or screenshot", async () => {
         const { hasFullLayerHold } = await import("@/utils/fullLayerHold");
-        const snapTool = {
-          id: "snap1",
-          type: "snap",
-          values: {
-            snapTo: { value: "circleToDot" },
-            annotation: { coordinateAssignments: { layer: "layer1" } },
-          },
-        };
         mockedStore.selectedTool = {
           configuration: snapTool,
           state: {},
@@ -8771,25 +8781,7 @@ describe("AnnotationViewer", () => {
 
         try {
           // Case 1: Z slice changes while waiting for cold fullLayer tiles
-          let isVisible = false;
-          let cssVisibility = "hidden";
-          const idleCallbacks: Function[] = [];
-          const fullLayer: any = {
-            visible: vi.fn((v?: boolean) => {
-              if (v !== undefined) isVisible = v;
-              return isVisible;
-            }),
-            node: vi.fn(() => ({
-              css: vi.fn((prop: string, val?: string) => {
-                if (prop === "visibility" && val !== undefined) {
-                  cssVisibility = val;
-                }
-                return cssVisibility;
-              }),
-            })),
-            onIdle: vi.fn((cb: Function) => idleCallbacks.push(cb)),
-            draw: vi.fn(),
-          };
+          const { fullLayer, idleCallbacks } = makeSnapFullLayer();
           const mapentry = {
             imageLayers: [fullLayer, {}],
             map: {
@@ -8797,7 +8789,7 @@ describe("AnnotationViewer", () => {
             },
           };
           wrapper = mountComponent({ maps: [mapentry] });
-          (mockedStore.getLayerIndexFromId as any).mockReturnValueOnce(0);
+          (mockedStore.getLayerIndexFromId as any).mockReturnValue(0);
 
           const done1 = (wrapper.vm as any).addAnnotationFromSnapping(
             mockGeoJSAnnotation("point"),
@@ -8816,16 +8808,12 @@ describe("AnnotationViewer", () => {
 
           // Case 2: Dataset changes while screenshot is in flight
           let finishScreenshot!: (canvas: any) => void;
+          const { fullLayer: fullLayer2 } = makeSnapFullLayer({
+            initialVisible: true,
+            syncIdle: true,
+          });
           const mapentry2 = {
-            imageLayers: [
-              {
-                visible: vi.fn().mockReturnValue(true),
-                node: vi.fn(() => ({ css: vi.fn(() => "hidden") })),
-                onIdle: vi.fn((cb: Function) => cb()),
-                draw: vi.fn(),
-              },
-              {},
-            ],
+            imageLayers: [fullLayer2, {}],
             map: {
               screenshot: vi.fn(
                 () => new Promise((resolve) => (finishScreenshot = resolve)),
@@ -8833,7 +8821,7 @@ describe("AnnotationViewer", () => {
             },
           };
           wrapper = mountComponent({ maps: [mapentry2] });
-          (mockedStore.getLayerIndexFromId as any).mockReturnValueOnce(0);
+          (mockedStore.getLayerIndexFromId as any).mockReturnValue(0);
 
           const done2 = (wrapper.vm as any).addAnnotationFromSnapping(
             mockGeoJSAnnotation("point"),
@@ -8846,10 +8834,7 @@ describe("AnnotationViewer", () => {
             ...(originalDataset as any),
             id: "dataset-switched",
           } as any;
-          finishScreenshot({
-            toBlob: (callback: (blob: any) => void) =>
-              callback({ arrayBuffer: async () => new ArrayBuffer(4) }),
-          });
+          finishScreenshot(makeCanvas());
           await done2;
 
           expect(
@@ -8858,6 +8843,275 @@ describe("AnnotationViewer", () => {
         } finally {
           mockedStore.dataset = originalDataset;
           mockedStore.z = originalZ;
+          rafSpy.mockRestore();
+        }
+      });
+
+      it("keeps fullLayer visible across overlapping snaps until the last snap finishes", async () => {
+        const { hasFullLayerHold } = await import("@/utils/fullLayerHold");
+        mockedStore.selectedTool = {
+          configuration: snapTool,
+          state: {},
+        } as any;
+
+        const rafSpy = vi
+          .spyOn(window, "requestAnimationFrame")
+          .mockImplementation((cb: FrameRequestCallback) => {
+            cb(0);
+            return 1;
+          });
+
+        const { fullLayer } = makeSnapFullLayer({ syncIdle: true });
+        const screenshotResolvers: ((canvas: any) => void)[] = [];
+        const mapentry = {
+          imageLayers: [fullLayer, {}],
+          map: {
+            screenshot: vi.fn(
+              () =>
+                new Promise((resolve) => {
+                  screenshotResolvers.push(resolve);
+                }),
+            ),
+          },
+        };
+        try {
+          wrapper = mountComponent({ maps: [mapentry] });
+          (mockedStore.getLayerIndexFromId as any).mockReturnValue(0);
+          const { snapCoordinates } = await import("@/utils/itk");
+          (snapCoordinates as any).mockResolvedValue([{ x: 1, y: 2 }]);
+
+          const snap1 = (wrapper.vm as any).addAnnotationFromSnapping(
+            mockGeoJSAnnotation("point"),
+          );
+          const snap2 = (wrapper.vm as any).addAnnotationFromSnapping(
+            mockGeoJSAnnotation("point"),
+          );
+          await Promise.resolve();
+          await Promise.resolve();
+          expect(screenshotResolvers).toHaveLength(2);
+          expect(hasFullLayerHold(fullLayer)).toBe(true);
+          expect(fullLayer.visible()).toBe(true);
+
+          // First snap finishes: hold count drops from 2 -> 1, layer stays visible
+          screenshotResolvers[0](makeCanvas());
+          await snap1;
+          expect(hasFullLayerHold(fullLayer)).toBe(true);
+          expect(fullLayer.visible()).toBe(true);
+          expect(fullLayer.visible).not.toHaveBeenCalledWith(false);
+
+          // Second snap finishes: hold count drops from 1 -> 0, layer hides
+          screenshotResolvers[1](makeCanvas());
+          await snap2;
+          expect(hasFullLayerHold(fullLayer)).toBe(false);
+          expect(fullLayer.visible()).toBe(false);
+        } finally {
+          rafSpy.mockRestore();
+        }
+      });
+
+      it("releases fullLayerHold and restores visible(false) when screenshot rejects", async () => {
+        const { hasFullLayerHold } = await import("@/utils/fullLayerHold");
+        mockedStore.selectedTool = {
+          configuration: snapTool,
+          state: {},
+        } as any;
+
+        const rafSpy = vi
+          .spyOn(window, "requestAnimationFrame")
+          .mockImplementation((cb: FrameRequestCallback) => {
+            cb(0);
+            return 1;
+          });
+
+        const { fullLayer } = makeSnapFullLayer({ syncIdle: true });
+        const mapentry = {
+          imageLayers: [fullLayer, {}],
+          map: {
+            screenshot: vi.fn().mockRejectedValue(new Error("WebGL lost")),
+          },
+        };
+        try {
+          wrapper = mountComponent({ maps: [mapentry] });
+          (mockedStore.getLayerIndexFromId as any).mockReturnValue(0);
+
+          await expect(
+            (wrapper.vm as any).addAnnotationFromSnapping(
+              mockGeoJSAnnotation("point"),
+            ),
+          ).rejects.toThrow("WebGL lost");
+
+          expect(hasFullLayerHold(fullLayer)).toBe(false);
+          expect(fullLayer.visible()).toBe(false);
+        } finally {
+          rafSpy.mockRestore();
+        }
+      });
+
+      it("preserves an already-visible fullLayer fallback when a snap releases its hold", async () => {
+        const { hasFullLayerHold } = await import("@/utils/fullLayerHold");
+        mockedStore.selectedTool = {
+          configuration: snapTool,
+          state: {},
+        } as any;
+
+        const rafSpy = vi
+          .spyOn(window, "requestAnimationFrame")
+          .mockImplementation((cb: FrameRequestCallback) => {
+            cb(0);
+            return 1;
+          });
+
+        const { fullLayer, getCssVisibility } = makeSnapFullLayer({
+          initialVisible: true,
+          initialCssVisibility: "visible",
+          syncIdle: true,
+        });
+        const mapentry = {
+          imageLayers: [fullLayer, {}],
+          map: {
+            screenshot: vi.fn().mockResolvedValue(makeCanvas()),
+          },
+        };
+        try {
+          wrapper = mountComponent({ maps: [mapentry] });
+          (mockedStore.getLayerIndexFromId as any).mockReturnValue(0);
+          const { snapCoordinates } = await import("@/utils/itk");
+          (snapCoordinates as any).mockResolvedValueOnce([{ x: 1, y: 2 }]);
+
+          await (wrapper.vm as any).addAnnotationFromSnapping(
+            mockGeoJSAnnotation("point"),
+          );
+
+          expect(hasFullLayerHold(fullLayer)).toBe(false);
+          expect(fullLayer.visible()).toBe(true);
+          expect(fullLayer.visible).not.toHaveBeenCalledWith(false);
+          expect(getCssVisibility()).toBe("visible");
+        } finally {
+          rafSpy.mockRestore();
+        }
+      });
+
+      it("cancels a pending snap cleanly on component unmount without creating an annotation", async () => {
+        const { hasFullLayerHold } = await import("@/utils/fullLayerHold");
+        mockedStore.selectedTool = {
+          configuration: snapTool,
+          state: {},
+        } as any;
+
+        const rafSpy = vi
+          .spyOn(window, "requestAnimationFrame")
+          .mockImplementation((cb: FrameRequestCallback) => {
+            cb(0);
+            return 1;
+          });
+
+        const { fullLayer, idleCallbacks } = makeSnapFullLayer();
+        const mapentry = {
+          imageLayers: [fullLayer, {}],
+          map: {
+            screenshot: vi.fn(),
+          },
+        };
+        try {
+          wrapper = mountComponent({ maps: [mapentry] });
+          (mockedStore.getLayerIndexFromId as any).mockReturnValue(0);
+
+          const done = (wrapper.vm as any).addAnnotationFromSnapping(
+            mockGeoJSAnnotation("point"),
+          );
+          expect(hasFullLayerHold(fullLayer)).toBe(true);
+
+          // Viewer unmounts (e.g. switching 2D -> 3D VolumeViewer) without
+          // changing dataset or slice indices.
+          wrapper.unmount();
+          idleCallbacks[0]();
+          await done;
+
+          expect(mapentry.map.screenshot).not.toHaveBeenCalled();
+          expect(
+            mockedAnnotationStore.addAnnotationFromTool,
+          ).not.toHaveBeenCalled();
+          expect(hasFullLayerHold(fullLayer)).toBe(false);
+          expect(fullLayer.visible()).toBe(false);
+        } finally {
+          rafSpy.mockRestore();
+        }
+      });
+
+      it("cancels a pending snap if fullLayer _imageUrls or layer index changes on the same slice", async () => {
+        const { hasFullLayerHold } = await import("@/utils/fullLayerHold");
+        mockedStore.selectedTool = {
+          configuration: snapTool,
+          state: {},
+        } as any;
+
+        const rafSpy = vi
+          .spyOn(window, "requestAnimationFrame")
+          .mockImplementation((cb: FrameRequestCallback) => {
+            cb(0);
+            return 1;
+          });
+
+        try {
+          // Case 1: layer channel/slice-mode changes _imageUrls on same slice
+          const { fullLayer, idleCallbacks } = makeSnapFullLayer({
+            imageUrls: ["http://localhost/api/v1/tile/ch0/{z}/{x}/{y}?full=1"],
+          });
+          const mapentry = {
+            imageLayers: [fullLayer, {}],
+            map: {
+              screenshot: vi.fn(),
+            },
+          };
+          wrapper = mountComponent({ maps: [mapentry] });
+          (mockedStore.getLayerIndexFromId as any).mockReturnValue(0);
+
+          const done1 = (wrapper.vm as any).addAnnotationFromSnapping(
+            mockGeoJSAnnotation("point"),
+          );
+          fullLayer._imageUrls = [
+            "http://localhost/api/v1/tile/ch2/{z}/{x}/{y}?full=1",
+          ];
+          idleCallbacks[0]();
+          await done1;
+
+          expect(mapentry.map.screenshot).not.toHaveBeenCalled();
+          expect(
+            mockedAnnotationStore.addAnnotationFromTool,
+          ).not.toHaveBeenCalled();
+          expect(hasFullLayerHold(fullLayer)).toBe(false);
+          expect(fullLayer.visible()).toBe(false);
+
+          // Case 2: layer reordered so getLayerIndexFromId changes mid-snap
+          const { fullLayer: fullLayer2, idleCallbacks: idleCallbacks2 } =
+            makeSnapFullLayer({
+              imageUrls: [
+                "http://localhost/api/v1/tile/ch0/{z}/{x}/{y}?full=1",
+              ],
+            });
+          const mapentry2 = {
+            imageLayers: [fullLayer2, {}],
+            map: {
+              screenshot: vi.fn(),
+            },
+          };
+          wrapper = mountComponent({ maps: [mapentry2] });
+          (mockedStore.getLayerIndexFromId as any).mockReturnValue(0);
+
+          const done2 = (wrapper.vm as any).addAnnotationFromSnapping(
+            mockGeoJSAnnotation("point"),
+          );
+          (mockedStore.getLayerIndexFromId as any).mockReturnValue(1);
+          idleCallbacks2[0]();
+          await done2;
+
+          expect(mapentry2.map.screenshot).not.toHaveBeenCalled();
+          expect(
+            mockedAnnotationStore.addAnnotationFromTool,
+          ).not.toHaveBeenCalled();
+          expect(hasFullLayerHold(fullLayer2)).toBe(false);
+          expect(fullLayer2.visible()).toBe(false);
+        } finally {
           rafSpy.mockRestore();
         }
       });

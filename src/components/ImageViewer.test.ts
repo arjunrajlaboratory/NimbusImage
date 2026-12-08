@@ -2929,10 +2929,32 @@ describe("ImageViewer", () => {
       adjLayer.idle = true;
       queuedIdleCallbacks.splice(0).forEach((cb) => cb());
 
-      // Contrast change when fullLayer DOES have cached active tiles:
-      // fullLayer becomes transiently visible for instant SVG #recolor preview
-      // until adjLayer goes idle, then disables again.
+      // Contrast change while fullLayer is disabled with stale off-screen
+      // activeTiles (and no baseQuad): still keep fullLayer disabled so stale
+      // tiles from another viewport are never shown.
       fullLayer.activeTiles = { "0_0_0": {} };
+      fullLayer.visible.mockClear();
+      const staleActiveTilesContrastLsi = createLayerStackImage({
+        urls: ["http://localhost/api/v1/tile/frame0/{z}/{x}/{y}?c=2b"],
+        fullUrls,
+      });
+      (wrapper.vm as any)._setTileUrls(
+        [staleActiveTilesContrastLsi],
+        0,
+        staleActiveTilesContrastLsi.images[0],
+        0,
+      );
+      expect(fullLayer.visible).not.toHaveBeenCalledWith(true);
+      expect(fullLayer.visible()).toBe(false);
+      expect(fullCss).toHaveBeenLastCalledWith("visibility", "hidden");
+      expect(adjCss).toHaveBeenLastCalledWith("visibility", "visible");
+      adjLayer.idle = true;
+      queuedIdleCallbacks.splice(0).forEach((cb) => cb());
+
+      // Contrast change when fullLayer is already visible with active tiles:
+      // keeps fullLayer transiently visible for instant SVG #recolor preview
+      // until adjLayer goes idle, then disables again.
+      fullLayer.visible(true);
       fullLayer.visible.mockClear();
       const warmContrastLsi = createLayerStackImage({
         urls: ["http://localhost/api/v1/tile/frame0/{z}/{x}/{y}?c=3"],
@@ -2957,6 +2979,29 @@ describe("ImageViewer", () => {
       expect(fullLayer.visible()).toBe(false);
       expect(fullCss).toHaveBeenLastCalledWith("visibility", "hidden");
       expect(adjCss).toHaveBeenLastCalledWith("visibility", "visible");
+
+      // Contrast change when fullLayer is disabled but has a loaded baseQuad:
+      // baseQuad always covers the image, so fullLayer is transiently enabled.
+      fullLayer.activeTiles = {};
+      fullLayer.baseQuad = { ul: { x: 0, y: 0 }, lr: { x: 100, y: 100 } };
+      fullLayer.visible.mockClear();
+      const quadContrastLsi = createLayerStackImage({
+        urls: ["http://localhost/api/v1/tile/frame0/{z}/{x}/{y}?c=4"],
+        fullUrls,
+      });
+      (wrapper.vm as any)._setTileUrls(
+        [quadContrastLsi],
+        0,
+        quadContrastLsi.images[0],
+        0,
+      );
+      expect(fullLayer.visible).toHaveBeenCalledWith(true);
+      expect(fullLayer.visible()).toBe(true);
+      expect(fullCss).toHaveBeenLastCalledWith("visibility", "visible");
+      expect(adjCss).toHaveBeenLastCalledWith("visibility", "hidden");
+      adjLayer.idle = true;
+      queuedIdleCallbacks.splice(0).forEach((cb) => cb());
+      expect(fullLayer.visible()).toBe(false);
     });
 
     it("keeps fullLayer enabled while a snap hold is active across redraws and idle callbacks", () => {
@@ -3046,15 +3091,34 @@ describe("ImageViewer", () => {
       expect(fullLayer.visible()).toBe(false);
     });
 
-    it("enables fullLayer while waiting on histogram when a visible layer has a loading frame atlas", () => {
+    it("clears stale _imageUrls before enabling fullLayer while waiting on histogram and restores them when ready", () => {
       wrapper = mountComponent();
       vi.clearAllMocks();
 
       const fullCss = vi.fn();
+      const callOrder: string[] = [];
       const fullLayer = mockLayer();
-      fullLayer.setFrameQuad = Object.assign(vi.fn(), {
-        status: { loaded: false },
+      // Pre-populate stale frame-0 URLs as happens when scrubbing to an
+      // uncached frame 1 whose histogram has not yet loaded.
+      fullLayer._imageUrls = [
+        "http://localhost/api/v1/tile/frame0/{z}/{x}/{y}?full=1",
+      ];
+      fullLayer.reset.mockImplementation(() => {
+        callOrder.push("reset");
       });
+      const baseVisibleImpl = fullLayer.visible.getMockImplementation()!;
+      fullLayer.visible.mockImplementation((v?: boolean) => {
+        if (v !== undefined) {
+          callOrder.push(`visible(${v}):urls=${fullLayer._imageUrls?.length}`);
+        }
+        return baseVisibleImpl(v);
+      });
+      fullLayer.setFrameQuad = Object.assign(
+        vi.fn(() => {
+          callOrder.push("setFrameQuad");
+        }),
+        { status: { loaded: false } },
+      );
       fullLayer.node = vi.fn().mockReturnValue({ css: fullCss });
       const adjLayer = mockLayer();
 
@@ -3071,7 +3135,7 @@ describe("ImageViewer", () => {
         urls: [],
         fullUrls: [],
         hist: null,
-        singleFrame: 0,
+        singleFrame: 1,
         baseQuadOptions: undefined,
       });
       (wrapper.vm as any)._setTileUrls(
@@ -3081,19 +3145,43 @@ describe("ImageViewer", () => {
         0,
       );
 
-      expect(fullLayer.setFrameQuad).toHaveBeenCalledWith(0);
+      expect(fullLayer._imageUrls).toEqual([]);
+      expect(fullLayer.reset).toHaveBeenCalledTimes(1);
+      expect(fullLayer.setFrameQuad).toHaveBeenCalledWith(1);
       expect(fullLayer.visible).toHaveBeenCalledWith(true);
+      expect(callOrder).toEqual([
+        "reset",
+        "setFrameQuad",
+        "visible(true):urls=0",
+      ]);
       expect(fullCss).toHaveBeenLastCalledWith("visibility", "visible");
       expect(adjLayer.visible).toHaveBeenCalledWith(false);
 
-      // Hidden channel waiting on histogram stays disabled.
+      // Once the histogram resolves for frame 1, fullUrlsChanged is true
+      // (since _imageUrls was cleared to []) and restores real fullUrls.
+      const resolvedFrame1Lsi = createLayerStackImage({
+        layer: { visible: true },
+        urls: ["http://localhost/api/v1/tile/frame1/{z}/{x}/{y}"],
+        fullUrls: ["http://localhost/api/v1/tile/frame1/{z}/{x}/{y}?full=1"],
+        singleFrame: 1,
+      });
+      (wrapper.vm as any)._setTileUrls(
+        [resolvedFrame1Lsi],
+        0,
+        resolvedFrame1Lsi.images[0],
+        0,
+      );
+      expect(fullLayer._imageUrls).toEqual(resolvedFrame1Lsi.fullUrls);
+
+      // Hidden channel waiting on histogram stays disabled and clears stale URLs.
       fullLayer.visible.mockClear();
+      fullLayer.reset.mockClear();
       const hiddenWaitingLsi = createLayerStackImage({
         layer: { visible: false },
         urls: [],
         fullUrls: [],
         hist: null,
-        singleFrame: 0,
+        singleFrame: 2,
         baseQuadOptions: undefined,
       });
       (wrapper.vm as any)._setTileUrls(
@@ -3103,6 +3191,8 @@ describe("ImageViewer", () => {
         0,
       );
 
+      expect(fullLayer._imageUrls).toEqual([]);
+      expect(fullLayer.reset).toHaveBeenCalledTimes(1);
       expect(fullLayer.visible).toHaveBeenCalledWith(false);
       expect(fullLayer.visible).not.toHaveBeenCalledWith(true);
       expect(fullCss).toHaveBeenLastCalledWith("visibility", "hidden");
@@ -3189,24 +3279,31 @@ describe("ImageViewer", () => {
       expect(adjCss).toHaveBeenLastCalledWith("visibility", "visible");
     });
 
-    it("marks readyLayers ready immediately for hidden channels and when fullLayer is disabled", async () => {
+    it("resolves readyLayers for hidden channels, disabled fullLayers, and held fullLayers without stalling", async () => {
       const busyLayers: any[] = [];
+      const makeBusyLayer = (withQuad = true) => {
+        const layer: any = mockLayer();
+        if (!withQuad) {
+          layer.setFrameQuad = undefined;
+        }
+        layer.idle = false;
+        layer.idleHandlers = [];
+        layer.onIdle = vi.fn((cb: Function) => {
+          if (layer.idle) cb();
+          else layer.idleHandlers.push(cb);
+        });
+        busyLayers.push(layer);
+        return layer;
+      };
+
+      let useQuad = true;
       vi.mocked(geojs.map).mockImplementation(() => {
         const map = mockMap();
-        map.createLayer.mockImplementation(() => {
-          const layer: any = mockLayer();
-          layer.idle = false;
-          layer.idleHandlers = [];
-          layer.onIdle = vi.fn((cb: Function) => {
-            if (layer.idle) cb();
-            else layer.idleHandlers.push(cb);
-          });
-          busyLayers.push(layer);
-          return layer;
-        });
+        map.createLayer.mockImplementation(() => makeBusyLayer(useQuad));
         return map;
       });
       try {
+        // 1. Hidden channel: both layers visible(false) -> ready immediately.
         mockedStore.layerStackImages = [
           createLayerStackImage({
             layer: { id: "hidden-layer", visible: false },
@@ -3214,9 +3311,72 @@ describe("ImageViewer", () => {
         ];
         wrapper = mountComponent();
         await nextTick();
-        // Hidden channel has both layers visible(false), so readyLayers must
-        // resolve immediately instead of hanging on non-visible layers.
         expect((wrapper.vm as any).readyLayers).toEqual([true]);
+        wrapper.unmount();
+
+        // 2. Visible single-frame channel with fullLayer.visible(false) and
+        //    fullLayer.idle === false: waits for adjLayer, then marks ready
+        //    once adjLayer goes idle even though fullLayer.idle stays false.
+        useQuad = false;
+        busyLayers.length = 0;
+        mockedStore.maps = [];
+        mockedStore.layerStackImages = [
+          createLayerStackImage({
+            layer: { id: "single-frame", visible: true },
+          }),
+        ];
+        wrapper = mountComponent();
+        await nextTick();
+        const [disabledFull, visibleAdj] = (wrapper.vm as any).maps[0]
+          .imageLayers;
+        expect(disabledFull.visible()).toBe(false);
+        expect(disabledFull.idle).toBe(false);
+        expect((wrapper.vm as any).readyLayers).toEqual([false]);
+
+        visibleAdj.idle = true;
+        visibleAdj.idleHandlers.splice(0).forEach((cb: Function) => cb());
+        await nextTick();
+        expect((wrapper.vm as any).readyLayers).toEqual([true]);
+
+        // 3. Active fullLayerHold: fullLayer stays visible(true) and busy
+        //    (!idle) for a snap, yet readyLayers still resolves once adjLayer
+        //    goes idle instead of blocking the viewer progress bar.
+        wrapper.unmount();
+        busyLayers.length = 0;
+        mockedStore.maps = [];
+        let heldFull: any = null;
+        vi.mocked(geojs.map).mockImplementation(() => {
+          const map = mockMap();
+          map.createLayer.mockImplementation((layerType?: string) => {
+            const layer = makeBusyLayer(false);
+            if (layerType === "osm" && !heldFull) {
+              heldFull = layer;
+              layer.visible(true);
+              acquireFullLayerHold(layer);
+            }
+            return layer;
+          });
+          return map;
+        });
+        try {
+          wrapper = mountComponent();
+          await nextTick();
+          const [heldFullLayer, heldAdjLayer] = (wrapper.vm as any).maps[0]
+            .imageLayers;
+          expect(heldFullLayer).toBe(heldFull);
+          expect(heldFullLayer.visible()).toBe(true);
+          expect(heldFullLayer.idle).toBe(false);
+          expect((wrapper.vm as any).readyLayers).toEqual([false]);
+
+          heldAdjLayer.idle = true;
+          heldAdjLayer.idleHandlers.splice(0).forEach((cb: Function) => cb());
+          await nextTick();
+          expect((wrapper.vm as any).readyLayers).toEqual([true]);
+        } finally {
+          if (heldFull) {
+            releaseFullLayerHold(heldFull);
+          }
+        }
       } finally {
         vi.mocked(geojs.map).mockImplementation(() => mockMap());
       }

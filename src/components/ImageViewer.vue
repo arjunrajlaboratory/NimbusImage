@@ -310,10 +310,7 @@ import {
   IGeoJSActionRecord,
   TToolState,
 } from "../store/model";
-import setFrameQuad, {
-  cancelFrameQuad,
-  ISetQuadStatus,
-} from "@/utils/setFrameQuad";
+import setFrameQuad, { cancelFrameQuad } from "@/utils/setFrameQuad";
 import { hasFullLayerHold } from "@/utils/fullLayerHold";
 
 import AnnotationViewer from "@/components/AnnotationViewer.vue";
@@ -2195,13 +2192,7 @@ function _setTileUrls(
     baseQuadOptions: NonNullable<ILayerStackImage["baseQuadOptions"]>,
     frame: number,
   ) => {
-    const progressObject = { progress: 0, total: 0 };
-    setFrameQuad(someImage.tileinfo, fullLayer, baseQuadOptions, {
-      progress: (status: ISetQuadStatus) => {
-        progressObject.progress = status.loadedCount;
-        progressObject.total = status.totalToLoad;
-      },
-    });
+    setFrameQuad(someImage.tileinfo, fullLayer, baseQuadOptions, {});
     fullLayer.setFrameQuad?.(frame);
   };
 
@@ -2222,10 +2213,15 @@ function _setTileUrls(
         }
         if (singleFrame !== null && fullLayer.setFrameQuad) {
           if (layer.visible) {
-            // Enable even while the atlas is still loading: `_imageUrls` is
-            // unset/blank so no extra tiles are fetched, and `redrawOnFirstLoad`
-            // can paint the quad immediately once the atlas finishes before the
-            // histogram arrives.
+            // Clear stale frame URLs before enabling fullLayer so scrubbing
+            // from frame 0 to an uncached frame 1 cannot trigger cold HTTP
+            // fetches of frame-0 tiles over frame 1's baseQuad. When the
+            // histogram resolves, `_imageUrls` is `[]` so `fullUrlsChanged`
+            // restores the real `fullUrls` cleanly.
+            if (fullLayer._imageUrls?.length) {
+              fullLayer._imageUrls = [];
+              fullLayer.reset();
+            }
             fullLayer.setFrameQuad(singleFrame);
             fullLayer.visible(true);
             fullLayer.node().css("visibility", "visible");
@@ -2233,6 +2229,10 @@ function _setTileUrls(
             // Disable before mutating baseQuad so GeoJS skips _update().
             hideFullLayer(fullLayer);
             fullLayer.node().css("visibility", "hidden");
+            if (fullLayer._imageUrls?.length) {
+              fullLayer._imageUrls = [];
+              fullLayer.reset();
+            }
             fullLayer.setFrameQuad(singleFrame);
           }
         } else {
@@ -2301,7 +2301,8 @@ function _setTileUrls(
         fullLayer.setFrameQuad?.status?.loaded !== false;
       const fullLayerHasPixels =
         Boolean(fullLayer.baseQuad) ||
-        Object.keys(fullLayer.activeTiles ?? {}).length > 0;
+        (fullLayer.visible() === true &&
+          Object.keys(fullLayer.activeTiles ?? {}).length > 0);
       const hadVisibleFullFallback =
         fullLayer.visible() === true &&
         !adjLayer.idle &&

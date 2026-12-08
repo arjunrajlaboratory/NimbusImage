@@ -3482,6 +3482,10 @@ async function addAnnotationFromGeoJsAnnotation(annotation: IGeoJSAnnotation) {
   await createAnnotationFromTool(coordinates, toolConfiguration);
 }
 
+// Tracks whether this viewer instance has been torn down (e.g. switching from
+// 2D viewer to 3D VolumeViewer) so async snap flows abandon cleanly.
+let isUnmounted = false;
+
 async function addAnnotationFromSnapping(annotation: IGeoJSAnnotation) {
   if (!annotation || props.maps.length !== 1) {
     return;
@@ -3508,23 +3512,39 @@ async function addAnnotationFromSnapping(annotation: IGeoJSAnnotation) {
   if (!layerImage) {
     return;
   }
-  // Capture dataset and slice before awaiting cold fullLayer tiles / paint /
-  // snapping so a navigation or slice change mid-snap cancels cleanly instead
-  // of snapping against or saving onto the wrong frame.
+  // Capture dataset, slice, layer binding, and fullLayer URLs before awaiting
+  // cold fullLayer tiles / paint / snapping so unmount, navigation, slice
+  // change, or layer reconfiguration mid-snap cancels cleanly instead of
+  // snapping against or saving onto the wrong frame/channel.
   const snapContext = {
     datasetId: dataset.value?.id,
     xy: xy.value,
     z: z.value,
     time: time.value,
+    initialFullUrls: layerImage._imageUrls ? [...layerImage._imageUrls] : null,
+  };
+  const fullUrlsUnchanged = () => {
+    const current = layerImage._imageUrls ?? null;
+    if (snapContext.initialFullUrls === null) {
+      return current === null;
+    }
+    return (
+      current !== null &&
+      current.length === snapContext.initialFullUrls.length &&
+      snapContext.initialFullUrls.every((url, idx) => url === current[idx])
+    );
   };
   const isSnapContextCurrent = () =>
+    !isUnmounted &&
     dataset.value?.id === snapContext.datasetId &&
     xy.value === snapContext.xy &&
     z.value === snapContext.z &&
     time.value === snapContext.time &&
+    store.getLayerIndexFromId(layerId) === layerIndex &&
     props.maps.length === 1 &&
     toRaw(props.maps[0]) === toRaw(mapentry) &&
-    toRaw(mapentry.imageLayers[layerIndex * 2]) === toRaw(layerImage);
+    toRaw(mapentry.imageLayers[layerIndex * 2]) === toRaw(layerImage) &&
+    fullUrlsUnchanged();
 
   // `fullLayer` is kept `visible(false)` when idle to avoid duplicate tile
   // fetches on pan/zoom; GeoJS `map.screenshot` skips layers with
@@ -5879,6 +5899,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  isUnmounted = true;
   window.removeEventListener("mouseup", handleWindowMouseUp, true);
   window.removeEventListener("blur", handleWindowBlur);
   window.removeEventListener("keydown", handleWindowKeyDown);
