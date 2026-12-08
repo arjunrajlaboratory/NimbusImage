@@ -397,7 +397,7 @@ export default class GirderAPI {
     );
     if (encoding === "JPEG") {
       // Display tiles are opaque (edge=crop, black-to-color palette), so JPEG at
-      // q=90 with 4:4:4 subsampling avoids chroma bleed while cutting encode CPU and bytes.
+      // q=90 with 4:4:4 subsampling avoids chroma subsampling bleed while cutting encode CPU and bytes.
       url.searchParams.set("encoding", "JPEG");
       url.searchParams.set("jpegQuality", "90");
       url.searchParams.set("jpegSubsampling", "0");
