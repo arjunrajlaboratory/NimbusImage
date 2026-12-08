@@ -4606,8 +4606,10 @@ export class Main extends VuexModule {
                 layer,
                 this.dataset,
                 this.shareLinkTileToken,
+                "JPEG",
               )!,
             );
+            // Keep full-range tiles lossless PNG because snapping screenshots fullLayer.
             results.fullUrls.push(
               this.api.tileTemplateUrl(
                 image,
@@ -4621,6 +4623,7 @@ export class Main extends VuexModule {
                 layer,
                 this.dataset,
                 this.shareLinkTileToken,
+                "PNG",
               )!,
             );
           });
@@ -4661,8 +4664,10 @@ export class Main extends VuexModule {
             layer,
             this.dataset,
             this.shareLinkTileToken,
+            "JPEG",
           ),
         ),
+        // Keep full-range tiles lossless PNG because snapping screenshots fullLayer.
         fullUrls: images.map((image) =>
           this.api.tileTemplateUrl(
             image,
@@ -4676,6 +4681,7 @@ export class Main extends VuexModule {
             layer,
             this.dataset,
             this.shareLinkTileToken,
+            "PNG",
           ),
         ),
         hist,

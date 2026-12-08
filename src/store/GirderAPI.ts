@@ -387,6 +387,7 @@ export default class GirderAPI {
     layer: IDisplayLayer | null,
     ds: IDataset | null,
     authToken?: string | null,
+    encoding: "PNG" | "JPEG" = "PNG",
   ): string | undefined {
     if (hist === null) {
       return;
@@ -394,11 +395,15 @@ export default class GirderAPI {
     const url = new URL(
       `${this.client.apiRoot}/item/${toId(image.item)}/tiles/zxy`,
     );
-    // Display tiles are opaque (edge=crop, black-to-color palette), so JPEG at
-    // q=90 with 4:4:4 subsampling avoids chroma bleed while cutting encode CPU and bytes.
-    url.searchParams.set("encoding", "JPEG");
-    url.searchParams.set("jpegQuality", "90");
-    url.searchParams.set("jpegSubsampling", "0");
+    if (encoding === "JPEG") {
+      // Display tiles are opaque (edge=crop, black-to-color palette), so JPEG at
+      // q=90 with 4:4:4 subsampling avoids chroma bleed while cutting encode CPU and bytes.
+      url.searchParams.set("encoding", "JPEG");
+      url.searchParams.set("jpegQuality", "90");
+      url.searchParams.set("jpegSubsampling", "0");
+    } else {
+      url.searchParams.set("encoding", "PNG");
+    }
     const style = <ITileOptionsBands>(
       toStyle(color, contrast, hist, layer, ds, image)
     );

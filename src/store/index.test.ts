@@ -1862,3 +1862,96 @@ describe("delete actions report whether they deleted", () => {
     expect(main.api.deleteDatasetView).toHaveBeenCalledWith("view1");
   });
 });
+
+describe("layerStackImages and getFullLayerImages tile encoding", () => {
+  let prevDataset: any;
+  let prevConfiguration: any;
+  let prevHistogramsLoaded: number;
+
+  beforeEach(() => {
+    const state = (rootStore.state as any).main;
+    prevDataset = state.dataset;
+    prevConfiguration = state.configuration;
+    prevHistogramsLoaded = main.api.histogramsLoaded;
+
+    const image = {
+      item: "item1",
+      frameIndex: 2,
+      key: { c: 0, z: 0, t: 0, xy: 0 },
+      keyOffset: 0,
+    } as any;
+    state.dataset = {
+      id: "ds1",
+      xy: [0],
+      z: [0],
+      time: [0],
+      channels: [0],
+      images: () => [image],
+      anyImage: () => image,
+    };
+    state.configuration = {
+      id: "cfg1",
+      layers: [
+        {
+          id: "layer1",
+          name: "DAPI",
+          color: "#00ffff",
+          channel: 0,
+          xy: { type: "current", value: null },
+          z: { type: "current", value: null },
+          time: { type: "current", value: null },
+          contrast: { mode: "absolute", blackPoint: 0, whitePoint: 255 },
+          visible: true,
+        },
+      ],
+    };
+    main.api.histogramsLoaded = 1;
+    vi.spyOn(main.api, "getResolvedLayerHistogram").mockReturnValue({
+      min: 0,
+      max: 255,
+      hist: [1, 2],
+      bin_edges: [0, 128, 255],
+    } as any);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    const state = (rootStore.state as any).main;
+    state.dataset = prevDataset;
+    state.configuration = prevConfiguration;
+    main.api.histogramsLoaded = prevHistogramsLoaded;
+  });
+
+  it("uses JPEG for display urls and keeps fullUrls lossless PNG", () => {
+    const [stack] = main.layerStackImages;
+    const adjParams = new URL(stack.urls[0]!.replace("{z}/{x}/{y}", "0/0/0"))
+      .searchParams;
+    const fullParams = new URL(
+      stack.fullUrls[0]!.replace("{z}/{x}/{y}", "0/0/0"),
+    ).searchParams;
+
+    expect(adjParams.get("encoding")).toBe("JPEG");
+    expect(adjParams.get("jpegQuality")).toBe("90");
+    expect(adjParams.get("jpegSubsampling")).toBe("0");
+
+    expect(fullParams.get("encoding")).toBe("PNG");
+    expect(fullParams.get("jpegQuality")).toBeNull();
+    expect(fullParams.get("jpegSubsampling")).toBeNull();
+
+    const prefetch = main.getFullLayerImages(0, 0, 0);
+    const prefetchAdj = new URL(
+      prefetch.urls[0].replace("{z}/{x}/{y}", "0/0/0"),
+    ).searchParams;
+    const prefetchFull = new URL(
+      prefetch.fullUrls[0].replace("{z}/{x}/{y}", "0/0/0"),
+    ).searchParams;
+
+    expect(prefetchAdj.get("encoding")).toBe("JPEG");
+    expect(prefetchAdj.get("jpegQuality")).toBe("90");
+    expect(prefetchAdj.get("jpegSubsampling")).toBe("0");
+
+    expect(prefetchFull.get("encoding")).toBe("PNG");
+    expect(prefetchFull.get("jpegQuality")).toBeNull();
+    expect(prefetchFull.get("jpegSubsampling")).toBeNull();
+  });
+});
