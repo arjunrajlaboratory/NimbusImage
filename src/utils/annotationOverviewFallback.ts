@@ -45,7 +45,7 @@ export interface IFallbackCapableTileLayer extends IGeoJSOsmLayer {
   };
   _activeTiles?: Record<string, IGeoJSTile>;
   cache?: {
-    get: (hash: string) => IGeoJSTile | null | undefined;
+    get: (hash: string, noMove?: boolean) => IGeoJSTile | null | undefined;
   };
   reference?: number | string;
   createFeature?: (
@@ -59,9 +59,10 @@ export interface IFallbackCapableTileLayer extends IGeoJSOsmLayer {
     bounds: unknown,
   ) => { start: { x: number; y: number }; end: { x: number; y: number } };
   tilesAtZoom?: (level: number) => { x: number; y: number };
+  tilesMaxBounds?: (level: number) => { x: number; y: number } | null;
   _tileOffset?: (level: number) => { x: number; y: number };
   tileCropFromBounds?: (
-    tile: Pick<IGeoJSTile, "index" | "size">,
+    tile: IGeoJSTile,
   ) => { x: number; y: number } | undefined;
   fromLevel?: (
     pt: { x: number; y: number },
@@ -88,6 +89,25 @@ export function geojsTileHash(
   reference: number | string = 0,
 ): string {
   return `${level || 0}_${y}_${x}_${reference || 0}`;
+}
+
+/**
+ * Return true if two pyramid tile footprints overlap (identical tile, ancestor,
+ * or descendant).
+ */
+export function tilesOverlap(
+  a: { level: number; x: number; y: number },
+  b: { level: number; x: number; y: number },
+): boolean {
+  if (a.level === b.level) {
+    return a.x === b.x && a.y === b.y;
+  }
+  if (a.level > b.level) {
+    const factor = Math.pow(2, a.level - b.level);
+    return Math.floor(a.x / factor) === b.x && Math.floor(a.y / factor) === b.y;
+  }
+  const factor = Math.pow(2, b.level - a.level);
+  return Math.floor(b.x / factor) === a.x && Math.floor(b.y / factor) === a.y;
 }
 
 export interface IFallbackCropRect {
@@ -251,7 +271,13 @@ export function attachAnnotationOverviewFallback(
   const pinnedCoarseTiles = new Map<string, IPinnedTileEntry>();
   const activeFallbacks = new Map<
     string,
-    { key: string; quad: IFallbackQuad }
+    {
+      key: string;
+      level: number;
+      x: number;
+      y: number;
+      quad: IFallbackQuad;
+    }
   >();
   let exited = false;
   let lastRenderedKey = "";
@@ -329,22 +355,24 @@ export function attachAnnotationOverviewFallback(
     });
   };
 
-  const hasActiveAncestor = (
-    level: number,
-    x: number,
-    y: number,
-    minLevel: number,
-    reference: number | string,
-  ): boolean => {
+  const hasActiveOverlap = (level: number, x: number, y: number): boolean => {
     const activeTiles = layer._activeTiles;
     if (!activeTiles) {
       return false;
     }
-    for (let ancLevel = level - 1; ancLevel >= minLevel; ancLevel -= 1) {
-      const factor = Math.pow(2, level - ancLevel);
-      const ax = Math.floor(x / factor);
-      const ay = Math.floor(y / factor);
-      if (activeTiles[geojsTileHash(ancLevel, ax, ay, reference)]) {
+    const target = { level, x, y };
+    for (const key in activeTiles) {
+      const tile = activeTiles[key];
+      if (!tile?.index) {
+        continue;
+      }
+      if (
+        tilesOverlap(target, {
+          level: tile.index.level ?? 0,
+          x: tile.index.x,
+          y: tile.index.y,
+        })
+      ) {
         return true;
       }
     }
@@ -370,7 +398,8 @@ export function attachAnnotationOverviewFallback(
       const ax = Math.floor(x / factor);
       const ay = Math.floor(y / factor);
       const ancHash = geojsTileHash(ancLevel, ax, ay, reference);
-      const cached = layer.cache?.get(ancHash) as
+      // Pass noMove=true so peeking for fallbacks does not perturb LRU order.
+      const cached = layer.cache?.get(ancHash, true) as
         | (IGeoJSTile & {
             fetched?: () => boolean;
             image?: HTMLImageElement;
@@ -419,6 +448,42 @@ export function attachAnnotationOverviewFallback(
     return 2 * Math.pow(2, -depthBits) * 2;
   };
 
+  const computeTileEdgeCrop = (
+    level: number,
+    x: number,
+    y: number,
+    tileWidth: number,
+    tileHeight: number,
+    targetTile?: IGeoJSTile | null,
+  ): { x: number; y: number } | undefined => {
+    // Only invoke GeoJS tileCropFromBounds with a real tile that implements
+    // `.bounds()` (tileLayer.tileCropFromBounds delegates to `_tileBounds`,
+    // which calls `tile.bounds()`).
+    if (
+      targetTile &&
+      typeof (targetTile as unknown as { bounds?: unknown }).bounds ===
+        "function" &&
+      typeof layer.tileCropFromBounds === "function"
+    ) {
+      return layer.tileCropFromBounds(targetTile);
+    }
+    const maxBounds = layer.tilesMaxBounds?.(level);
+    if (!maxBounds) {
+      return undefined;
+    }
+    const left = x * tileWidth;
+    const top = y * tileHeight;
+    const right = left + tileWidth;
+    const bottom = top + tileHeight;
+    if (right > maxBounds.x || bottom > maxBounds.y) {
+      return {
+        x: Math.max(0, Math.min(maxBounds.x, right) - left),
+        y: Math.max(0, Math.min(maxBounds.y, bottom) - top),
+      };
+    }
+    return undefined;
+  };
+
   const buildFallbackQuad = (
     level: number,
     x: number,
@@ -433,12 +498,16 @@ export function attachAnnotationOverviewFallback(
       width: number;
       height: number;
     },
+    targetTile?: IGeoJSTile | null,
   ): IFallbackQuad | null => {
-    const pseudoTile = {
-      index: { level, x, y },
-      size: { x: tileWidth, y: tileHeight },
-    };
-    const edgeCrop = layer.tileCropFromBounds?.(pseudoTile);
+    const edgeCrop = computeTileEdgeCrop(
+      level,
+      x,
+      y,
+      tileWidth,
+      tileHeight,
+      targetTile,
+    );
     const effectiveW =
       edgeCrop !== undefined ? Math.min(edgeCrop.x, tileWidth) : tileWidth;
     const effectiveH =
@@ -552,7 +621,13 @@ export function attachAnnotationOverviewFallback(
 
     const nextFallbacks = new Map<
       string,
-      { key: string; quad: IFallbackQuad }
+      {
+        key: string;
+        level: number;
+        x: number;
+        y: number;
+        quad: IFallbackQuad;
+      }
     >();
     for (let x = startX; x <= endX; x += 1) {
       for (let y = startY; y <= endY; y += 1) {
@@ -560,14 +635,16 @@ export function attachAnnotationOverviewFallback(
         if (layer._activeTiles?.[hash]) {
           continue;
         }
-        const cached = layer.cache?.get(hash) as
+        // Peek without moving in LRU so inspecting pending tiles never evicts
+        // recently viewed tiles.
+        const cached = layer.cache?.get(hash, true) as
           | (IGeoJSTile & { fetched?: () => boolean })
           | null
           | undefined;
         if (cached?.fetched?.()) {
           continue;
         }
-        if (hasActiveAncestor(level, x, y, minLevel, reference)) {
+        if (hasActiveOverlap(level, x, y)) {
           continue;
         }
         const ancestor = findCachedAncestor(level, x, y, minLevel, reference);
@@ -581,10 +658,14 @@ export function attachAnnotationOverviewFallback(
           tileWidth,
           tileHeight,
           ancestor,
+          cached,
         );
         if (quad) {
           nextFallbacks.set(hash, {
             key: `${hash}:${ancestor.ancLevel}_${ancestor.ancY}_${ancestor.ancX}`,
+            level,
+            x,
+            y,
             quad,
           });
         }
@@ -602,13 +683,19 @@ export function attachAnnotationOverviewFallback(
   layer.drawTile = (tile: IGeoJSTile) => {
     if (!exited && tile) {
       pinIfCoarse(tile);
-      const hash = geojsTileHash(
-        tile.index?.level ?? 0,
-        tile.index?.x ?? 0,
-        tile.index?.y ?? 0,
-        tile.index?.reference ?? layer.reference ?? 0,
-      );
-      if (activeFallbacks.delete(hash)) {
+      const drawn = {
+        level: tile.index?.level ?? 0,
+        x: tile.index?.x ?? 0,
+        y: tile.index?.y ?? 0,
+      };
+      let removedAny = false;
+      for (const [hash, entry] of activeFallbacks) {
+        if (tilesOverlap(entry, drawn)) {
+          activeFallbacks.delete(hash);
+          removedAny = true;
+        }
+      }
+      if (removedAny) {
         syncFallbackFeature(false);
       }
     }

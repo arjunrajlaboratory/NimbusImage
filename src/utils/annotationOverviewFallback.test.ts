@@ -3,6 +3,7 @@ import {
   attachAnnotationOverviewFallback,
   computeAncestorCropRect,
   geojsTileHash,
+  tilesOverlap,
   type IFallbackCapableTileLayer,
 } from "./annotationOverviewFallback";
 import type { IGeoJSTile } from "@/store/model";
@@ -31,10 +32,17 @@ function makeFakeTile(
     size: { x: size, y: size },
     fetched: () => fetched,
     image,
+    bounds: () => ({
+      left: x * size,
+      top: y * size,
+      right: (x + 1) * size,
+      bottom: (y + 1) * size,
+    }),
     toString: () => geojsTileHash(level, x, y, 0),
   } as unknown as IGeoJSTile & {
     fetched: () => boolean;
     image: HTMLImageElement;
+    bounds: () => { left: number; top: number; right: number; bottom: number };
   };
 }
 
@@ -45,9 +53,8 @@ function createFakeTileLayer(options?: {
   tileSize?: number;
   range?: { start: { x: number; y: number }; end: { x: number; y: number } };
   tilesAtZoom?: { x: number; y: number };
-  tileCrop?: (
-    tile: Pick<IGeoJSTile, "index" | "size">,
-  ) => { x: number; y: number } | undefined;
+  tilesMaxBounds?: (level: number) => { x: number; y: number } | null;
+  tileCrop?: (tile: IGeoJSTile) => { x: number; y: number } | undefined;
 }) {
   const tileSize = options?.tileSize ?? 512;
   const maxLevel = options?.maxLevel ?? 6;
@@ -84,6 +91,10 @@ function createFakeTileLayer(options?: {
     bounds: () => ({ left: 0, right: 1000, top: 0, bottom: 1000 }),
   };
 
+  const cacheGetSpy = vi.fn<
+    (hash: string, noMove?: boolean) => IGeoJSTile | undefined
+  >((hash) => cacheMap.get(hash));
+
   const layer: IFallbackCapableTileLayer = {
     _options: {
       minLevel: 0,
@@ -94,7 +105,7 @@ function createFakeTileLayer(options?: {
     },
     _activeTiles: activeTiles,
     cache: {
-      get: (hash: string) => cacheMap.get(hash),
+      get: cacheGetSpy,
     },
     reference: 0,
     createFeature: vi.fn(() => quadFeature),
@@ -113,6 +124,7 @@ function createFakeTileLayer(options?: {
     }) as any,
     _getTileRange: () => currentRange,
     tilesAtZoom: () => currentTilesAtZoom,
+    tilesMaxBounds: options?.tilesMaxBounds,
     _tileOffset: () => ({ x: 0, y: 0 }),
     tileCropFromBounds: options?.tileCrop,
     fromLevel: (pt: { x: number; y: number }, level: number) => {
@@ -143,6 +155,7 @@ function createFakeTileLayer(options?: {
   return {
     layer,
     cacheMap,
+    cacheGetSpy,
     activeTiles,
     quadFeature,
     getFeatureData: () => featureData,
@@ -403,6 +416,102 @@ describe("annotationOverviewFallback", () => {
         reset: vi.fn(),
       } as any;
       expect(() => attachAnnotationOverviewFallback(mockLayer)).not.toThrow();
+    });
+
+    it("works with real GeoJS tileCropFromBounds calling tile.bounds() and falls back to tilesMaxBounds when target tile is absent", () => {
+      // Mirrors GeoJS tileLayer.tileCropFromBounds: calls tile.bounds()!
+      const realStyleTileCrop = vi.fn((tile: any) => {
+        const b = tile.bounds();
+        const maxX = 2816; // 5.5 tiles at 512px -> x=5 crops to 256px
+        const maxY = 2688; // 5.25 tiles at 512px -> y=5 crops to 128px
+        if (b.right > maxX || b.bottom > maxY) {
+          return {
+            x: Math.max(0, Math.min(maxX, b.right) - b.left),
+            y: Math.max(0, Math.min(maxY, b.bottom) - b.top),
+          };
+        }
+        return undefined;
+      });
+      const ctx = createFakeTileLayer({
+        zoom: 4,
+        range: { start: { x: 5, y: 5 }, end: { x: 5, y: 5 } },
+        tilesMaxBounds: () => ({ x: 2816, y: 2688 }),
+        tileCrop: realStyleTileCrop,
+      });
+      attachAnnotationOverviewFallback(ctx.layer);
+
+      const cachedParent = makeFakeTile(3, 2, 2, { fetched: true });
+      ctx.cacheMap.set(cachedParent.toString(), cachedParent);
+
+      // Case 1: target tile not yet in cache -> uses tilesMaxBounds without calling tileCropFromBounds on a fake object.
+      ctx.layer._update!();
+      expect(realStyleTileCrop).not.toHaveBeenCalled();
+      expect(ctx.getFeatureData()).toHaveLength(1);
+      expect(ctx.getFeatureData()[0].crop).toEqual({
+        left: 256,
+        top: 512 - 320,
+        right: 384,
+        bottom: 512 - 256,
+      });
+
+      // Case 2: real pending GeoJS tile in cache (with .bounds()) -> delegates cleanly to tileCropFromBounds.
+      ctx.layer.clear!();
+      const pendingTarget = makeFakeTile(4, 5, 5, { fetched: false });
+      ctx.cacheMap.set(pendingTarget.toString(), pendingTarget);
+      ctx.layer._update!();
+      expect(realStyleTileCrop).toHaveBeenCalledWith(pendingTarget);
+      expect(ctx.getFeatureData()).toHaveLength(1);
+    });
+
+    it("retires overlapping fallbacks when a coarser real tile draws and skips creating fallbacks over finer active tiles", () => {
+      const ctx = createFakeTileLayer({
+        zoom: 4,
+        range: { start: { x: 4, y: 4 }, end: { x: 5, y: 4 } },
+      });
+      attachAnnotationOverviewFallback(ctx.layer);
+
+      const cachedGrandparent = makeFakeTile(2, 1, 1, { fetched: true });
+      ctx.cacheMap.set(cachedGrandparent.toString(), cachedGrandparent);
+
+      // Create two z=4 fallbacks inside (3, 2, 2).
+      ctx.layer._update!();
+      expect(ctx.getFeatureData()).toHaveLength(2);
+
+      // A previously requested z=3 tile (3, 2, 2) finishes and draws over both z=4 footprints -> both fallbacks retire immediately.
+      ctx.layer.drawTile!(makeFakeTile(3, 2, 2, { fetched: true }));
+      expect(ctx.getFeatureData()).toHaveLength(0);
+
+      // Zoom-out case: finer z=4 active tile is still on screen while z=3 is pending -> do not draw a z=3 fallback over it.
+      delete ctx.activeTiles[geojsTileHash(3, 2, 2, 0)];
+      const activeChild = makeFakeTile(4, 4, 4, { fetched: true });
+      ctx.activeTiles[activeChild.toString()] = activeChild;
+      ctx.setZoom(3);
+      ctx.setRange({ start: { x: 2, y: 2 }, end: { x: 2, y: 2 } });
+      ctx.layer._update!();
+      expect(ctx.getFeatureData()).toHaveLength(0);
+    });
+
+    it("peeks tile cache with noMove=true so fallback checks never perturb LRU order", () => {
+      const ctx = createFakeTileLayer({
+        zoom: 4,
+        range: { start: { x: 4, y: 4 }, end: { x: 4, y: 4 } },
+      });
+      attachAnnotationOverviewFallback(ctx.layer);
+
+      const cachedParent = makeFakeTile(3, 2, 2, { fetched: true });
+      ctx.cacheMap.set(cachedParent.toString(), cachedParent);
+
+      ctx.layer._update!();
+      expect(ctx.cacheGetSpy).toHaveBeenCalled();
+      for (const call of ctx.cacheGetSpy.mock.calls) {
+        expect(call[1]).toBe(true);
+      }
+      expect(
+        tilesOverlap({ level: 4, x: 4, y: 4 }, { level: 3, x: 2, y: 2 }),
+      ).toBe(true);
+      expect(
+        tilesOverlap({ level: 4, x: 4, y: 4 }, { level: 3, x: 3, y: 2 }),
+      ).toBe(false);
     });
   });
 });
