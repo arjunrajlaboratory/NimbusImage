@@ -152,7 +152,7 @@
           section: 'Viewer settings',
           title: 'Display tile format',
           description:
-            'Choose lossless PNG or faster JPEG (q=90, 4:4:4) for interactive display tiles. Auto uses JPEG only for large images (at least 64 megapixels, e.g. 8192 × 8192) and lossless PNG for smaller images. Snapping, pixel value readouts, and server-rendered snapshot exports (including raw-channel TIFFs) are unchanged; viewport screenshots capture the displayed tiles.',
+            'Choose lossless PNG or faster JPEG (q=90, 4:4:4) for interactive display tiles. Auto uses JPEG only for large images (at least 8192 × 8192 pixels, ~67 megapixels) and lossless PNG for smaller images. Snapping, pixel value readouts, and server-rendered snapshot exports (including raw-channel TIFFs) are unchanged; viewport screenshots capture the displayed tiles.',
         }"
       />
       <div

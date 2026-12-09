@@ -66,7 +66,7 @@ export function getDatasetDisplayDimensions(
   }
   const width = dataset.width;
   const height = dataset.height;
-  // `toDataset` initializes unloaded folders to a 1×1 placeholder with no
+  // `asDataset` initializes unloaded folders to a 1×1 placeholder with no
   // images (`anyImage() === null`). Treat that placeholder as unknown size.
   if (
     typeof width === "number" &&

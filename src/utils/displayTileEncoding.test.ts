@@ -45,6 +45,15 @@ describe("displayTileEncoding", () => {
       JSON.stringify("bogus"),
     );
     expect(loadDisplayTileEncodingSetting()).toBe("auto");
+
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("SecurityError");
+    });
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("QuotaExceededError");
+    });
+    expect(loadDisplayTileEncodingSetting()).toBe("auto");
+    expect(() => saveDisplayTileEncodingSetting("jpeg")).not.toThrow();
   });
 
   it("treats unloaded 1x1 placeholder datasets as unknown dimensions", () => {
