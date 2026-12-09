@@ -306,12 +306,15 @@ import {
   acquireFullLayerHold,
   releaseFullLayerHold,
 } from "@/utils/fullLayerHold";
+import setFrameQuad, { cancelFrameQuad } from "@/utils/setFrameQuad";
 import geojs from "geojs";
 import ImageViewer from "./ImageViewer.vue";
 
 const mockedStore = vi.mocked(store);
 const mockedAnnotationStore = vi.mocked(annotationStore);
 const mockedProgressStore = vi.mocked(progressStore);
+const mockedSetFrameQuad = vi.mocked(setFrameQuad);
+const mockedCancelFrameQuad = vi.mocked(cancelFrameQuad);
 
 function createLayerStackImage(overrides: any = {}): any {
   const { layer: layerOverride, image: imageOverride, ...rest } = overrides;
@@ -2614,6 +2617,28 @@ describe("ImageViewer", () => {
   // ---- 13. _setTileUrls ----
 
   describe("_setTileUrls", () => {
+    // Model GeoJS's `tileLayer.baseQuad` property: any write invokes `_update()`
+    // immediately (which enqueues tiles outside the batched `map.draw()`).
+    function attachBaseQuadSetter(layer: any, initialValue: any = undefined) {
+      let current = initialValue;
+      const onWrite = vi.fn();
+      const _update = vi.fn();
+      layer._update = _update;
+      Object.defineProperty(layer, "baseQuad", {
+        configurable: true,
+        enumerable: true,
+        get() {
+          return current;
+        },
+        set(value) {
+          current = value;
+          onWrite(value);
+          _update();
+        },
+      });
+      return { onWrite, _update };
+    }
+
     it("assigns unrolled tile URLs and skips histogram fetch when hist is ready", () => {
       wrapper = mountComponent();
       vi.clearAllMocks();
@@ -2689,9 +2714,12 @@ describe("ImageViewer", () => {
 
       const map = mockMap();
       const imageLayers: ReturnType<typeof mockLayer>[] = [];
+      const baseQuadTrackers: ReturnType<typeof attachBaseQuadSetter>[] = [];
       const stack: ReturnType<typeof createLayerStackImage>[] = [];
       for (let i = 0; i < 4; i++) {
         const fullLayer = mockLayer();
+        delete fullLayer.setFrameQuad;
+        baseQuadTrackers.push(attachBaseQuadSetter(fullLayer));
         const adjLayer = mockLayer();
         imageLayers.push(fullLayer, adjLayer);
         stack.push(
@@ -2724,10 +2752,18 @@ describe("ImageViewer", () => {
         const adjLayer = imageLayers[i * 2 + 1];
         expect(adjLayer.reset).toHaveBeenCalledTimes(1);
         expect(adjLayer.map().draw).not.toHaveBeenCalled();
+        expect(baseQuadTrackers[i].onWrite).not.toHaveBeenCalled();
+        expect(baseQuadTrackers[i]._update).not.toHaveBeenCalled();
       }
     });
 
     it("draws the map before registering adjLayer.onIdle so reset() does not prematurely hide fullLayer", () => {
+      mockedStore.dataset = {
+        ...mockedStore.dataset,
+        xy: [0],
+        z: [0, 1],
+        time: [0],
+      } as any;
       wrapper = mountComponent();
       vi.clearAllMocks();
 
@@ -2791,7 +2827,465 @@ describe("ImageViewer", () => {
       expect(adjCss).toHaveBeenLastCalledWith("visibility", "visible");
     });
 
+    it("skips setFrameQuad and avoids baseQuad writes for a single-frame dataset across multiple channels", () => {
+      mockedStore.dataset = {
+        id: "single-frame-dataset",
+        name: "Single Frame",
+        width: 1000,
+        height: 800,
+        xy: [0],
+        z: [0],
+        time: [0],
+        channels: [0, 1, 2, 3],
+      } as any;
+      wrapper = mountComponent();
+      vi.clearAllMocks();
+
+      const map = mockMap();
+      const imageLayers: ReturnType<typeof mockLayer>[] = [];
+      const baseQuadTrackers: ReturnType<typeof attachBaseQuadSetter>[] = [];
+      const stack: ReturnType<typeof createLayerStackImage>[] = [];
+      for (let i = 0; i < 4; i++) {
+        const fullLayer = mockLayer();
+        delete fullLayer.setFrameQuad;
+        // Cover both fresh GeoJS layers (baseQuad === undefined) and already-cleared layers (null).
+        baseQuadTrackers.push(
+          attachBaseQuadSetter(fullLayer, i % 2 === 0 ? undefined : null),
+        );
+        const adjLayer = mockLayer();
+        imageLayers.push(fullLayer, adjLayer);
+        stack.push(
+          createLayerStackImage({
+            layer: {
+              id: `layer-${i}`,
+              name: `Channel ${i}`,
+              color: "#ffffff",
+              channel: i,
+              visible: true,
+              contrast: { mode: "percentile", blackPoint: 0, whitePoint: 100 },
+            },
+            singleFrame: i,
+            urls: [`http://localhost/api/v1/tile/${i}/{z}/{x}/{y}`],
+            fullUrls: [`http://localhost/api/v1/tile/${i}/{z}/{x}/{y}?full=1`],
+          }),
+        );
+      }
+      mockedStore.maps = [{ map, imageLayers, params: {} } as any];
+
+      (wrapper.vm as any)._setTileUrls(stack, 0, stack[0].images[0], 0);
+
+      expect(mockedSetFrameQuad).not.toHaveBeenCalled();
+      for (let i = 0; i < 4; i++) {
+        const fullLayer = imageLayers[i * 2];
+        const adjLayer = imageLayers[i * 2 + 1];
+        expect(fullLayer.setFrameQuad).toBeUndefined();
+        expect(fullLayer.visible()).toBe(false);
+        expect(fullLayer.visible).not.toHaveBeenCalledWith(true);
+        expect(adjLayer.visible()).toBe(true);
+        expect(baseQuadTrackers[i].onWrite).not.toHaveBeenCalled();
+        expect(baseQuadTrackers[i]._update).not.toHaveBeenCalled();
+        expect(fullLayer._imageUrls).toEqual(stack[i].fullUrls);
+      }
+      expect(map.draw).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      { axis: "Z-stack", dims: { xy: [0], z: [0, 1], time: [0] } },
+      { axis: "timelapse", dims: { xy: [0], z: [0], time: [0, 1] } },
+      { axis: "multi-XY", dims: { xy: [0, 1], z: [0], time: [0] } },
+    ])(
+      "invokes setFrameQuad and fullLayer.setFrameQuad for a $axis dataset",
+      ({ dims }) => {
+        mockedStore.dataset = {
+          id: "multi-frame-dataset",
+          name: "Multi Frame",
+          width: 1000,
+          height: 800,
+          ...dims,
+        } as any;
+        wrapper = mountComponent();
+        vi.clearAllMocks();
+
+        const fullLayer = mockLayer();
+        delete fullLayer.setFrameQuad;
+        const adjLayer = mockLayer();
+        mockedStore.maps = [
+          {
+            map: mockMap(),
+            imageLayers: [fullLayer, adjLayer],
+            params: {},
+          } as any,
+        ];
+
+        const layerSetFrameQuad = vi.fn();
+        mockedSetFrameQuad.mockImplementationOnce((_tileinfo, layer) => {
+          layer.setFrameQuad = layerSetFrameQuad;
+          return Promise.resolve({} as any);
+        });
+
+        const lsi = createLayerStackImage({
+          singleFrame: 2,
+          baseQuadOptions: { restUrl: "item/1/tiles" },
+        });
+
+        (wrapper.vm as any)._setTileUrls([lsi], 0, lsi.images[0], 0);
+
+        expect(mockedSetFrameQuad).toHaveBeenCalledTimes(1);
+        expect(mockedSetFrameQuad).toHaveBeenCalledWith(
+          lsi.images[0].tileinfo,
+          fullLayer,
+          lsi.baseQuadOptions,
+          {},
+        );
+        expect(layerSetFrameQuad).toHaveBeenCalledTimes(1);
+        expect(layerSetFrameQuad).toHaveBeenCalledWith(2);
+      },
+    );
+
+    it("cancels and clears prior quad state when transitioning from multi-frame to single-frame", () => {
+      mockedStore.dataset = {
+        id: "multi-frame",
+        name: "Multi Frame",
+        width: 1000,
+        height: 800,
+        xy: [0],
+        z: [0, 1],
+        time: [0],
+      } as any;
+      wrapper = mountComponent();
+      vi.clearAllMocks();
+
+      const fullLayer = mockLayer();
+      delete fullLayer.setFrameQuad;
+      const baseQuadTracker = attachBaseQuadSetter(fullLayer);
+      const adjLayer = mockLayer();
+      mockedStore.maps = [
+        {
+          map: mockMap(),
+          imageLayers: [fullLayer, adjLayer],
+          params: {},
+        } as any,
+      ];
+
+      const layerSetFrameQuad = vi.fn();
+      mockedSetFrameQuad.mockImplementationOnce((_tileinfo, layer) => {
+        layer.setFrameQuad = layerSetFrameQuad;
+        layer.baseQuad = { ul: { x: 0, y: 0 } } as any;
+        return Promise.resolve({} as any);
+      });
+
+      const multiLsi = createLayerStackImage({
+        singleFrame: 1,
+        urls: ["http://localhost/api/v1/tile/multi/{z}/{x}/{y}"],
+        fullUrls: ["http://localhost/api/v1/tile/multi/{z}/{x}/{y}?full=1"],
+      });
+      (wrapper.vm as any)._setTileUrls([multiLsi], 0, multiLsi.images[0], 0);
+
+      expect(mockedSetFrameQuad).toHaveBeenCalledTimes(1);
+      expect(fullLayer.baseQuad).not.toBeNull();
+
+      mockedSetFrameQuad.mockClear();
+      mockedCancelFrameQuad.mockClear();
+      layerSetFrameQuad.mockClear();
+      baseQuadTracker.onWrite.mockClear();
+      baseQuadTracker._update.mockClear();
+
+      mockedStore.dataset = {
+        id: "single-frame",
+        name: "Single Frame",
+        width: 1000,
+        height: 800,
+        xy: [0],
+        z: [0],
+        time: [0],
+      } as any;
+      const singleLsi = createLayerStackImage({
+        singleFrame: 0,
+        urls: ["http://localhost/api/v1/tile/single/{z}/{x}/{y}"],
+        fullUrls: ["http://localhost/api/v1/tile/single/{z}/{x}/{y}?full=1"],
+      });
+      (wrapper.vm as any)._setTileUrls([singleLsi], 0, singleLsi.images[0], 0);
+
+      expect(mockedSetFrameQuad).not.toHaveBeenCalled();
+      expect(layerSetFrameQuad).not.toHaveBeenCalled();
+      expect(mockedCancelFrameQuad).toHaveBeenCalledWith(fullLayer);
+      expect(baseQuadTracker.onWrite).toHaveBeenCalledTimes(1);
+      expect(baseQuadTracker.onWrite).toHaveBeenCalledWith(null);
+      expect(baseQuadTracker._update).toHaveBeenCalledTimes(1);
+      expect(fullLayer.baseQuad).toBeNull();
+      expect(fullLayer.setFrameQuad).toBeUndefined();
+
+      // A subsequent single-frame URL update must not re-write baseQuad once cleared.
+      baseQuadTracker.onWrite.mockClear();
+      baseQuadTracker._update.mockClear();
+      const nextSingleLsi = createLayerStackImage({
+        singleFrame: 0,
+        urls: ["http://localhost/api/v1/tile/single-2/{z}/{x}/{y}"],
+        fullUrls: ["http://localhost/api/v1/tile/single-2/{z}/{x}/{y}?full=1"],
+      });
+      (wrapper.vm as any)._setTileUrls(
+        [nextSingleLsi],
+        0,
+        nextSingleLsi.images[0],
+        0,
+      );
+      expect(baseQuadTracker.onWrite).not.toHaveBeenCalled();
+      expect(baseQuadTracker._update).not.toHaveBeenCalled();
+    });
+
+    it("handles datasets with undefined xy/z/time gracefully without invoking setFrameQuad", () => {
+      mockedStore.dataset = {
+        id: "minimal-dataset",
+        name: "Minimal",
+        width: 1000,
+        height: 800,
+      } as any;
+      wrapper = mountComponent();
+      vi.clearAllMocks();
+
+      const fullLayer = mockLayer();
+      delete fullLayer.setFrameQuad;
+      const baseQuadTracker = attachBaseQuadSetter(fullLayer);
+      const adjLayer = mockLayer();
+      mockedStore.maps = [
+        {
+          map: mockMap(),
+          imageLayers: [fullLayer, adjLayer],
+          params: {},
+        } as any,
+      ];
+
+      const lsi = createLayerStackImage({ singleFrame: 0 });
+      (wrapper.vm as any)._setTileUrls([lsi], 0, lsi.images[0], 0);
+
+      expect(mockedSetFrameQuad).not.toHaveBeenCalled();
+      expect(baseQuadTracker.onWrite).not.toHaveBeenCalled();
+      expect(baseQuadTracker._update).not.toHaveBeenCalled();
+      expect(fullLayer.baseQuad).toBeUndefined();
+    });
+
+    it("avoids baseQuad writes on initial multi-frame max-merge/unroll load and clears baseQuad while preserving setFrameQuad on single-slice to max-merge transition", () => {
+      mockedStore.dataset = {
+        id: "multi-frame-max-merge",
+        name: "Multi Frame",
+        width: 1000,
+        height: 800,
+        xy: [0],
+        z: [0, 1],
+        time: [0],
+      } as any;
+      wrapper = mountComponent();
+      vi.clearAllMocks();
+
+      // Part 1: Initial load in max-merge / unroll mode (no prior quad).
+      const initialFullLayer = mockLayer();
+      delete initialFullLayer.setFrameQuad;
+      const initialTracker = attachBaseQuadSetter(initialFullLayer);
+      const initialAdjLayer = mockLayer();
+      mockedStore.maps = [
+        {
+          map: mockMap(),
+          imageLayers: [initialFullLayer, initialAdjLayer],
+          params: {},
+        } as any,
+      ];
+
+      const maxMergeLsi = createLayerStackImage({
+        singleFrame: null,
+        urls: [
+          "http://localhost/api/v1/tile/0/{z}/{x}/{y}",
+          "http://localhost/api/v1/tile/1/{z}/{x}/{y}",
+        ],
+        fullUrls: [
+          "http://localhost/api/v1/tile/0/{z}/{x}/{y}?full=1",
+          "http://localhost/api/v1/tile/1/{z}/{x}/{y}?full=1",
+        ],
+      });
+      (wrapper.vm as any)._setTileUrls(
+        [maxMergeLsi],
+        0,
+        maxMergeLsi.images[0],
+        0,
+      );
+
+      expect(mockedSetFrameQuad).not.toHaveBeenCalled();
+      expect(mockedCancelFrameQuad).not.toHaveBeenCalled();
+      expect(initialTracker.onWrite).not.toHaveBeenCalled();
+      expect(initialTracker._update).not.toHaveBeenCalled();
+
+      // Part 2: Single-slice -> max-merge transition clears baseQuad once
+      // while preserving setFrameQuad and without canceling the quad loader.
+      const fullLayer = mockLayer();
+      delete fullLayer.setFrameQuad;
+      const tracker = attachBaseQuadSetter(fullLayer);
+      const adjLayer = mockLayer();
+      mockedStore.maps = [
+        {
+          map: mockMap(),
+          imageLayers: [fullLayer, adjLayer],
+          params: {},
+        } as any,
+      ];
+
+      const layerSetFrameQuad = vi.fn();
+      mockedSetFrameQuad.mockImplementationOnce((_tileinfo, layer) => {
+        layer.setFrameQuad = layerSetFrameQuad;
+        layer.baseQuad = { ul: { x: 0, y: 0 } } as any;
+        return Promise.resolve({} as any);
+      });
+
+      const singleSliceLsi = createLayerStackImage({
+        singleFrame: 0,
+        urls: ["http://localhost/api/v1/tile/slice/{z}/{x}/{y}"],
+        fullUrls: ["http://localhost/api/v1/tile/slice/{z}/{x}/{y}?full=1"],
+      });
+      (wrapper.vm as any)._setTileUrls(
+        [singleSliceLsi],
+        0,
+        singleSliceLsi.images[0],
+        0,
+      );
+
+      expect(fullLayer.baseQuad).not.toBeNull();
+      mockedSetFrameQuad.mockClear();
+      mockedCancelFrameQuad.mockClear();
+      tracker.onWrite.mockClear();
+      tracker._update.mockClear();
+
+      const transitionedMaxMergeLsi = createLayerStackImage({
+        singleFrame: null,
+        urls: ["http://localhost/api/v1/tile/maxmerge/{z}/{x}/{y}"],
+        fullUrls: ["http://localhost/api/v1/tile/maxmerge/{z}/{x}/{y}?full=1"],
+      });
+      (wrapper.vm as any)._setTileUrls(
+        [transitionedMaxMergeLsi],
+        0,
+        transitionedMaxMergeLsi.images[0],
+        0,
+      );
+
+      expect(mockedSetFrameQuad).not.toHaveBeenCalled();
+      expect(mockedCancelFrameQuad).not.toHaveBeenCalled();
+      expect(tracker.onWrite).toHaveBeenCalledTimes(1);
+      expect(tracker.onWrite).toHaveBeenCalledWith(null);
+      expect(tracker._update).toHaveBeenCalledTimes(1);
+      expect(fullLayer.baseQuad).toBeNull();
+      expect(fullLayer.setFrameQuad).toBe(layerSetFrameQuad);
+    });
+
+    it("hides fullLayer before clearing stale quad state on the !urlsReady branch for a single-frame dataset", () => {
+      mockedStore.dataset = {
+        id: "single-frame",
+        name: "Single Frame",
+        width: 1000,
+        height: 800,
+        xy: [0],
+        z: [0],
+        time: [0],
+      } as any;
+      wrapper = mountComponent();
+      vi.clearAllMocks();
+
+      const fullLayer = mockLayer();
+      const staleSetFrameQuad = vi.fn();
+      fullLayer.setFrameQuad = staleSetFrameQuad;
+      fullLayer.visible(true);
+      const visibleDuringUpdate: boolean[] = [];
+      const tracker = attachBaseQuadSetter(fullLayer, { ul: { x: 0, y: 0 } });
+      tracker._update.mockImplementation(() => {
+        visibleDuringUpdate.push(fullLayer.visible());
+      });
+      const adjLayer = mockLayer();
+      mockedStore.maps = [
+        {
+          map: mockMap(),
+          imageLayers: [fullLayer, adjLayer],
+          params: {},
+        } as any,
+      ];
+
+      const pendingLsi = createLayerStackImage({
+        urls: [],
+        fullUrls: [],
+        hist: null,
+        singleFrame: 0,
+        baseQuadOptions: undefined,
+      });
+      (wrapper.vm as any)._setTileUrls(
+        [pendingLsi],
+        0,
+        pendingLsi.images[0],
+        0,
+      );
+
+      expect(staleSetFrameQuad).not.toHaveBeenCalled();
+      expect(mockedCancelFrameQuad).toHaveBeenCalledWith(fullLayer);
+      expect(tracker.onWrite).toHaveBeenCalledTimes(1);
+      expect(tracker.onWrite).toHaveBeenCalledWith(null);
+      expect(visibleDuringUpdate).toEqual([false]);
+      expect(fullLayer.visible()).toBe(false);
+      expect(fullLayer.baseQuad).toBeNull();
+      expect(fullLayer.setFrameQuad).toBeUndefined();
+    });
+
+    it("clears stale quad state for a single-frame dataset even when fullUrls are unchanged", () => {
+      mockedStore.dataset = {
+        id: "single-frame",
+        name: "Single Frame",
+        width: 1000,
+        height: 800,
+        xy: [0],
+        z: [0],
+        time: [0],
+      } as any;
+      wrapper = mountComponent();
+      vi.clearAllMocks();
+
+      const unchangedFullUrls = [
+        "http://localhost/api/v1/tile/same/{z}/{x}/{y}?full=1",
+      ];
+      const fullLayer = mockLayer();
+      fullLayer._imageUrls = [...unchangedFullUrls];
+      const staleSetFrameQuad = vi.fn();
+      fullLayer.setFrameQuad = staleSetFrameQuad;
+      const tracker = attachBaseQuadSetter(fullLayer, { ul: { x: 0, y: 0 } });
+      const adjLayer = mockLayer();
+      mockedStore.maps = [
+        {
+          map: mockMap(),
+          imageLayers: [fullLayer, adjLayer],
+          params: {},
+        } as any,
+      ];
+
+      const lsi = createLayerStackImage({
+        singleFrame: 0,
+        urls: ["http://localhost/api/v1/tile/same/{z}/{x}/{y}"],
+        fullUrls: unchangedFullUrls,
+      });
+      (wrapper.vm as any)._setTileUrls([lsi], 0, lsi.images[0], 0);
+
+      expect(fullLayer.reset).not.toHaveBeenCalled();
+      expect(mockedSetFrameQuad).not.toHaveBeenCalled();
+      expect(staleSetFrameQuad).not.toHaveBeenCalled();
+      expect(mockedCancelFrameQuad).toHaveBeenCalledWith(fullLayer);
+      expect(tracker.onWrite).toHaveBeenCalledTimes(1);
+      expect(tracker.onWrite).toHaveBeenCalledWith(null);
+      expect(tracker._update).toHaveBeenCalledTimes(1);
+      expect(fullLayer.baseQuad).toBeNull();
+      expect(fullLayer.setFrameQuad).toBeUndefined();
+    });
+
     it("keeps fullLayer disabled on initial load of a single-frame layer without a loaded quad", () => {
+      mockedStore.dataset = {
+        id: "single-frame",
+        name: "Single Frame",
+        width: 1000,
+        height: 800,
+        xy: [0],
+        z: [0],
+        time: [0],
+      } as any;
       wrapper = mountComponent();
       vi.clearAllMocks();
 
@@ -2838,6 +3332,7 @@ describe("ImageViewer", () => {
 
       (wrapper.vm as any)._setTileUrls([lsi], 0, lsi.images[0], 0);
 
+      expect(mockedSetFrameQuad).not.toHaveBeenCalled();
       expect(adjLayer.visible).toHaveBeenCalledWith(true);
       expect(fullLayer.visible).toHaveBeenCalledWith(false);
       expect(fullLayer.visible).not.toHaveBeenCalledWith(true);
@@ -2845,7 +3340,14 @@ describe("ImageViewer", () => {
       expect(fullCss).toHaveBeenLastCalledWith("visibility", "hidden");
       expect(adjCss).toHaveBeenLastCalledWith("visibility", "visible");
 
-      // Also verify an unloaded setFrameQuad (atlas still fetching) stays disabled.
+      // Also verify an unloaded setFrameQuad (multi-frame atlas still fetching)
+      // stays disabled on initial load.
+      mockedStore.dataset = {
+        ...mockedStore.dataset,
+        xy: [0],
+        z: [0, 1],
+        time: [0],
+      } as any;
       const unloadingFullLayer = mockLayer();
       unloadingFullLayer.visible(true);
       unloadingFullLayer.visible.mockClear();
@@ -2867,6 +3369,12 @@ describe("ImageViewer", () => {
     });
 
     it("disables fullLayer immediately when adjLayer is already idle after map.draw()", () => {
+      mockedStore.dataset = {
+        ...mockedStore.dataset,
+        xy: [0],
+        z: [0, 1],
+        time: [0],
+      } as any;
       wrapper = mountComponent();
       vi.clearAllMocks();
 
@@ -2898,6 +3406,15 @@ describe("ImageViewer", () => {
     });
 
     it("only enables fullLayer on contrast change when fullLayer has cached pixels or a baseQuad", () => {
+      mockedStore.dataset = {
+        id: "single-frame",
+        name: "Single Frame",
+        width: 1000,
+        height: 800,
+        xy: [0],
+        z: [0],
+        time: [0],
+      } as any;
       wrapper = mountComponent();
       vi.clearAllMocks();
 
@@ -2939,7 +3456,7 @@ describe("ImageViewer", () => {
         "http://localhost/api/v1/tile/frame0/{z}/{x}/{y}?full=1",
       ];
 
-      // Initial load: single-frame layer starts with fullLayer disabled.
+      // Initial load: single-frame dataset skips setFrameQuad and keeps fullLayer disabled.
       const initialLsi = createLayerStackImage({
         urls: ["http://localhost/api/v1/tile/frame0/{z}/{x}/{y}?c=1"],
         fullUrls,
@@ -2950,13 +3467,15 @@ describe("ImageViewer", () => {
         initialLsi.images[0],
         0,
       );
+      expect(mockedSetFrameQuad).not.toHaveBeenCalled();
       expect(fullLayer.visible()).toBe(false);
       adjLayer.idle = true;
       queuedIdleCallbacks.splice(0).forEach((cb) => cb());
       expect(fullLayer.visible()).toBe(false);
 
-      // Contrast change while fullLayer has NO cached tiles and NO baseQuad:
-      // keep fullLayer disabled and do not hide adjLayer behind an empty layer.
+      // Contrast change on single-frame dataset while fullLayer has NO cached
+      // tiles and NO baseQuad: skips setFrameQuad, keeps fullLayer disabled,
+      // and does not hide adjLayer behind an empty layer.
       fullLayer.visible.mockClear();
       const coldContrastLsi = createLayerStackImage({
         urls: ["http://localhost/api/v1/tile/frame0/{z}/{x}/{y}?c=2"],
@@ -2968,6 +3487,7 @@ describe("ImageViewer", () => {
         coldContrastLsi.images[0],
         0,
       );
+      expect(mockedSetFrameQuad).not.toHaveBeenCalled();
       expect(fullLayer.visible).not.toHaveBeenCalledWith(true);
       expect(fullLayer.visible()).toBe(false);
       expect(fullCss).toHaveBeenLastCalledWith("visibility", "hidden");
@@ -3026,8 +3546,15 @@ describe("ImageViewer", () => {
       expect(fullCss).toHaveBeenLastCalledWith("visibility", "hidden");
       expect(adjCss).toHaveBeenLastCalledWith("visibility", "visible");
 
-      // Contrast change when fullLayer is disabled but has a loaded baseQuad:
-      // baseQuad always covers the image, so fullLayer is transiently enabled.
+      // Contrast change on a multi-frame dataset when fullLayer is disabled
+      // but has a loaded baseQuad: baseQuad covers the image, so fullLayer is
+      // transiently enabled until adjLayer goes idle.
+      mockedStore.dataset = {
+        ...mockedStore.dataset,
+        xy: [0],
+        z: [0, 1],
+        time: [0],
+      } as any;
       fullLayer.activeTiles = {};
       fullLayer.baseQuad = { ul: { x: 0, y: 0 }, lr: { x: 100, y: 100 } };
       fullLayer.visible.mockClear();
@@ -3138,6 +3665,12 @@ describe("ImageViewer", () => {
     });
 
     it("clears stale _imageUrls before enabling fullLayer while waiting on histogram and restores them when ready", () => {
+      mockedStore.dataset = {
+        ...mockedStore.dataset,
+        xy: [0],
+        z: [0, 1],
+        time: [0],
+      } as any;
       wrapper = mountComponent();
       vi.clearAllMocks();
 
@@ -3333,6 +3866,12 @@ describe("ImageViewer", () => {
     });
 
     it("disables both fullLayer and adjLayer when a channel is hidden and restores cleanly when shown", () => {
+      mockedStore.dataset = {
+        ...mockedStore.dataset,
+        xy: [0],
+        z: [0, 1],
+        time: [0],
+      } as any;
       wrapper = mountComponent();
       vi.clearAllMocks();
 

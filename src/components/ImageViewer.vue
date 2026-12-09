@@ -2171,6 +2171,21 @@ function requestLayerHistogram(layer: ILayerStackImage["layer"]) {
   );
 }
 
+// GeoJS's `baseQuad` setter immediately invokes `_update()`, which queues
+// tile fetches before the batched `map.draw()`. Only clear when a quad was
+// actually set.
+function clearLayerBaseQuad(layer: IGeoJSOsmLayer) {
+  if (layer.baseQuad !== null && layer.baseQuad !== undefined) {
+    layer.baseQuad = null;
+  }
+}
+
+function clearLayerFrameQuad(layer: IGeoJSOsmLayer) {
+  cancelFrameQuad(layer);
+  delete layer.setFrameQuad;
+  clearLayerBaseQuad(layer);
+}
+
 /**
  * Set tile urls for all tile layers.
  */
@@ -2188,6 +2203,15 @@ function _setTileUrls(
     urls: (string | undefined)[];
     showFullFallback: boolean;
   }[] = [];
+  // Quad atlases accelerate scrubbing across XY/Z/Time frames. When a dataset
+  // has only a single frame per channel along all three axes, there is nothing
+  // to scrub, so skip the quad_info + tile_frames atlas requests.
+  const hasMultipleFrames = Boolean(
+    dataset.value &&
+      ((dataset.value.xy?.length ?? 0) > 1 ||
+        (dataset.value.z?.length ?? 0) > 1 ||
+        (dataset.value.time?.length ?? 0) > 1),
+  );
 
   const hideFullLayer = (fullLayer: IGeoJSOsmLayer) => {
     // Keep GeoJS visibility enabled while another consumer (e.g. a snapping
@@ -2222,7 +2246,11 @@ function _setTileUrls(
         if (!hist && images.length) {
           requestLayerHistogram(layer);
         }
-        if (singleFrame !== null && fullLayer.setFrameQuad) {
+        if (
+          hasMultipleFrames &&
+          singleFrame !== null &&
+          fullLayer.setFrameQuad
+        ) {
           if (layer.visible) {
             // Clear stale frame URLs before enabling fullLayer so scrubbing
             // from frame 0 to an uncached frame 1 cannot trigger cold HTTP
@@ -2247,11 +2275,20 @@ function _setTileUrls(
             fullLayer.setFrameQuad(singleFrame);
           }
         } else {
+          // Hide the layer before clearing `baseQuad`: GeoJS's `baseQuad`
+          // setter synchronously invokes `_update()`, which early-returns when
+          // the layer is hidden instead of enqueueing stale `_imageUrls`.
           hideFullLayer(fullLayer);
           fullLayer.node().css("visibility", "hidden");
           if (fullLayer._imageUrls?.length) {
             fullLayer._imageUrls = [];
             fullLayer.reset();
+          }
+          if (
+            !hasMultipleFrames &&
+            (fullLayer.baseQuad || fullLayer.setFrameQuad)
+          ) {
+            clearLayerFrameQuad(fullLayer);
           }
         }
         adjLayer.visible(false);
@@ -2285,11 +2322,18 @@ function _setTileUrls(
         if (fullUrlsChanged) {
           fullLayer._imageUrls = fullUrls;
           fullLayer.reset();
-          if (fullUrls.length !== 1 || singleFrame === null) {
-            fullLayer.baseQuad = null;
+          if (!hasMultipleFrames) {
+            clearLayerFrameQuad(fullLayer);
+          } else if (fullUrls.length !== 1 || singleFrame === null) {
+            clearLayerBaseQuad(fullLayer);
           } else if (fullLayer.setFrameQuad) {
             fullLayer.setFrameQuad(singleFrame);
           }
+        } else if (
+          !hasMultipleFrames &&
+          (fullLayer.baseQuad || fullLayer.setFrameQuad)
+        ) {
+          clearLayerFrameQuad(fullLayer);
         }
         if (adjUrlsChanged) {
           adjLayer._imageUrls = urls;
@@ -2310,6 +2354,7 @@ function _setTileUrls(
       // adjLayer, adjLayer is never hidden behind an empty layer, and
       // subsequent pans/zooms never fetch hidden fullLayer tiles.
       const hasLoadedFrameQuad =
+        hasMultipleFrames &&
         fullUrls.length === 1 &&
         singleFrame !== null &&
         Boolean(fullLayer.setFrameQuad) &&
@@ -2341,17 +2386,23 @@ function _setTileUrls(
       if (fullUrlsChanged) {
         fullLayer._imageUrls = fullUrls;
         fullLayer.reset();
-        // or max-merge
-        if (fullUrls.length !== 1 || singleFrame === null) {
-          fullLayer.baseQuad = null;
+        // or max-merge / single-frame dataset (no frames to scrub)
+        if (!hasMultipleFrames) {
+          clearLayerFrameQuad(fullLayer);
+        } else if (fullUrls.length !== 1 || singleFrame === null) {
+          clearLayerBaseQuad(fullLayer);
+        } else if (!fullLayer.setFrameQuad) {
+          initFrameQuad(fullLayer, baseQuadOptions, singleFrame);
         } else {
-          if (!fullLayer.setFrameQuad) {
-            initFrameQuad(fullLayer, baseQuadOptions, singleFrame);
-          } else {
-            fullLayer.setFrameQuad(singleFrame);
-          }
+          fullLayer.setFrameQuad(singleFrame);
         }
       } else if (
+        !hasMultipleFrames &&
+        (fullLayer.baseQuad || fullLayer.setFrameQuad)
+      ) {
+        clearLayerFrameQuad(fullLayer);
+      } else if (
+        hasMultipleFrames &&
         fullUrls.length === 1 &&
         singleFrame !== null &&
         !fullLayer.setFrameQuad
