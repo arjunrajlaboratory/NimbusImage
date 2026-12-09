@@ -51,6 +51,7 @@ import {
   toRaw,
 } from "vue";
 import store from "@/store";
+import sync from "@/store/sync";
 import annotationStore from "@/store/annotation";
 import connectionListStore from "@/store/connectionList";
 import timelapseStore from "@/store/timelapse";
@@ -60,6 +61,11 @@ import lineScanStore, { newLineScanViewerId } from "@/store/lineScan";
 
 import geojs from "geojs";
 import { snapCoordinates } from "@/utils/itk";
+import {
+  acquireFullLayerHold,
+  registerFullLayerTeardown,
+  releaseFullLayerHold,
+} from "@/utils/fullLayerHold";
 
 import { throttle, debounce } from "lodash";
 const THROTTLE = 100;
@@ -3478,6 +3484,40 @@ async function addAnnotationFromGeoJsAnnotation(annotation: IGeoJSAnnotation) {
   await createAnnotationFromTool(coordinates, toolConfiguration);
 }
 
+// Tracks whether this viewer instance has been torn down (e.g. switching from
+// 2D viewer to 3D VolumeViewer) so async snap flows abandon cleanly.
+let isUnmounted = false;
+
+// Waiters for snaps currently awaiting `layerImage.onIdle` or RAF.
+// GeoJS `map.deleteLayer()` / `map.exit()` discards `m_idleHandlers` without
+// firing them, so waking invalidated waiters on unmount or map/dataset/slice
+// transitions guarantees `finally` always releases `fullLayerHold` without
+// prematurely waking valid snaps on unrelated `props.maps` refreshes.
+interface IPendingSnapWaiter {
+  isCurrent: () => boolean;
+  abort: () => void;
+}
+const pendingSnapWaiters = new Set<IPendingSnapWaiter>();
+
+function abortStalePendingSnaps() {
+  if (!pendingSnapWaiters.size) {
+    return;
+  }
+  Array.from(pendingSnapWaiters).forEach((waiter) => {
+    if (!waiter.isCurrent()) {
+      pendingSnapWaiters.delete(waiter);
+      waiter.abort();
+    }
+  });
+}
+
+watch(
+  [() => props.maps, dataset, xy, z, time, () => sync.datasetLoading],
+  () => {
+    abortStalePendingSnaps();
+  },
+);
+
 async function addAnnotationFromSnapping(annotation: IGeoJSAnnotation) {
   if (!annotation || props.maps.length !== 1) {
     return;
@@ -3504,18 +3544,254 @@ async function addAnnotationFromSnapping(annotation: IGeoJSAnnotation) {
   if (!layerImage) {
     return;
   }
-  const canvas = await mapentry.map.screenshot(layerImage, "canvas");
+  // Reject snaps when `fullLayer` has no tile URLs for the current frame
+  // (e.g. while a new frame's histogram is still loading or before `_setTileUrls`
+  // has updated `_imageUrls` to match `store.layerStackImages`).
+  if (
+    Array.isArray(layerImage._imageUrls) &&
+    layerImage._imageUrls.length === 0
+  ) {
+    return;
+  }
+  const matchingLayerStack = store.layerStackImages?.find(
+    (l) => l.layer.id === layerId,
+  );
+  if (matchingLayerStack) {
+    const expectedFullUrls = matchingLayerStack.fullUrls;
+    if (!expectedFullUrls?.[0]) {
+      return;
+    }
+    if (
+      layerImage._imageUrls !== undefined &&
+      (layerImage._imageUrls.length !== expectedFullUrls.length ||
+        expectedFullUrls.some(
+          (url, idx) => url !== layerImage._imageUrls?.[idx],
+        ))
+    ) {
+      return;
+    }
+  }
+
+  // Capture dataset, slice, camera, layer binding, and fullLayer URLs before
+  // awaiting cold fullLayer tiles / paint / snapping so unmount, navigation,
+  // slice/camera change, or layer reconfiguration mid-snap cancels cleanly
+  // instead of snapping against or saving onto the wrong frame/viewport.
+  const captureCamera = () => {
+    const map = mapentry.map;
+    const zoom = typeof map.zoom === "function" ? map.zoom() : undefined;
+    const rawCenter =
+      typeof map.center === "function" ? map.center() : undefined;
+    const center =
+      rawCenter && typeof rawCenter === "object"
+        ? { x: rawCenter.x, y: rawCenter.y }
+        : undefined;
+    const rotation =
+      typeof map.rotation === "function" ? map.rotation() : undefined;
+    const rawSize = typeof map.size === "function" ? map.size() : undefined;
+    const size =
+      rawSize && typeof rawSize === "object"
+        ? { width: rawSize.width, height: rawSize.height }
+        : undefined;
+    return { zoom, center, rotation, size };
+  };
+  const snapContext = {
+    datasetId: dataset.value?.id,
+    xy: xy.value,
+    z: z.value,
+    time: time.value,
+    camera: captureCamera(),
+    initialFullUrls: layerImage._imageUrls ? [...layerImage._imageUrls] : null,
+  };
+  const cameraUnchanged = () => {
+    const current = captureCamera();
+    if (
+      snapContext.camera.zoom !== current.zoom ||
+      snapContext.camera.rotation !== current.rotation
+    ) {
+      return false;
+    }
+    if (
+      snapContext.camera.center === undefined ||
+      current.center === undefined
+    ) {
+      if (snapContext.camera.center !== current.center) {
+        return false;
+      }
+    } else if (
+      snapContext.camera.center.x !== current.center.x ||
+      snapContext.camera.center.y !== current.center.y
+    ) {
+      return false;
+    }
+    if (snapContext.camera.size === undefined || current.size === undefined) {
+      return snapContext.camera.size === current.size;
+    }
+    return (
+      snapContext.camera.size.width === current.size.width &&
+      snapContext.camera.size.height === current.size.height
+    );
+  };
+  const fullUrlsUnchanged = () => {
+    const current = layerImage._imageUrls ?? null;
+    if (snapContext.initialFullUrls === null) {
+      return current === null;
+    }
+    return (
+      current !== null &&
+      current.length === snapContext.initialFullUrls.length &&
+      snapContext.initialFullUrls.every((url, idx) => url === current[idx])
+    );
+  };
+  let layerTornDown = false;
+  const isLayerStillAttached = () =>
+    !layerTornDown &&
+    !isUnmounted &&
+    props.maps.some(
+      (entry) =>
+        toRaw(entry) === toRaw(mapentry) &&
+        entry.imageLayers.some((l) => toRaw(l) === toRaw(layerImage)),
+    );
+  const isSnapContextCurrent = () =>
+    !layerTornDown &&
+    !isUnmounted &&
+    !sync.datasetLoading &&
+    dataset.value?.id === snapContext.datasetId &&
+    xy.value === snapContext.xy &&
+    z.value === snapContext.z &&
+    time.value === snapContext.time &&
+    cameraUnchanged() &&
+    store.getLayerIndexFromId(layerId) === layerIndex &&
+    props.maps.length === 1 &&
+    toRaw(props.maps[0]) === toRaw(mapentry) &&
+    toRaw(mapentry.imageLayers[layerIndex * 2]) === toRaw(layerImage) &&
+    fullUrlsUnchanged();
+
+  if (!isSnapContextCurrent()) {
+    return;
+  }
+
+  const viewportEvents = [
+    geojs.event.pan,
+    geojs.event.zoom,
+    geojs.event.rotate,
+    geojs.event.resize,
+  ].filter(Boolean) as string[];
+
+  const awaitCancellable = (
+    start: (onReady: () => void) => (() => void) | void,
+  ) =>
+    new Promise<boolean>((resolve) => {
+      let settled = false;
+      let unregisterTeardown: (() => void) | null = null;
+      let cleanupStart: (() => void) | null = null;
+      const canListenViewport =
+        typeof mapentry.map.geoOn === "function" &&
+        typeof mapentry.map.geoOff === "function" &&
+        viewportEvents.length > 0;
+      const onViewportChange = () => {
+        if (!cameraUnchanged()) {
+          settle(false);
+        }
+      };
+      const waiter: IPendingSnapWaiter = {
+        isCurrent: isSnapContextCurrent,
+        abort: () => settle(false),
+      };
+      const settle = (value: boolean) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        pendingSnapWaiters.delete(waiter);
+        unregisterTeardown?.();
+        if (canListenViewport) {
+          viewportEvents.forEach((evt) =>
+            mapentry.map.geoOff(evt, onViewportChange),
+          );
+        }
+        cleanupStart?.();
+        resolve(value);
+      };
+      pendingSnapWaiters.add(waiter);
+      unregisterTeardown = registerFullLayerTeardown(layerImage, () => {
+        layerTornDown = true;
+        settle(false);
+      });
+      if (canListenViewport) {
+        viewportEvents.forEach((evt) =>
+          mapentry.map.geoOn(evt, onViewportChange),
+        );
+      }
+      cleanupStart = start(() => settle(true)) ?? null;
+    });
+
+  // `fullLayer` is kept `visible(false)` when idle to avoid duplicate tile
+  // fetches on pan/zoom; GeoJS `map.screenshot` skips layers with
+  // `visible() === false`. Acquire a shared hold so ImageViewer cannot disable
+  // `fullLayer` mid-snap (e.g. when toggling another channel), keeping CSS
+  // `visibility: hidden` when the layer was not already shown.
+  const canManageVisibility = typeof layerImage.visible === "function";
+  let canvas: HTMLCanvasElement;
+  if (canManageVisibility) {
+    acquireFullLayerHold(layerImage);
+  }
+  try {
+    if (canManageVisibility) {
+      if (layerImage.visible() !== true) {
+        layerImage.node?.().css("visibility", "hidden");
+        layerImage.visible(true);
+      }
+      if (typeof layerImage.onIdle === "function") {
+        const ready = await awaitCancellable((onReady) => {
+          layerImage.onIdle(onReady);
+        });
+        if (!ready || !isSnapContextCurrent()) {
+          return;
+        }
+      }
+      layerImage.draw?.();
+      // Canvas-rendered GeoJS layers schedule painting on the next animation
+      // frame via map.scheduleAnimationFrame(), so wait one frame before
+      // reading pixels via map.screenshot().
+      const painted = await awaitCancellable((onReady) => {
+        const rafId = window.requestAnimationFrame(onReady);
+        return () => window.cancelAnimationFrame?.(rafId);
+      });
+      if (!painted || !isSnapContextCurrent()) {
+        return;
+      }
+    }
+    canvas = await mapentry.map.screenshot(layerImage, "canvas");
+  } finally {
+    if (canManageVisibility && releaseFullLayerHold(layerImage) === 0) {
+      if (
+        isLayerStillAttached() &&
+        layerImage.node?.().css("visibility") !== "visible"
+      ) {
+        layerImage.visible(false);
+      }
+    }
+  }
+  if (!isSnapContextCurrent()) {
+    return;
+  }
   const blob: Blob | null = await new Promise((r) => canvas.toBlob(r));
-  if (!blob) {
+  if (!blob || !isSnapContextCurrent()) {
     return;
   }
   const array = new Uint8Array(await blob.arrayBuffer());
+  if (!isSnapContextCurrent()) {
+    return;
+  }
   const snappedCoordinates = await snapCoordinates(
     coordinates,
     array,
     toolConfiguration,
     mapentry.map,
   );
+  if (!isSnapContextCurrent()) {
+    return;
+  }
   if (!snappedCoordinates || !snappedCoordinates.length) {
     logError("Failed to compute new coordinates for the snapping tool");
     return;
@@ -5808,6 +6084,8 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  isUnmounted = true;
+  abortStalePendingSnaps();
   window.removeEventListener("mouseup", handleWindowMouseUp, true);
   window.removeEventListener("blur", handleWindowBlur);
   window.removeEventListener("keydown", handleWindowKeyDown);
