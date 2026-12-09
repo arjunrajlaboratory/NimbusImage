@@ -2162,6 +2162,21 @@ function requestLayerHistogram(layer: ILayerStackImage["layer"]) {
   );
 }
 
+// GeoJS's `baseQuad` setter immediately invokes `_update()`, which queues
+// tile fetches before the batched `map.draw()`. Only clear when a quad was
+// actually set.
+function clearLayerBaseQuad(layer: IGeoJSOsmLayer) {
+  if (layer.baseQuad !== null && layer.baseQuad !== undefined) {
+    layer.baseQuad = null;
+  }
+}
+
+function clearLayerFrameQuad(layer: IGeoJSOsmLayer) {
+  cancelFrameQuad(layer);
+  delete layer.setFrameQuad;
+  clearLayerBaseQuad(layer);
+}
+
 /**
  * Set tile urls for all tile layers.
  */
@@ -2180,6 +2195,15 @@ function _setTileUrls(
     urls: (string | undefined)[];
     adjUrlsChanged: boolean;
   }[] = [];
+  // Quad atlases accelerate scrubbing across XY/Z/Time frames. When a dataset
+  // has only a single frame per channel along all three axes, there is nothing
+  // to scrub, so skip the quad_info + tile_frames atlas requests.
+  const hasMultipleFrames = Boolean(
+    dataset.value &&
+      ((dataset.value.xy?.length ?? 0) > 1 ||
+        (dataset.value.z?.length ?? 0) > 1 ||
+        (dataset.value.time?.length ?? 0) > 1),
+  );
 
   mll.forEach(
     (
@@ -2196,7 +2220,11 @@ function _setTileUrls(
         if (!hist && images.length) {
           requestLayerHistogram(layer);
         }
-        if (singleFrame !== null && fullLayer.setFrameQuad) {
+        if (
+          hasMultipleFrames &&
+          singleFrame !== null &&
+          fullLayer.setFrameQuad
+        ) {
           fullLayer.setFrameQuad(singleFrame);
           fullLayer.visible(true);
           fullLayer
@@ -2204,7 +2232,16 @@ function _setTileUrls(
             .css("visibility", layer.visible ? "visible" : "hidden");
           adjLayer.node().css("visibility", "hidden");
         } else {
+          // Hide the layer before clearing `baseQuad`: GeoJS's `baseQuad`
+          // setter synchronously invokes `_update()`, which early-returns when
+          // the layer is hidden instead of enqueueing stale `_imageUrls`.
           fullLayer.visible(false);
+          if (
+            !hasMultipleFrames &&
+            (fullLayer.baseQuad || fullLayer.setFrameQuad)
+          ) {
+            clearLayerFrameQuad(fullLayer);
+          }
         }
         adjLayer.visible(false);
         adjLayer.node().css("visibility", "hidden");
@@ -2223,9 +2260,17 @@ function _setTileUrls(
       ) {
         fullLayer._imageUrls = fullUrls;
         fullLayer.reset();
-        // or max-merge
-        if (fullUrls.length !== 1 || singleFrame === null) {
-          fullLayer.baseQuad = null;
+        // or max-merge / single-frame dataset (no frames to scrub)
+        if (
+          fullUrls.length !== 1 ||
+          singleFrame === null ||
+          !hasMultipleFrames
+        ) {
+          if (!hasMultipleFrames) {
+            clearLayerFrameQuad(fullLayer);
+          } else {
+            clearLayerBaseQuad(fullLayer);
+          }
         } else {
           if (!fullLayer.setFrameQuad) {
             const progessObject = { progress: 0, total: 0 };
@@ -2236,8 +2281,13 @@ function _setTileUrls(
               },
             });
           }
-          fullLayer.setFrameQuad!(singleFrame);
+          fullLayer.setFrameQuad?.(singleFrame);
         }
+      } else if (
+        !hasMultipleFrames &&
+        (fullLayer.baseQuad || fullLayer.setFrameQuad)
+      ) {
+        clearLayerFrameQuad(fullLayer);
       }
       const adjImageUrls = adjLayer._imageUrls;
       const adjUrlsChanged =
