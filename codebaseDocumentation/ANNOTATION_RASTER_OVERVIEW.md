@@ -782,6 +782,19 @@ Per `CLAUDE.md`, every item names its test:
   visibility transition — _"lazily creates the layer and refreshes its URL on
   mutations"_ and _"shows delayed progress while overview tiles load and
   completes on idle"_.
+- **Transient cropped-ancestor fallback (zero halos on pan)**: while zoomed in
+  with `keepLower: false`, panning into uncached tiles draws cropped sub-rects
+  from cached/pinned coarser ancestors without mutating LRU order or invoking
+  `tileCropFromBounds` on pseudo-tiles, suppresses/retires fallbacks whenever
+  overlapping real tiles draw, and restores fallbacks if `_purge` drops an
+  active ancestor mid-load — _"draws cropped fallback from cached ancestor when
+  panning into uncached tiles and removes it on drawTile"_, _"works with real
+  GeoJS tileCropFromBounds calling tile.bounds() and falls back to
+  tilesMaxBounds when target tile is absent"_, _"retires overlapping fallbacks
+  when a coarser real tile draws and skips creating fallbacks over finer active
+  tiles"_, _"peeks tile cache with noMove=true so fallback checks never perturb
+  LRU order"_, and _"restores fallbacks and redraws when _purge removes an
+  overlapping ancestor while target tiles are still loading"_.
 - **Mixed layer-unroll fallback**: shared vector visibility is suppressed only
   when every mounted map viewer is raster-active, so a group above the raster
   selector limit keeps its vectors even when a sibling group uses the raster —

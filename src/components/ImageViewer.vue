@@ -348,6 +348,7 @@ import {
   annotationRasterSelectorsForLayers,
   annotationRasterSelectorsSupported,
 } from "@/utils/annotationOverview";
+import { attachAnnotationOverviewFallback } from "@/utils/annotationOverviewFallback";
 
 function generateFilterURL(
   index: number,
@@ -1979,6 +1980,7 @@ function _syncAnnotationOverviewLayer(
     );
     readDepthBitsNow(mapentry.annotationOverviewLayer);
     hookAnnotationOverviewTileErrors(mapentry.annotationOverviewLayer);
+    attachAnnotationOverviewFallback(mapentry.annotationOverviewLayer);
     mapentry.annotationOverviewLayer.node().css({ "mix-blend-mode": "unset" });
     const mapIndex = maps.value.indexOf(mapentry);
     if (mapIndex >= 0) {
