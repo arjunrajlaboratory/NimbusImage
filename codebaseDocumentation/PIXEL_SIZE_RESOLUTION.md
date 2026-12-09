@@ -182,6 +182,6 @@ collection write access.
 **Warning and inputs.**
 
 - The triangle shows only for an undecided conflict — *"warns only about a conflict nobody chose"*, *"shows no warning for a pixel size someone chose on purpose"*.
-- A dataset switch while the triangle shows does not delete it twice — *"moves the warning icon to a reset map without deleting it from the exited layer"*.
+- A dataset switch while the triangle shows does not delete it twice — *"moves the warning icon to a reset map without deleting it from the exited layer"*; both scale bars recreate on the new map's UI layer without touching the exited layer — *"recreates the scale bar on the new uiLayer after a dataset switch resets the map"*, *"recreates the pixel scale bar on the new uiLayer after a dataset switch resets the map"*, *"deletes the pixel scale bar when hidden even while the physical scale bar is off"*.
 - `"um"` and other spellings are sizes; an unknown view override hides nothing — *"reads a script's \"um\" as µm instead of an unconvertible unit"*, *"does not let an unknown personal override hide the file's calibration"*.
 - Spatial adoption never writes over a calibrated file — *"does not adopt over a calibrated file's own pixel size"*.

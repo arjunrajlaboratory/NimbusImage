@@ -302,6 +302,7 @@ import {
   SamAnnotationToolStateSymbol,
 } from "@/store/model";
 import { logWarning } from "@/utils/log";
+import { convertLength } from "@/utils/conversion";
 import {
   acquireFullLayerHold,
   releaseFullLayerHold,
@@ -1543,17 +1544,172 @@ describe("ImageViewer", () => {
 
   // ---- 8. Scale Widgets ----
 
-  describe("scale widgets", () => {
-    beforeEach(() => {
-      wrapper = mountComponent();
-    });
+  function widgetsOf(uiLayer: any, name: string) {
+    const deleted = new Set(
+      uiLayer.deleteWidget.mock.calls.map((call: any[]) => call[0]),
+    );
+    return uiLayer.createWidget.mock.calls
+      .map((call: any[], i: number) => ({
+        name: call[0],
+        arg: call[1],
+        widget: uiLayer.createWidget.mock.results[i].value,
+      }))
+      .filter((entry: any) => entry.name === name)
+      .filter((entry: any) => !deleted.has(entry.widget));
+  }
 
+  describe("scale widgets", () => {
     it("does not create scale widget when showScalebar is false", () => {
+      wrapper = mountComponent();
       expect((wrapper.vm as any).scaleWidget).toBeNull();
     });
 
     it("does not create pixel scale widget when showPixelScalebar is false", () => {
+      wrapper = mountComponent();
       expect((wrapper.vm as any).scalePixelWidget).toBeNull();
+    });
+
+    it("recreates the scale bar on the new uiLayer after a dataset switch resets the map", async () => {
+      mockedStore.layerStackImages = [createLayerStackImage()];
+      mockedStore.showScalebar = true;
+      wrapper = mountComponent();
+      const oldUiLayer = (mockedStore.maps[0] as any).uiLayer;
+      const oldScaleWidget = (wrapper.vm as any).scaleWidget;
+      expect(oldScaleWidget).not.toBeNull();
+      expect(oldScaleWidget.layer()).toBe(oldUiLayer);
+      oldUiLayer.deleteWidget.mockClear();
+
+      // Switch to a second dataset in the same collection: dataset watcher
+      // flags resetMapsOnDraw, then draw() exits the old map and creates a new
+      // uiLayer with the same pixel size.
+      mockedStore.dataset = {
+        id: "dataset2",
+        name: "Test Dataset 2",
+        width: 1000,
+        height: 800,
+      } as any;
+      await nextTick();
+      (wrapper.vm as any).draw();
+
+      const newUiLayer = (mockedStore.maps[0] as any).uiLayer;
+      expect(newUiLayer).not.toBe(oldUiLayer);
+      expect(oldUiLayer.deleteWidget).not.toHaveBeenCalled();
+      const newScaleWidgets = widgetsOf(newUiLayer, "scale");
+      expect(newScaleWidgets).toHaveLength(1);
+      expect((wrapper.vm as any).scaleWidget).toBe(newScaleWidgets[0].widget);
+      expect((wrapper.vm as any).scaleWidget.layer()).toBe(newUiLayer);
+    });
+
+    it("recreates the pixel scale bar on the new uiLayer after a dataset switch resets the map", async () => {
+      mockedStore.layerStackImages = [createLayerStackImage()];
+      mockedStore.showScalebar = false;
+      mockedStore.showPixelScalebar = true;
+      wrapper = mountComponent();
+      const oldUiLayer = (mockedStore.maps[0] as any).uiLayer;
+      const oldPixelWidget = (wrapper.vm as any).scalePixelWidget;
+      expect(oldPixelWidget).not.toBeNull();
+      expect(oldPixelWidget.layer()).toBe(oldUiLayer);
+      oldUiLayer.deleteWidget.mockClear();
+
+      mockedStore.dataset = {
+        id: "dataset2",
+        name: "Test Dataset 2",
+        width: 1000,
+        height: 800,
+      } as any;
+      await nextTick();
+      (wrapper.vm as any).draw();
+
+      const newUiLayer = (mockedStore.maps[0] as any).uiLayer;
+      expect(newUiLayer).not.toBe(oldUiLayer);
+      expect(oldUiLayer.deleteWidget).not.toHaveBeenCalled();
+      const newScaleWidgets = widgetsOf(newUiLayer, "scale");
+      expect(newScaleWidgets).toHaveLength(1);
+      expect((wrapper.vm as any).scalePixelWidget).toBe(
+        newScaleWidgets[0].widget,
+      );
+      expect((wrapper.vm as any).scalePixelWidget.layer()).toBe(newUiLayer);
+    });
+
+    it("deletes the pixel scale bar when hidden even while the physical scale bar is off", async () => {
+      mockedStore.layerStackImages = [createLayerStackImage()];
+      mockedStore.showScalebar = false;
+      mockedStore.showPixelScalebar = true;
+      wrapper = mountComponent();
+      const uiLayer = (mockedStore.maps[0] as any).uiLayer;
+      const pixelWidget = (wrapper.vm as any).scalePixelWidget;
+      expect((wrapper.vm as any).scaleWidget).toBeNull();
+      expect(pixelWidget).not.toBeNull();
+      expect(widgetsOf(uiLayer, "scale")).toHaveLength(1);
+
+      mockedStore.showPixelScalebar = false;
+      await nextTick();
+
+      expect(uiLayer.deleteWidget).toHaveBeenCalledWith(pixelWidget);
+      expect((wrapper.vm as any).scalePixelWidget).toBeNull();
+      expect(widgetsOf(uiLayer, "scale")).toHaveLength(0);
+    });
+
+    it("removes the scale bar when pixelSize becomes zero or invalid", async () => {
+      mockedStore.layerStackImages = [createLayerStackImage()];
+      mockedStore.showScalebar = true;
+      wrapper = mountComponent();
+      const uiLayer = (mockedStore.maps[0] as any).uiLayer;
+      const widget = (wrapper.vm as any).scaleWidget;
+      expect(widget).not.toBeNull();
+
+      vi.mocked(convertLength).mockReturnValue(0);
+      try {
+        mockedStore.scales = { pixelSize: { value: 0, unit: "m" } } as any;
+        await nextTick();
+
+        expect(uiLayer.deleteWidget).toHaveBeenCalledWith(widget);
+        expect((wrapper.vm as any).scaleWidget).toBeNull();
+        expect(widgetsOf(uiLayer, "scale")).toHaveLength(0);
+      } finally {
+        vi.mocked(convertLength).mockReturnValue(0.0005);
+      }
+    });
+
+    it("clears scale widgets and warning element when maps shrink to zero", async () => {
+      mockedStore.pixelSizeResolution = {
+        pixelSize: { value: 0.00065, unit: "mm" },
+        source: "calibration",
+        calibration: { value: 0.00065, unit: "mm" },
+        collection: { value: 0.325, unit: "µm" },
+        conflict: "collectionIgnored",
+      } as any;
+      try {
+        mockedStore.layerMode = "unroll" as any;
+        mockedStore.layerStackImages = [createLayerStackImage()];
+        mockedStore.showScalebar = true;
+        mockedStore.showPixelScalebar = true;
+        wrapper = mountComponent();
+        expect((wrapper.vm as any).scaleWidget).not.toBeNull();
+        expect((wrapper.vm as any).scalePixelWidget).not.toBeNull();
+        expect((wrapper.vm as any).scaleWarningElement).not.toBeNull();
+
+        // Hide all layers in unroll mode: mapLayerList becomes empty, shrinking
+        // maps to 0 and exiting map 0.
+        mockedStore.layerStackImages = [
+          createLayerStackImage({ layer: { visible: false } }),
+        ];
+        await nextTick();
+        (wrapper.vm as any).draw();
+
+        expect(mockedStore.maps).toHaveLength(0);
+        expect((wrapper.vm as any).scaleWidget).toBeNull();
+        expect((wrapper.vm as any).scalePixelWidget).toBeNull();
+        expect((wrapper.vm as any).scaleWarningElement).toBeNull();
+      } finally {
+        mockedStore.pixelSizeResolution = {
+          pixelSize: { value: 0.00065, unit: "mm" },
+          source: "calibration",
+          calibration: { value: 0.00065, unit: "mm" },
+          collection: null,
+          conflict: null,
+        } as any;
+      }
     });
   });
 
@@ -1571,20 +1727,6 @@ describe("ImageViewer", () => {
       mockedStore.showScalebar = true;
       wrapper = mountComponent();
       return (mockedStore.maps[0] as any).uiLayer;
-    }
-
-    function widgetsOf(uiLayer: any, name: string) {
-      const deleted = new Set(
-        uiLayer.deleteWidget.mock.calls.map((call: any[]) => call[0]),
-      );
-      return uiLayer.createWidget.mock.calls
-        .map((call: any[], i: number) => ({
-          name: call[0],
-          arg: call[1],
-          widget: uiLayer.createWidget.mock.results[i].value,
-        }))
-        .filter((entry: any) => entry.name === name)
-        .filter((entry: any) => !deleted.has(entry.widget));
     }
 
     afterEach(() => {
@@ -1643,7 +1785,7 @@ describe("ImageViewer", () => {
 
       // A dataset switch exits map 0 (GeoJS deletes its widgets, and a
       // second deleteWidget throws on the null canvas) and builds a new one.
-      const newLayer = mockLayer();
+      const newLayer = markRaw(mockLayer());
       (mockedStore.maps[0] as any).uiLayer = newLayer;
       // A new scales object redraws the scale bar (convertLength is mocked
       // to a constant, so a different size would not change the warning).
@@ -1657,6 +1799,8 @@ describe("ImageViewer", () => {
       expect((wrapper.vm as any).scaleWarningElement).toBe(
         warnings[warnings.length - 1].widget.canvas(),
       );
+      expect(widgetsOf(newLayer, "scale").length).toBeGreaterThan(0);
+      expect((wrapper.vm as any).scaleWidget.layer()).toBe(newLayer);
     });
 
     it("shows no warning for a pixel size someone chose on purpose", async () => {

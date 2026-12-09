@@ -1449,6 +1449,9 @@ function updateBackgroundColor() {
 function updateScaleWidget() {
   const uiLayer = maps.value[0]?.uiLayer;
   if (!uiLayer) {
+    scaleWidget = null;
+    scaleWarningWidget = null;
+    scaleWarningElement.value = null;
     return;
   }
   const pixelSizeScale = pixelSize.value;
@@ -1463,12 +1466,17 @@ function updateScaleWidget() {
   const oldWidgetLayer = scaleWidget?.layer();
   if (
     scaleWidget &&
-    (scaleWidget.options("scale") !== pixelSizeM ||
+    (oldWidgetLayer !== uiLayer ||
+      scaleWidget.options("scale") !== pixelSizeM ||
       scaleWidgetRight !== right ||
-      !showScalebar.value)
+      !showScalebar.value ||
+      !(pixelSizeM > 0))
   ) {
-    if (oldWidgetLayer && oldWidgetLayer === uiLayer) {
-      oldWidgetLayer.deleteWidget(scaleWidget);
+    // A widget on another layer belongs to a map that was reset: its layer's
+    // exit already deleted it, and deleting it again throws. Only delete one
+    // that is still on the live layer.
+    if (oldWidgetLayer === uiLayer) {
+      uiLayer.deleteWidget(scaleWidget);
     }
     scaleWidget = null;
   }
@@ -1522,12 +1530,16 @@ function updateScaleWarningWidget(uiLayer: IGeoJSUiLayer, show: boolean) {
 function updateScalePixelWidget() {
   const uiLayer = maps.value[0]?.uiLayer;
   if (!uiLayer) {
+    scalePixelWidget = null;
     return;
   }
-  const oldWidgetLayer = scaleWidget?.layer();
-  if (scalePixelWidget && !showPixelScalebar.value) {
-    if (oldWidgetLayer && oldWidgetLayer === uiLayer) {
-      oldWidgetLayer.deleteWidget(scalePixelWidget);
+  const oldWidgetLayer = scalePixelWidget?.layer();
+  if (
+    scalePixelWidget &&
+    (oldWidgetLayer !== uiLayer || !showPixelScalebar.value)
+  ) {
+    if (oldWidgetLayer === uiLayer) {
+      uiLayer.deleteWidget(scalePixelWidget);
     }
     scalePixelWidget = null;
   }
@@ -2528,6 +2540,10 @@ function draw() {
     cancelMapImageLayerQuads(removedMap);
     removedMap?.map.exit();
     store.popMap();
+  }
+  if (maps.value.length === 0) {
+    updateScaleWidget();
+    updateScalePixelWidget();
   }
   let baseLayerIndex = 0;
   const currentResetMaps = resetMapsOnDraw.value;
