@@ -523,9 +523,16 @@ const blankUrl =
 // image tiles over HTTP/1.1 sockets and making small pans stay inside cached
 // tiles.
 const ANNOTATION_OVERVIEW_TILE_SIZE = 1024;
-// GeoJS lowers default cacheSize from 600 to 200 when keepLower is false; keep
-// 600 (matching image layers) so zoomed/panned tiles stay cached in memory.
-const ANNOTATION_OVERVIEW_CACHE_SIZE = 600;
+// GeoJS keeps live RGBA WebGL textures (4 bytes/pixel) in the layer cache until
+// eviction, so size the cache from a byte budget rather than a raw tile count.
+// 600 MiB yields 150 tiles at 1024x1024 (3x the map area of GeoJS's 200x512px
+// default, covering an entire 0..maxLevel-1 pyramid on ~40K images without
+// risking GPU memory exhaustion).
+const ANNOTATION_OVERVIEW_CACHE_BUDGET_BYTES = 600 * 1024 * 1024;
+const ANNOTATION_OVERVIEW_CACHE_SIZE = Math.floor(
+  ANNOTATION_OVERVIEW_CACHE_BUDGET_BYTES /
+    (ANNOTATION_OVERVIEW_TILE_SIZE * ANNOTATION_OVERVIEW_TILE_SIZE * 4),
+);
 const ANNOTATION_OVERVIEW_FALLBACK_COLOR = "#FFD700";
 const ANNOTATION_OVERVIEW_PROGRESS_DELAY_MS = 300;
 // A raster tile can fail transiently: the backend answers 503 + Retry-After: 1
@@ -1939,11 +1946,14 @@ function _syncAnnotationOverviewLayer(
         y: Math.ceil(someImage.sizeY / ANNOTATION_OVERVIEW_TILE_SIZE / scale),
       };
     };
+    // Match backend renderRasterTile validWidth/validHeight (math.ceil) and
+    // createImageTileOverlayLayer: rounding down clips a server-rendered edge
+    // pixel and collapses an axis narrower than `scale` at coarse levels to 0.
     params.layer.tilesMaxBounds = (level: number) => {
       const scale = Math.pow(2, coordinateMaxLevel - level);
       return {
-        x: Math.floor(someImage.sizeX / scale),
-        y: Math.floor(someImage.sizeY / scale),
+        x: Math.ceil(someImage.sizeX / scale),
+        y: Math.ceil(someImage.sizeY / scale),
       };
     };
     params.layer.crossDomain = "use-credentials";

@@ -180,9 +180,9 @@ tile (x,y) covers image-space
 
 At `z == maxLevel` one tile pixel is one image pixel: full resolution.
 For example, a map backed by 256 px image tiles can have `maxLevel = 8`
-while the overview uses 512 px tiles. Inferring `maxLevel = 7` from those
-overview tiles would rasterize coordinates at half the scale GeoJS uses to
-position the layer.
+while the overview uses 1024 px tiles. Inferring `maxLevel = 6` from those
+overview tiles would rasterize coordinates at a quarter of the scale GeoJS
+uses to position the layer.
 Coordinate transform when drawing into tile `(z, x, y)`:
 
 ```
@@ -420,11 +420,14 @@ In `ImageViewer.vue`, one additional GeoJS `osm` layer per map entry
 (created alongside the existing layers around `:1111-1172`):
 
 - Start with `geojs.util.pixelCoordinateParams(el, sizeX, sizeY, 1024,
-  1024)`, then override `maxLevel`, `tilesAtZoom`, and `tilesMaxBounds` to
-  use the existing image map's coordinate max level, plus `cacheSize: 600`
-  and clamped `tileRounding: Math.floor`. The 1024 px overview
-  tile size stays independent, but its scale and extent exactly match the
-  native image pyramid (§3.2).
+  1024)`, then override `maxLevel`, `tilesAtZoom`, and `tilesMaxBounds`
+  (`Math.ceil`, matching backend `validWidth`/`validHeight`) to use the
+  existing image map's coordinate max level, plus a VRAM-bounded `cacheSize`
+  (`150` tiles ≈ 600 MiB RGBA) and clamped `tileRounding: Math.floor`
+  (trading up to 2× linear upscaling on fractional zooms for 4× fewer tiles
+  and avoiding `maxLevel` raster fetches right before the vector switch).
+  The 1024 px overview tile size stays independent, but its scale and extent
+  exactly match the native image pyramid (§3.2).
 - `url` callback substitutes `{z}/{x}/{y}` in the template from §4.2 and
   returns `undefined` for out-of-range tile indices (GeoJS skips them),
   like the existing `blankUrl` handling (`ImageViewer.vue:1272-1291`).
@@ -549,7 +552,7 @@ annotations, 17,700,404 vertices) after the single-pass packing change:
   shapes); low-zoom tiles over dense frames must route sub-pixel shapes
   through the numpy splat path and stay ≤ 200 ms even at 700k.
 - **Memory**: geometry cache ≤ ~300 MB total (LRU 3 + TTL 120 s);
-  per-tile transient ≤ ~5 MB.
+  per-tile transient ≤ ~16 MB at 1024 px (≤ ~5 MB at 512 px).
 - **Client**: no additional per-frame work when the feature is disabled
   (zero-cost when off); enabling it must not regress the existing
   stub/hydration path budgets (see the regression checklists referenced
@@ -719,9 +722,13 @@ Per `CLAUDE.md`, every item names its test:
   401 while the same read-only request with Girder's auth cookie returns 200 —
   _"testAccessAndEtagInvalidation"_ plus the in-browser private-dataset pass.
 - **Coordinate-pyramid alignment**: a 1024 px overview layer on a map backed
-  by 256 px image tiles uses the image map's max level for both server scale
-  and GeoJS tile bounds — _"testImagePyramidLevelControlsCoordinateScale"_ and
+  by smaller image tiles uses the image map's max level for both server scale
+  and `Math.ceil` GeoJS tile bounds — _"testImagePyramidLevelControlsCoordinateScale"_ and
   _"lazily creates the layer and refreshes its URL on mutations"_.
+- **Bounded raster tile cache & clamped floor zoom rounding**: the 1024 px
+  overview layer caps its WebGL texture cache to a 600 MiB RGBA budget
+  (`150` tiles) and clamps `tileRounding` with `Math.floor` to `[0, maxLevel]`
+  — _"lazily creates the layer and refreshes its URL on mutations"_.
 - **Cold-build feedback without cache-hit flicker**: a raster tile load that
   remains active for 300 ms creates a global indeterminate progress item and
   completes it when GeoJS reports the layer idle, while an already-idle cached

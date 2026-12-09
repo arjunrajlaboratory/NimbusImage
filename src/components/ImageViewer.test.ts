@@ -2046,7 +2046,11 @@ describe("ImageViewer", () => {
       const mountedMapentry = (wrapper.vm as any).maps[0];
       mountedMapentry.annotationOverviewLayer = undefined;
       mountedMapentry.map.createLayer.mockReturnValue(overviewLayer);
-      const image = createLayerStackImage().images[0];
+      const image = {
+        ...createLayerStackImage().images[0],
+        sizeX: 2049,
+        sizeY: 1025,
+      };
       const element = document.createElement("div");
 
       (wrapper.vm as any)._syncAnnotationOverviewLayer(
@@ -2055,20 +2059,34 @@ describe("ImageViewer", () => {
         element,
       );
 
+      expect(geojs.util.pixelCoordinateParams).toHaveBeenCalledWith(
+        element,
+        2049,
+        1025,
+        1024,
+        1024,
+      );
       expect(mountedMapentry.map.createLayer).toHaveBeenCalledWith(
         "osm",
         expect.any(Object),
       );
       const layerParams = mountedMapentry.map.createLayer.mock.calls[0][1];
       expect(layerParams.maxLevel).toBe(9);
-      expect(layerParams.tilesAtZoom(9)).toEqual({ x: 1, y: 1 });
-      expect(layerParams.tilesAtZoom(8)).toEqual({ x: 1, y: 1 });
-      expect(layerParams.tilesMaxBounds(8)).toEqual({ x: 512, y: 512 });
+      expect(layerParams.tilesAtZoom(9)).toEqual({ x: 3, y: 2 });
+      expect(layerParams.tilesAtZoom(8)).toEqual({ x: 2, y: 1 });
+      // tilesMaxBounds uses Math.ceil (matching backend validWidth/validHeight)
+      // so odd/narrow dimensions are never clipped or collapsed to 0.
+      expect(layerParams.tilesMaxBounds(8)).toEqual({ x: 1025, y: 513 });
+      expect(layerParams.tilesMaxBounds(0)).toEqual({ x: 5, y: 3 });
       expect(layerParams.visible).toBe(false);
       // Transparent overview tiles: coarser levels must not stay drawn
       // beneath the current one (they show through as halos).
       expect(layerParams.keepLower).toBe(false);
-      expect(layerParams.cacheSize).toBe(600);
+      // Bounded to a 600 MiB RGBA texture budget at 1024x1024 (4 MiB/tile).
+      expect(layerParams.cacheSize).toBe(150);
+      expect(layerParams.cacheSize * 1024 * 1024 * 4).toBeLessThanOrEqual(
+        600 * 1024 * 1024,
+      );
       expect(layerParams.tileRounding(5.9)).toBe(5);
       expect(layerParams.tileRounding(5.0)).toBe(5);
       expect(layerParams.tileRounding(-0.5)).toBe(0);
