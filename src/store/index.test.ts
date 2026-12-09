@@ -1866,13 +1866,16 @@ describe("delete actions report whether they deleted", () => {
 describe("layerStackImages and getFullLayerImages tile encoding", () => {
   let prevDataset: any;
   let prevConfiguration: any;
+  let prevDatasetView: any;
   let prevHistogramsLoaded: number;
 
   beforeEach(() => {
     const state = (rootStore.state as any).main;
     prevDataset = state.dataset;
     prevConfiguration = state.configuration;
+    prevDatasetView = state.datasetView;
     prevHistogramsLoaded = main.api.histogramsLoaded;
+    state.datasetView = null;
 
     const image = {
       item: "item1",
@@ -1919,6 +1922,7 @@ describe("layerStackImages and getFullLayerImages tile encoding", () => {
     const state = (rootStore.state as any).main;
     state.dataset = prevDataset;
     state.configuration = prevConfiguration;
+    state.datasetView = prevDatasetView;
     main.api.histogramsLoaded = prevHistogramsLoaded;
   });
 
