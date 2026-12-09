@@ -4,6 +4,7 @@ const PIN_MAX_LEVEL = 2;
 const MAX_PINNED_COARSE_TILES = 40;
 
 interface IPinnedTileEntry {
+  level: number;
   image: HTMLImageElement;
   width: number;
   height: number;
@@ -51,7 +52,7 @@ export interface IFallbackCapableTileLayer extends IGeoJSOsmLayer {
   createFeature?: (
     type: string,
     opts?: Record<string, unknown>,
-  ) => IGeoJSQuadFeatureLike;
+  ) => IGeoJSQuadFeatureLike | null;
   deleteFeature?: (feature: IGeoJSQuadFeatureLike) => void;
   rendererName?: () => string | null;
   _getTileRange?: (
@@ -73,6 +74,7 @@ export interface IFallbackCapableTileLayer extends IGeoJSOsmLayer {
     zoom: number,
   ) => { x: number; y: number; z?: number };
   _update?: (request?: unknown) => unknown;
+  _purge?: (zoom?: number, doneLoading?: boolean, bounds?: unknown) => unknown;
   drawTile?: (tile: IGeoJSTile) => unknown;
   clear?: () => unknown;
   _exit?: (...args: unknown[]) => unknown;
@@ -225,8 +227,14 @@ function isUsableImage(img: unknown): img is HTMLImageElement {
   if (el.complete === false) {
     return false;
   }
-  const width = el.naturalWidth || el.width || 0;
-  const height = el.naturalHeight || el.height || 0;
+  // GeoJS creates `new Image(tileW, tileH)`, so a failed Image has
+  // `complete === true`, `width === tileW`, and `naturalWidth === 0`.
+  // Prefer `naturalWidth`/`naturalHeight` whenever present so broken images
+  // are never handed to `quadFeature` (which would leave `layer.idle` stuck).
+  const hasNaturalDims =
+    typeof el.naturalWidth === "number" && typeof el.naturalHeight === "number";
+  const width = hasNaturalDims ? el.naturalWidth : el.width ?? 0;
+  const height = hasNaturalDims ? el.naturalHeight : el.height ?? 0;
   return width > 0 && height > 0;
 }
 
@@ -259,11 +267,15 @@ export function attachAnnotationOverviewFallback(
     return;
   }
 
-  const fallbackFeature = layer.createFeature("quad", {});
+  const fallbackFeature = layer.createFeature("quad", { selectionAPI: false });
+  if (!fallbackFeature) {
+    return;
+  }
   fallbackFeature.geoTrigger = undefined;
   const map = layer.map?.();
-  if (map) {
-    fallbackFeature.gcs(layer._options?.gcs || map.gcs());
+  const gcs = layer._options?.gcs || map?.gcs?.();
+  if (gcs) {
+    fallbackFeature.gcs(gcs);
   }
   fallbackFeature.data([]);
   fallbackFeature._update();
@@ -335,10 +347,9 @@ export function attachAnnotationOverviewFallback(
       // Evict the highest-level pinned tile first so z=0 / z=1 stay pinned.
       let evictKey: string | null = null;
       let evictLevel = -1;
-      for (const key of pinnedCoarseTiles.keys()) {
-        const keyLevel = parseInt(key.split("_")[0], 10);
-        if (keyLevel > evictLevel) {
-          evictLevel = keyLevel;
+      for (const [key, entry] of pinnedCoarseTiles) {
+        if (entry.level > evictLevel) {
+          evictLevel = entry.level;
           evictKey = key;
         }
       }
@@ -349,6 +360,7 @@ export function attachAnnotationOverviewFallback(
       }
     }
     pinnedCoarseTiles.set(hash, {
+      level,
       image,
       width: image.naturalWidth || image.width || tile.size?.x || 0,
       height: image.naturalHeight || image.height || tile.size?.y || 0,
@@ -575,7 +587,7 @@ export function attachAnnotationOverviewFallback(
     return quad;
   };
 
-  const recomputeFallbacks = () => {
+  const recomputeFallbacks = (forceDraw = false) => {
     if (exited) {
       return;
     }
@@ -596,7 +608,7 @@ export function attachAnnotationOverviewFallback(
     const rawZoom = tileRounding(currentMap.zoom());
     const level = Math.min(Math.max(rawZoom, minLevel), maxLevel);
     if (level <= minLevel) {
-      clearActiveFallbacks(false);
+      clearActiveFallbacks(forceDraw);
       return;
     }
 
@@ -604,12 +616,14 @@ export function attachAnnotationOverviewFallback(
     const range = layer._getTileRange!(level, bounds);
     const nTiles = layer.tilesAtZoom!(level);
     if (
+      nTiles.x <= 0 ||
+      nTiles.y <= 0 ||
       range.start.x >= nTiles.x ||
       range.end.x < 0 ||
       range.start.y >= nTiles.y ||
       range.end.y < 0
     ) {
-      clearActiveFallbacks(false);
+      clearActiveFallbacks(forceDraw);
       return;
     }
 
@@ -651,6 +665,12 @@ export function attachAnnotationOverviewFallback(
         if (!ancestor) {
           continue;
         }
+        const entryKey = `${hash}:${ancestor.ancLevel}_${ancestor.ancY}_${ancestor.ancX}`;
+        const existing = activeFallbacks.get(hash);
+        if (existing && existing.key === entryKey) {
+          nextFallbacks.set(hash, existing);
+          continue;
+        }
         const quad = buildFallbackQuad(
           level,
           x,
@@ -662,7 +682,7 @@ export function attachAnnotationOverviewFallback(
         );
         if (quad) {
           nextFallbacks.set(hash, {
-            key: `${hash}:${ancestor.ancLevel}_${ancestor.ancY}_${ancestor.ancX}`,
+            key: entryKey,
             level,
             x,
             y,
@@ -676,7 +696,7 @@ export function attachAnnotationOverviewFallback(
     nextFallbacks.forEach((entry, hash) => {
       activeFallbacks.set(hash, entry);
     });
-    syncFallbackFeature(false);
+    syncFallbackFeature(forceDraw);
   };
 
   const originalDrawTile = layer.drawTile;
@@ -719,14 +739,45 @@ export function attachAnnotationOverviewFallback(
   const originalUpdate = layer._update;
   layer._update = (request?: unknown) => {
     const result = originalUpdate.call(layer, request);
-    recomputeFallbacks();
+    // Match tileLayer.js:1296-1299: GeoJS ignores zoom/rotate events because
+    // a pan event always follows them.
+    const evtType = (request as { event?: { event?: string } } | undefined)
+      ?.event?.event;
+    if (evtType === "geo_zoom" || evtType === "geo_rotate") {
+      return result;
+    }
+    recomputeFallbacks(false);
     return result;
   };
+
+  const originalPurge = layer._purge;
+  if (typeof originalPurge === "function") {
+    layer._purge = (zoom?: number, doneLoading?: boolean, bounds?: unknown) => {
+      const beforeCount = layer._activeTiles
+        ? Object.keys(layer._activeTiles).length
+        : 0;
+      const result = originalPurge.call(layer, zoom, doneLoading, bounds);
+      const afterCount = layer._activeTiles
+        ? Object.keys(layer._activeTiles).length
+        : 0;
+      // If GeoJS purged a previous-zoom tile (e.g. an earlier batch's `.done()`
+      // fired while current-level tiles are still loading), restore cropped
+      // fallbacks immediately so the uncovered area does not flash blank.
+      if (!exited && afterCount < beforeCount && layer.visible()) {
+        recomputeFallbacks(true);
+      }
+      return result;
+    };
+  }
 
   const originalClear = layer.clear;
   if (typeof originalClear === "function") {
     layer.clear = () => {
-      clearActiveFallbacks(false);
+      // GeoJS clear() only triggers a draw when `_activeTiles` is non-empty;
+      // force a draw if only fallback quads were on screen.
+      const hadActiveTiles =
+        !!layer._activeTiles && Object.keys(layer._activeTiles).length > 0;
+      clearActiveFallbacks(!hadActiveTiles);
       return originalClear.call(layer);
     };
   }

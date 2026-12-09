@@ -133,6 +133,14 @@ function createFakeTileLayer(options?: {
     },
     fromLocal: (pt: { x: number; y: number }) => ({ x: pt.x, y: -pt.y, z: 0 }),
     _update: vi.fn(),
+    _purge: vi.fn((zoom?: number) => {
+      // Simulate GeoJS keepLower:false purge removing non-current-level tiles.
+      for (const key of Object.keys(activeTiles)) {
+        if ((activeTiles[key].index?.level ?? 0) !== zoom) {
+          delete activeTiles[key];
+        }
+      }
+    }),
     drawTile: vi.fn((tile: IGeoJSTile) => {
       activeTiles[tile.toString()] = tile;
     }),
@@ -512,6 +520,123 @@ describe("annotationOverviewFallback", () => {
       expect(
         tilesOverlap({ level: 4, x: 4, y: 4 }, { level: 3, x: 3, y: 2 }),
       ).toBe(false);
+    });
+
+    it("restores fallbacks and redraws when _purge removes an overlapping ancestor while target tiles are still loading", () => {
+      const ctx = createFakeTileLayer({
+        zoom: 4,
+        range: { start: { x: 4, y: 4 }, end: { x: 4, y: 4 } },
+      });
+      attachAnnotationOverviewFallback(ctx.layer);
+
+      // Ancestor (3, 2, 2) is both cached and active during a rapid zoom to z=4.
+      const parentTile = makeFakeTile(3, 2, 2, { fetched: true });
+      ctx.cacheMap.set(parentTile.toString(), parentTile);
+      ctx.activeTiles[parentTile.toString()] = parentTile;
+
+      ctx.layer._update!();
+      expect(ctx.getFeatureData()).toHaveLength(0);
+
+      // Earlier batch's `.done()` runs `_purge(4, true)`, removing (3, 2, 2)
+      // from `_activeTiles` while (4, 4, 4) is still pending.
+      ctx.layer._purge!(4, true);
+      expect(ctx.getFeatureData()).toHaveLength(1);
+      expect(ctx.getFeatureData()[0].image).toBe(parentTile.image);
+      expect(ctx.layer.draw).toHaveBeenCalled();
+    });
+
+    it("redraws when clear() removes fallback quads with empty _activeTiles", () => {
+      const ctx = createFakeTileLayer({
+        zoom: 4,
+        range: { start: { x: 4, y: 4 }, end: { x: 4, y: 4 } },
+      });
+      attachAnnotationOverviewFallback(ctx.layer);
+
+      const cachedParent = makeFakeTile(3, 2, 2, { fetched: true });
+      ctx.cacheMap.set(cachedParent.toString(), cachedParent);
+      ctx.layer._update!();
+      expect(ctx.getFeatureData()).toHaveLength(1);
+      (ctx.layer.draw as any).mockClear();
+
+      // `_activeTiles` is empty, so clear() must force a layer.draw().
+      ctx.layer.clear!();
+      expect(ctx.getFeatureData()).toHaveLength(0);
+      expect(ctx.layer.draw).toHaveBeenCalledTimes(1);
+    });
+
+    it("ignores broken HTMLImageElements with naturalWidth=0 and handles null createFeature safely", () => {
+      // Null createFeature (GeoJS null-renderer fallback) must not throw.
+      const nullCtx = createFakeTileLayer();
+      nullCtx.layer.createFeature = vi.fn(() => null);
+      expect(() =>
+        attachAnnotationOverviewFallback(nullCtx.layer),
+      ).not.toThrow();
+
+      // Broken GeoJS Image(512, 512) has complete=true, width=512, naturalWidth=0.
+      const ctx = createFakeTileLayer({
+        zoom: 4,
+        range: { start: { x: 4, y: 4 }, end: { x: 4, y: 4 } },
+      });
+      attachAnnotationOverviewFallback(ctx.layer);
+      const brokenImg = {
+        width: 512,
+        height: 512,
+        naturalWidth: 0,
+        naturalHeight: 0,
+        complete: true,
+      } as unknown as HTMLImageElement;
+      const brokenParent = makeFakeTile(3, 2, 2, {
+        fetched: true,
+        image: brokenImg,
+      });
+      ctx.cacheMap.set(brokenParent.toString(), brokenParent);
+
+      ctx.layer._update!();
+      expect(ctx.getFeatureData()).toHaveLength(0);
+    });
+
+    it("renders top-down crop and ancestor z on Canvas renderer, skips zoom/rotate events, and prioritizes lower levels in coarse pin eviction", () => {
+      const ctx = createFakeTileLayer({
+        rendererName: "canvas",
+        zoom: 4,
+        range: { start: { x: 4, y: 4 }, end: { x: 4, y: 4 } },
+      });
+      attachAnnotationOverviewFallback(ctx.layer);
+
+      const cachedParent = makeFakeTile(3, 2, 2, { fetched: true });
+      ctx.cacheMap.set(cachedParent.toString(), cachedParent);
+
+      // geo_zoom / geo_rotate are ignored before the follow-up pan.
+      ctx.layer._update!({ event: { event: "geo_zoom" } });
+      expect(ctx.getFeatureData()).toHaveLength(0);
+
+      // Normal update produces top-down Canvas crop and z = ancLevel (no zOffset).
+      ctx.layer._update!();
+      expect(ctx.getFeatureData()).toHaveLength(1);
+      const quad = ctx.getFeatureData()[0];
+      expect(quad.crop).toEqual({
+        left: 0,
+        top: 0,
+        right: 256,
+        bottom: 256,
+      });
+      expect(quad.ul.z).toBe(3);
+      expect(quad.zOffset).toBeUndefined();
+
+      // Fill all 40 pinned coarse slots with z=2 tiles, then draw z=0 (0,0)
+      // and verify z=0 evicts the first z=2 tile (2,0,0) and serves as the
+      // fallback for child (4,0,0) once the LRU cache clears.
+      for (let i = 0; i < 40; i += 1) {
+        ctx.layer.drawTile!(makeFakeTile(2, i % 8, Math.floor(i / 8)));
+      }
+      const rootTile = makeFakeTile(0, 0, 0, { fetched: true });
+      ctx.layer.drawTile!(rootTile);
+      ctx.cacheMap.clear();
+      Object.keys(ctx.activeTiles).forEach((k) => delete ctx.activeTiles[k]);
+      ctx.setRange({ start: { x: 0, y: 0 }, end: { x: 0, y: 0 } });
+      ctx.layer._update!();
+      expect(ctx.getFeatureData()).toHaveLength(1);
+      expect(ctx.getFeatureData()[0].image).toBe(rootTile.image);
     });
   });
 });
