@@ -239,7 +239,9 @@ describe("ViewerSettings", () => {
     expect((wrapperLarge.vm as any).activeTileEncodingHint).toContain(
       "Active: JPEG",
     );
-    expect((wrapperLarge.vm as any).activeTileEncodingHint).toContain("39,776");
+    expect((wrapperLarge.vm as any).activeTileEncodingHint).toContain(
+      `${(39776).toLocaleString()} × ${(34119).toLocaleString()} px`,
+    );
 
     (store as any).dataset = {
       id: "ds2",

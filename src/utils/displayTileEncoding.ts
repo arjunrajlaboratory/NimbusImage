@@ -51,6 +51,19 @@ export function getDatasetDisplayDimensions(
   if (!dataset) {
     return null;
   }
+  // Prefer the source frame's own dimensions over `dataset.width`/`height`,
+  // because `parseTiles` multiplies `width`/`height` by the unroll grid size
+  // and unrolling small frames must not silently flip Auto to lossy JPEG.
+  const image = dataset.anyImage?.();
+  if (
+    image &&
+    Number.isFinite(image.sizeX) &&
+    Number.isFinite(image.sizeY) &&
+    image.sizeX > 0 &&
+    image.sizeY > 0
+  ) {
+    return { width: image.sizeX, height: image.sizeY };
+  }
   const width = dataset.width;
   const height = dataset.height;
   // `toDataset` initializes unloaded folders to a 1×1 placeholder with no
@@ -62,19 +75,9 @@ export function getDatasetDisplayDimensions(
     Number.isFinite(height) &&
     width > 0 &&
     height > 0 &&
-    (width > 1 || height > 1 || (dataset.anyImage?.() ?? null) !== null)
+    (width > 1 || height > 1 || Boolean(image))
   ) {
     return { width, height };
-  }
-  const image = dataset.anyImage?.();
-  if (
-    image &&
-    Number.isFinite(image.sizeX) &&
-    Number.isFinite(image.sizeY) &&
-    image.sizeX > 0 &&
-    image.sizeY > 0
-  ) {
-    return { width: image.sizeX, height: image.sizeY };
   }
   return null;
 }

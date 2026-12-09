@@ -71,6 +71,20 @@ describe("displayTileEncoding", () => {
     ).toEqual({ width: 10000, height: 10000 });
   });
 
+  it("uses source-frame dimensions rather than unrolled grid dimensions", () => {
+    // Four 4096×4096 slices unrolled into an 8192×8192 grid must stay PNG in Auto.
+    const unrolledSmallDs = {
+      width: 8192,
+      height: 8192,
+      anyImage: () => ({ sizeX: 4096, sizeY: 4096 }) as any,
+    };
+    expect(getDatasetDisplayDimensions(unrolledSmallDs)).toEqual({
+      width: 4096,
+      height: 4096,
+    });
+    expect(resolveDisplayTileEncoding("auto", unrolledSmallDs)).toBe("PNG");
+  });
+
   it("resolves auto to PNG for smaller images and JPEG at or above 64 MiPx", () => {
     const smallDs = { width: 2048, height: 2048, anyImage: () => ({}) as any };
     const mediumDs = { width: 4096, height: 4096, anyImage: () => ({}) as any };
