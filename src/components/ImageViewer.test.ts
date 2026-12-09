@@ -2096,6 +2096,55 @@ describe("ImageViewer", () => {
       expect(secondUrl(2, 3, 4)).toBe("http://localhost/raster/4/2/3?v=1");
     });
 
+    it("attaches transient cropped-ancestor fallback when the overview layer supports GeoJS features", async () => {
+      const map = mockMap();
+      const quadFeature = {
+        geoTrigger: "initial",
+        gcs: vi.fn(),
+        data: vi.fn().mockReturnThis(),
+        _update: vi.fn(),
+        draw: vi.fn(),
+      };
+      const overviewLayer = Object.assign(mockLayer(), {
+        createFeature: vi.fn(() => quadFeature),
+        _update: vi.fn(),
+        drawTile: vi.fn(),
+        _getTileRange: vi.fn(),
+        tilesAtZoom: vi.fn(),
+        fromLevel: vi.fn(),
+        fromLocal: vi.fn(),
+        cache: { get: vi.fn() },
+        map: () => map,
+      });
+      const mapentry = {
+        map,
+        imageLayers: [],
+        params: { layer: { maxLevel: 9 } },
+      } as any;
+      mockedStore.maps = [mapentry];
+      mockedAnnotationStore.overviewConfig = {
+        ...mockedAnnotationStore.overviewConfig,
+        enabled: true,
+      } as any;
+      wrapper = mountComponent();
+      mockedStore.layerStackImages = [createLayerStackImage()];
+      await nextTick();
+      const mountedMapentry = (wrapper.vm as any).maps[0];
+      mountedMapentry.annotationOverviewLayer = undefined;
+      mountedMapentry.map.createLayer.mockReturnValue(overviewLayer);
+
+      (wrapper.vm as any)._syncAnnotationOverviewLayer(
+        mountedMapentry,
+        createLayerStackImage().images[0],
+        document.createElement("div"),
+      );
+
+      expect(overviewLayer.createFeature).toHaveBeenCalledWith("quad", {
+        selectionAPI: false,
+      });
+      expect(quadFeature.geoTrigger).toBeUndefined();
+    });
+
     it("passes the filter key only while it matches the current filters", async () => {
       const map = mockMap();
       map.createLayer.mockReturnValue(mockLayer());
