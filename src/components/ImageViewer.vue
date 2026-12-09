@@ -1932,11 +1932,14 @@ function _syncAnnotationOverviewLayer(
         y: Math.ceil(someImage.sizeY / ANNOTATION_OVERVIEW_TILE_SIZE / scale),
       };
     };
+    // Match backend renderRasterTile validWidth/validHeight (math.ceil) and
+    // createImageTileOverlayLayer: rounding down clips a server-rendered edge
+    // pixel and collapses an axis narrower than `scale` at coarse levels to 0.
     params.layer.tilesMaxBounds = (level: number) => {
       const scale = Math.pow(2, coordinateMaxLevel - level);
       return {
-        x: Math.floor(someImage.sizeX / scale),
-        y: Math.floor(someImage.sizeY / scale),
+        x: Math.ceil(someImage.sizeX / scale),
+        y: Math.ceil(someImage.sizeY / scale),
       };
     };
     params.layer.crossDomain = "use-credentials";
