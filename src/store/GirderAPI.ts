@@ -50,6 +50,7 @@ import progressStore from "@/store/progress";
 import { Promise as BluebirdPromise } from "bluebird";
 import { AxiosRequestConfig, AxiosResponse, isAxiosError } from "axios";
 import { fetchAllPages } from "@/utils/fetch";
+import type { TTileEncoding } from "@/utils/displayTileEncoding";
 import { stringify } from "qs";
 import { logError, logWarning } from "@/utils/log";
 import { markRaw } from "vue";
@@ -387,7 +388,7 @@ export default class GirderAPI {
     layer: IDisplayLayer | null,
     ds: IDataset | null,
     authToken?: string | null,
-    encoding: "PNG" | "JPEG" = "PNG",
+    encoding: TTileEncoding = "PNG",
   ): string | undefined {
     if (hist === null) {
       return;
