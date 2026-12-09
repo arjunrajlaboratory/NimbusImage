@@ -419,9 +419,10 @@ convention as `tileTemplateUrl` (`src/store/GirderAPI.ts:333-361`).
 In `ImageViewer.vue`, one additional GeoJS `osm` layer per map entry
 (created alongside the existing layers around `:1111-1172`):
 
-- Start with `geojs.util.pixelCoordinateParams(el, sizeX, sizeY, 512,
-512)`, then override `maxLevel`, `tilesAtZoom`, and `tilesMaxBounds` to
-  use the existing image map's coordinate max level. The 512 px overview
+- Start with `geojs.util.pixelCoordinateParams(el, sizeX, sizeY, 1024,
+  1024)`, then override `maxLevel`, `tilesAtZoom`, and `tilesMaxBounds` to
+  use the existing image map's coordinate max level, plus `cacheSize: 600`
+  and clamped `tileRounding: Math.floor`. The 1024 px overview
   tile size stays independent, but its scale and extent exactly match the
   native image pyramid (§3.2).
 - `url` callback substitutes `{z}/{x}/{y}` in the template from §4.2 and
@@ -717,7 +718,7 @@ Per `CLAUDE.md`, every item names its test:
 - **Private-dataset image authentication**: an anonymous tile request returns
   401 while the same read-only request with Girder's auth cookie returns 200 —
   _"testAccessAndEtagInvalidation"_ plus the in-browser private-dataset pass.
-- **Coordinate-pyramid alignment**: a 512 px overview layer on a map backed
+- **Coordinate-pyramid alignment**: a 1024 px overview layer on a map backed
   by 256 px image tiles uses the image map's max level for both server scale
   and GeoJS tile bounds — _"testImagePyramidLevelControlsCoordinateScale"_ and
   _"lazily creates the layer and refreshes its URL on mutations"_.

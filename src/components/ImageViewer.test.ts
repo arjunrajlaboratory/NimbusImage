@@ -2061,18 +2061,24 @@ describe("ImageViewer", () => {
       );
       const layerParams = mountedMapentry.map.createLayer.mock.calls[0][1];
       expect(layerParams.maxLevel).toBe(9);
-      expect(layerParams.tilesAtZoom(9)).toEqual({ x: 2, y: 2 });
+      expect(layerParams.tilesAtZoom(9)).toEqual({ x: 1, y: 1 });
       expect(layerParams.tilesAtZoom(8)).toEqual({ x: 1, y: 1 });
       expect(layerParams.tilesMaxBounds(8)).toEqual({ x: 512, y: 512 });
       expect(layerParams.visible).toBe(false);
       // Transparent overview tiles: coarser levels must not stay drawn
       // beneath the current one (they show through as halos).
       expect(layerParams.keepLower).toBe(false);
+      expect(layerParams.cacheSize).toBe(600);
+      expect(layerParams.tileRounding(5.9)).toBe(5);
+      expect(layerParams.tileRounding(5.0)).toBe(5);
+      expect(layerParams.tileRounding(-0.5)).toBe(0);
+      expect(layerParams.tileRounding(12)).toBe(9);
       expect(
         mockedAnnotationStore.annotationsAPI.annotationRasterTemplateUrl,
       ).toHaveBeenCalledWith(
         expect.objectContaining({
           maxLevel: 9,
+          tileSize: 1024,
           selectors: [{ channel: 0, XY: 0, Z: 0, Time: 0 }],
           authToken: "share-token",
         }),

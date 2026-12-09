@@ -518,7 +518,14 @@ let synchronizationEnabled = true;
 
 const blankUrl =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVQIHWNgYAAAAAMAAU9ICq8AAAAASUVORK5CYII=";
-const ANNOTATION_OVERVIEW_TILE_SIZE = 512;
+// Largest tile size supported by backend OVERLAY_TILE_SIZES (256, 512, 1024):
+// 4x fewer HTTP requests per viewport than 512px, reducing contention with
+// image tiles over HTTP/1.1 sockets and making small pans stay inside cached
+// tiles.
+const ANNOTATION_OVERVIEW_TILE_SIZE = 1024;
+// GeoJS lowers default cacheSize from 600 to 200 when keepLower is false; keep
+// 600 (matching image layers) so zoomed/panned tiles stay cached in memory.
+const ANNOTATION_OVERVIEW_CACHE_SIZE = 600;
 const ANNOTATION_OVERVIEW_FALLBACK_COLOR = "#FFD700";
 const ANNOTATION_OVERVIEW_PROGRESS_DELAY_MS = 300;
 // A raster tile can fail transiently: the backend answers 503 + Retry-After: 1
@@ -1911,8 +1918,9 @@ function _syncAnnotationOverviewLayer(
     return;
   }
   // The map's units-per-pixel scale comes from the native image pyramid.
-  // A 512 px overview tile would otherwise infer a pyramid one level shorter
-  // than a 256 px image tile and rasterize every coordinate at half scale.
+  // A 1024 px overview tile would otherwise infer a shorter pyramid than a
+  // 256 px or 512 px image tile and rasterize every coordinate at the wrong
+  // scale.
   const coordinateMaxLevel =
     mapentry.params.layer.maxLevel ?? someImage.levels - 1;
   if (!mapentry.annotationOverviewLayer) {
@@ -1946,6 +1954,14 @@ function _syncAnnotationOverviewLayer(
     // current one and shows through the gaps as blocky halos around cells
     // (coarse levels splat small objects as single pixels, magnified 8-64x).
     params.layer.keepLower = false;
+    params.layer.cacheSize = ANNOTATION_OVERVIEW_CACHE_SIZE;
+    // pixelCoordinateParams defaults to Math.ceil, which oversamples by up to
+    // 2x (fetching full-res maxLevel tiles across [maxLevel-1, maxLevel) right
+    // before vector mode takes over at unitsPerPixel <= 1). Floor keeps 4x
+    // fewer tiles per zoom stop and avoids maxLevel raster fetches before the
+    // vector switch while staying clamped to valid pyramid levels.
+    params.layer.tileRounding = (zoom: number) =>
+      Math.min(coordinateMaxLevel, Math.max(0, Math.floor(zoom)));
     params.layer.url = blankUrl;
     params.layer.visible = false;
     mapentry.annotationOverviewLayer = markRaw(

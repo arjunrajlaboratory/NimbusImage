@@ -1145,6 +1145,7 @@ export interface IGeoJSLayerSpec {
   // Keep coarser levels' tiles drawn beneath the current one (GeoJS default
   // true). Transparent overlays need false or the coarse tiles show through.
   keepLower?: boolean;
+  cacheSize?: number;
   queue?: IGeoJSFetchQueue;
   tileHeight: number;
   tileOffset: () => IGeoJSPoint2D;
