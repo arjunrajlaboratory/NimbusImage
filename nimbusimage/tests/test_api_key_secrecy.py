@@ -80,15 +80,44 @@ def test_unreachable_server_error_does_not_contain_api_key(
     # One retry is enough to produce urllib3's retry warning without
     # waiting through the full backoff.
     monkeypatch.setattr(girder_module, "_RETRY_TOTAL", 1)
-    with socket.socket() as sock:  # a port nothing listens on
+    caplog.set_level(logging.DEBUG)
+    # Bound but not listening: connections are refused, and no other
+    # process can take the port while the test runs.
+    with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    caplog.set_level(logging.DEBUG)
-    with pytest.raises(requests.exceptions.ConnectionError) as excinfo:
-        create_client(
-            api_url=f"http://127.0.0.1:{port}/api/v1", api_key=SECRET_KEY
-        )
+        with pytest.raises(
+            requests.exceptions.ConnectionError
+        ) as excinfo:
+            create_client(
+                api_url=f"http://127.0.0.1:{port}/api/v1",
+                api_key=SECRET_KEY,
+            )
     assert SECRET_KEY not in str(excinfo.value)
     assert SECRET_KEY not in repr(excinfo.value)
-    assert "Retrying" in caplog.text  # the warning that used to carry it
+    # urllib3's retry warning, which used to carry the key in its URL.
+    retry_warnings = [
+        record for record in caplog.records
+        if record.name == "urllib3.connectionpool"
+        and record.levelno == logging.WARNING
+    ]
+    assert retry_warnings
     assert SECRET_KEY not in caplog.text
+
+
+@pytest.mark.parametrize("from_env", [False, True])
+@pytest.mark.parametrize("empty_key", ["", "  "])
+def test_empty_api_key_fails_locally(
+    recording_server, monkeypatch, from_env, empty_key
+):
+    seen, url = recording_server
+    monkeypatch.delenv("NI_TOKEN", raising=False)
+    if from_env:
+        monkeypatch.setenv("NI_API_KEY", empty_key)
+        kwargs = {}
+    else:
+        monkeypatch.delenv("NI_API_KEY", raising=False)
+        kwargs = {"api_key": empty_key}
+    with pytest.raises(ValueError, match="API key is empty"):
+        create_client(api_url=url, **kwargs)
+    assert seen == []

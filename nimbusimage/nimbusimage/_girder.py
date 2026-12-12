@@ -192,10 +192,13 @@ def _authenticate_with_api_key(
     the same parameter from a form-encoded body, which none of those
     record, so send it there (as nimbusimage-mcp's auth.py does).
     """
-    response = gc.sendRestRequest(
+    if not api_key.strip():
+        # girder_client rejected an empty key locally too; don't make a
+        # round trip just to be told "Invalid API key."
+        raise ValueError("API key is empty (check api_key= or NI_API_KEY)")
+    gc.setToken(gc.sendRestRequest(
         "post", "api_key/token", data={"key": api_key}
-    )
-    gc.setToken(response["authToken"]["token"])
+    )["authToken"]["token"])
 
 
 def create_client(
