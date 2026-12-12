@@ -192,7 +192,7 @@ export class ScalarMaps extends VuexModule {
   }
 
   /**
-   * Whether to offer the Map Layers palette (app-bar button and command):
+   * Whether to offer the Map Layers palette (its chip and command):
    * with maps, after a failed lookup (so a network blip does not hide the
    * feature), and while the FIRST list for this dataset loads. A re-list of
    * a dataset already known to have no maps does not count, or the button
