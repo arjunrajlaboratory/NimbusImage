@@ -178,6 +178,29 @@ def _build_retry_session() -> requests.Session:
     return session
 
 
+def _authenticate_with_api_key(
+    gc: FastJsonGirderClient, api_key: str
+) -> None:
+    """Exchange an API key for a session token, keeping the key out of URLs.
+
+    girder_client's ``authenticate(apiKey=...)`` sends the key as a query
+    parameter (``POST api_key/token?key=...``). A URL is not a safe place
+    for a credential: requests puts it in ConnectionError messages and
+    urllib3 logs it in its retry warnings (so an agent or notebook that
+    prints the traceback of a failed connection records the key), and
+    proxies and server access logs keep it on success too. Girder reads
+    the same parameter from a form-encoded body, which none of those
+    record, so send it there (as nimbusimage-mcp's auth.py does).
+    """
+    if not api_key.strip():
+        # girder_client rejected an empty key locally too; don't make a
+        # round trip just to be told "Invalid API key."
+        raise ValueError("API key is empty (check api_key= or NI_API_KEY)")
+    gc.setToken(gc.sendRestRequest(
+        "post", "api_key/token", data={"key": api_key}
+    )["authToken"]["token"])
+
+
 def create_client(
     api_url: str | None = None,
     token: str | None = None,
@@ -236,7 +259,7 @@ def create_client(
     elif token is not None:
         gc.setToken(token)
     elif api_key is not None:
-        gc.authenticate(apiKey=api_key)
+        _authenticate_with_api_key(gc, api_key)
     elif username is not None or password is not None:
         if username is None or password is None:
             raise ValueError(
@@ -247,7 +270,7 @@ def create_client(
         env_api_key = os.environ.get("NI_API_KEY")
         env_token = os.environ.get("NI_TOKEN")
         if env_api_key is not None:
-            gc.authenticate(apiKey=env_api_key)
+            _authenticate_with_api_key(gc, env_api_key)
         elif env_token is not None:
             gc.setToken(env_token)
         else:

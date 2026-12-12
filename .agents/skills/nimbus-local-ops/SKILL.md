@@ -61,6 +61,15 @@ See `nimbusimage/README.md` for the full API overview, authentication options (A
   job for a blip. Its MRO also includes `OSError`, so `except OSError` catches
   it too. And a 502/504 from a proxy is not a refusal: the request may have
   reached Girder.
+- Never put a credential (API key, token, password) in a URL. `requests`
+  prints the URL in every `ConnectionError` and urllib3 logs it in each retry
+  warning, so an unreachable server writes it into tracebacks, logs and agent
+  transcripts; proxies and access logs keep it on success too. girder_client's
+  own `authenticate(apiKey=...)` does exactly this (`api_key/token?key=...`),
+  which leaked a user's key into a Codex transcript. Exchange a key with a
+  form body (`data={"key": key}`), as `create_client` and nimbusimage-mcp do,
+  and send tokens in the `Girder-Token` header. In curl, use
+  `--data-urlencode "key=$API_KEY"`, not `?key=`.
 - A scoped API key without `core.user_auth` gets 401 from job status and from
   `GET claude_agent/help`; `tmp/local_api_key.txt` is such a key. Use a full-access key for
   anything that waits on jobs.
