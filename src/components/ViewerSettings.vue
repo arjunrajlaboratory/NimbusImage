@@ -138,6 +138,29 @@
         hide-details
         class="mt-2"
       />
+      <v-select
+        label="Display tile format"
+        v-model="displayTileEncoding"
+        :items="tileEncodingItems"
+        item-title="text"
+        item-value="value"
+        density="compact"
+        variant="outlined"
+        hide-details
+        class="mt-2"
+        v-description="{
+          section: 'Viewer settings',
+          title: 'Display tile format',
+          description:
+            'Choose lossless PNG or faster JPEG (q=90, 4:4:4) for interactive display tiles. Auto uses JPEG only for large images (at least 8192 × 8192 pixels, ~67 megapixels) and lossless PNG for smaller images. Snapping, pixel value readouts, and server-rendered snapshot exports (including raw-channel TIFFs) are unchanged; viewport screenshots capture the displayed tiles.',
+        }"
+      />
+      <div
+        v-if="displayTileEncoding === 'auto' && activeTileEncodingHint"
+        class="text-caption text-medium-emphasis mt-1"
+      >
+        {{ activeTileEncodingHint }}
+      </div>
       <v-btn
         variant="flat"
         color="primary"
@@ -170,6 +193,10 @@ import {
   compositionItems,
   advancedCompositionItems,
 } from "@/utils/compositionModes";
+import {
+  getDatasetDisplayDimensions,
+  TDisplayTileEncodingSetting,
+} from "@/utils/displayTileEncoding";
 import ColorPickerMenu from "@/components/ColorPickerMenu.vue";
 import PixelScaleBarSetting from "@/components/PixelScaleBarSetting.vue";
 import UserColorSettings from "@/components/UserColorSettings.vue";
@@ -188,6 +215,14 @@ const compositionItemsList = [
 const backgroundItems = [
   { value: "white", text: "White" },
   { value: "black", text: "Black" },
+];
+const tileEncodingItems: {
+  value: TDisplayTileEncodingSetting;
+  text: string;
+}[] = [
+  { value: "auto", text: "Auto (JPEG for large images)" },
+  { value: "png", text: "Lossless (PNG)" },
+  { value: "jpeg", text: "Fast (JPEG)" },
 ];
 
 const valueOnHover = computed({
@@ -261,6 +296,23 @@ const backgroundColor = computed({
   set: (value: string) => {
     store.setBackgroundColor(value);
   },
+});
+
+const displayTileEncoding = computed({
+  get: () => store.displayTileEncoding,
+  set: (value: TDisplayTileEncodingSetting) => {
+    store.setDisplayTileEncoding(value);
+  },
+});
+
+const activeTileEncodingHint = computed(() => {
+  const dims = getDatasetDisplayDimensions(store.dataset);
+  if (!dims) {
+    return "";
+  }
+  const active =
+    store.effectiveDisplayTileEncoding === "JPEG" ? "JPEG" : "lossless PNG";
+  return `Active: ${active} (${dims.width.toLocaleString()} × ${dims.height.toLocaleString()} px)`;
 });
 
 const showXYLabels = computed({
@@ -382,6 +434,8 @@ defineExpose({
   annotationsRadius,
   compositionMode,
   backgroundColor,
+  displayTileEncoding,
+  activeTileEncodingHint,
   showXYLabels,
   showZLabels,
   showTimeLabels,

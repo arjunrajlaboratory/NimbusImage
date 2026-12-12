@@ -32,6 +32,9 @@ vi.mock("@/store/index", () => ({
     setCompositionMode: vi.fn(),
     backgroundColor: "black",
     setBackgroundColor: vi.fn(),
+    displayTileEncoding: "auto",
+    effectiveDisplayTileEncoding: "PNG",
+    setDisplayTileEncoding: vi.fn(),
     showXYLabels: true,
     setShowXYLabels: vi.fn(),
     showZLabels: true,
@@ -84,6 +87,7 @@ describe("ViewerSettings", () => {
     (store.setAnnotationsRadius as any) = vi.fn();
     (store.setCompositionMode as any) = vi.fn();
     (store.setBackgroundColor as any) = vi.fn();
+    (store.setDisplayTileEncoding as any) = vi.fn();
     (store.setShowXYLabels as any) = vi.fn();
     (store.setShowZLabels as any) = vi.fn();
     (store.setShowTimeLabels as any) = vi.fn();
@@ -95,7 +99,10 @@ describe("ViewerSettings", () => {
     (store as any).annotationOpacity = 0.5;
     (store as any).annotationsRadius = 4;
     (store as any).compositionMode = "lighten";
+    (store as any).dataset = { id: "ds1" };
     (store as any).backgroundColor = "black";
+    (store as any).displayTileEncoding = "auto";
+    (store as any).effectiveDisplayTileEncoding = "PNG";
     (store as any).showXYLabels = true;
     (store as any).showZLabels = true;
     (store as any).showTimeLabels = true;
@@ -210,6 +217,43 @@ describe("ViewerSettings", () => {
     const vm = wrapper.vm as any;
     vm.backgroundColor = "white";
     expect(store.setBackgroundColor).toHaveBeenCalledWith("white");
+  });
+
+  it("displayTileEncoding getter/setter delegates to store", () => {
+    const wrapper = mountComponent();
+    const vm = wrapper.vm as any;
+    expect(vm.displayTileEncoding).toBe("auto");
+    vm.displayTileEncoding = "png";
+    expect(store.setDisplayTileEncoding).toHaveBeenCalledWith("png");
+  });
+
+  it("activeTileEncodingHint reflects dataset size and active format", () => {
+    (store as any).dataset = {
+      id: "ds1",
+      width: 39776,
+      height: 34119,
+      anyImage: () => ({}),
+    };
+    (store as any).effectiveDisplayTileEncoding = "JPEG";
+    const wrapperLarge = mountComponent();
+    expect((wrapperLarge.vm as any).activeTileEncodingHint).toContain(
+      "Active: JPEG",
+    );
+    expect((wrapperLarge.vm as any).activeTileEncodingHint).toContain(
+      `${(39776).toLocaleString()} × ${(34119).toLocaleString()} px`,
+    );
+
+    (store as any).dataset = {
+      id: "ds2",
+      width: 2048,
+      height: 2048,
+      anyImage: () => ({}),
+    };
+    (store as any).effectiveDisplayTileEncoding = "PNG";
+    const wrapperSmall = mountComponent();
+    expect((wrapperSmall.vm as any).activeTileEncodingHint).toContain(
+      "Active: lossless PNG",
+    );
   });
 
   it("showXYLabels getter returns store value", () => {

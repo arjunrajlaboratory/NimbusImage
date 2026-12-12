@@ -1862,3 +1862,145 @@ describe("delete actions report whether they deleted", () => {
     expect(main.api.deleteDatasetView).toHaveBeenCalledWith("view1");
   });
 });
+
+describe("layerStackImages and getFullLayerImages tile encoding", () => {
+  let prevDataset: any;
+  let prevConfiguration: any;
+  let prevDatasetView: any;
+  let prevDisplayTileEncoding: any;
+  let prevHistogramsLoaded: number;
+
+  function makeDataset(width: number, height: number) {
+    const image = {
+      item: "item1",
+      frameIndex: 2,
+      sizeX: width,
+      sizeY: height,
+      key: { c: 0, z: 0, t: 0, xy: 0 },
+      keyOffset: 0,
+    } as any;
+    return {
+      id: "ds1",
+      width,
+      height,
+      xy: [0],
+      z: [0],
+      time: [0],
+      channels: [0],
+      images: () => [image],
+      anyImage: () => image,
+    };
+  }
+
+  function urlParams(template: string) {
+    return new URL(template.replace("{z}/{x}/{y}", "0/0/0")).searchParams;
+  }
+
+  beforeEach(() => {
+    const state = (rootStore.state as any).main;
+    prevDataset = state.dataset;
+    prevConfiguration = state.configuration;
+    prevDatasetView = state.datasetView;
+    prevDisplayTileEncoding = state.displayTileEncoding;
+    prevHistogramsLoaded = main.api.histogramsLoaded;
+    state.datasetView = null;
+    state.displayTileEncoding = "auto";
+    state.dataset = makeDataset(39776, 34119);
+    state.configuration = {
+      id: "cfg1",
+      layers: [
+        {
+          id: "layer1",
+          name: "DAPI",
+          color: "#00ffff",
+          channel: 0,
+          xy: { type: "current", value: null },
+          z: { type: "current", value: null },
+          time: { type: "current", value: null },
+          contrast: { mode: "absolute", blackPoint: 0, whitePoint: 255 },
+          visible: true,
+        },
+      ],
+    };
+    main.api.histogramsLoaded = 1;
+    vi.spyOn(main.api, "getResolvedLayerHistogram").mockReturnValue({
+      min: 0,
+      max: 255,
+      hist: [1, 2],
+      bin_edges: [0, 128, 255],
+    } as any);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    const state = (rootStore.state as any).main;
+    state.dataset = prevDataset;
+    state.configuration = prevConfiguration;
+    state.datasetView = prevDatasetView;
+    state.displayTileEncoding = prevDisplayTileEncoding;
+    main.api.histogramsLoaded = prevHistogramsLoaded;
+    localStorage.removeItem("displayTileEncoding");
+  });
+
+  it("uses JPEG in auto mode for large images and keeps fullUrls lossless PNG", () => {
+    const [stack] = main.layerStackImages;
+    const adjParams = urlParams(stack.urls[0]!);
+    const fullParams = urlParams(stack.fullUrls[0]!);
+
+    expect(main.effectiveDisplayTileEncoding).toBe("JPEG");
+    expect(adjParams.get("encoding")).toBe("JPEG");
+    expect(adjParams.get("jpegQuality")).toBe("90");
+    expect(adjParams.get("jpegSubsampling")).toBe("0");
+
+    expect(fullParams.get("encoding")).toBe("PNG");
+    expect(fullParams.get("jpegQuality")).toBeNull();
+    expect(fullParams.get("jpegSubsampling")).toBeNull();
+
+    const prefetch = main.getFullLayerImages(0, 0, 0);
+    const prefetchAdj = urlParams(prefetch.urls[0]);
+    const prefetchFull = urlParams(prefetch.fullUrls[0]);
+
+    expect(prefetchAdj.get("encoding")).toBe("JPEG");
+    expect(prefetchAdj.get("jpegQuality")).toBe("90");
+    expect(prefetchAdj.get("jpegSubsampling")).toBe("0");
+
+    expect(prefetchFull.get("encoding")).toBe("PNG");
+    expect(prefetchFull.get("jpegQuality")).toBeNull();
+    expect(prefetchFull.get("jpegSubsampling")).toBeNull();
+  });
+
+  it("uses lossless PNG in auto mode for smaller images", () => {
+    (rootStore.state as any).main.dataset = makeDataset(2048, 2048);
+
+    const [stack] = main.layerStackImages;
+    const adjParams = urlParams(stack.urls[0]!);
+    const prefetchAdj = urlParams(main.getFullLayerImages(0, 0, 0).urls[0]);
+
+    expect(main.effectiveDisplayTileEncoding).toBe("PNG");
+    expect(adjParams.get("encoding")).toBe("PNG");
+    expect(adjParams.get("jpegQuality")).toBeNull();
+    expect(prefetchAdj.get("encoding")).toBe("PNG");
+  });
+
+  it("honors explicit png and jpeg settings and persists them", () => {
+    // Large dataset forced to lossless PNG
+    main.setDisplayTileEncoding("png");
+    expect(localStorage.getItem("displayTileEncoding")).toBe('"png"');
+    expect(main.effectiveDisplayTileEncoding).toBe("PNG");
+    expect(urlParams(main.layerStackImages[0].urls[0]!).get("encoding")).toBe(
+      "PNG",
+    );
+
+    // Small dataset forced to JPEG; fullUrls stays lossless PNG
+    (rootStore.state as any).main.dataset = makeDataset(2048, 2048);
+    main.setDisplayTileEncoding("jpeg");
+    expect(localStorage.getItem("displayTileEncoding")).toBe('"jpeg"');
+    expect(main.effectiveDisplayTileEncoding).toBe("JPEG");
+    expect(urlParams(main.layerStackImages[0].urls[0]!).get("encoding")).toBe(
+      "JPEG",
+    );
+    expect(
+      urlParams(main.layerStackImages[0].fullUrls[0]!).get("encoding"),
+    ).toBe("PNG");
+  });
+});

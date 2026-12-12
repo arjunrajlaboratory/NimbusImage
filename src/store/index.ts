@@ -131,6 +131,14 @@ import {
 import { memDiag } from "@/utils/memoryDiagnostics";
 import { TCompositionMode } from "@/utils/compositionModes";
 import {
+  isDisplayTileEncodingSetting,
+  loadDisplayTileEncodingSetting,
+  resolveDisplayTileEncoding,
+  saveDisplayTileEncodingSetting,
+  TDisplayTileEncodingSetting,
+  TTileEncoding,
+} from "@/utils/displayTileEncoding";
+import {
   createSamToolStateFromToolConfiguration,
   warmSamModelCache,
 } from "@/pipelines/samPipeline";
@@ -1062,6 +1070,8 @@ export class Main extends VuexModule {
 
   compositionMode: TCompositionMode = "lighten";
   backgroundColor: string = "black";
+  displayTileEncoding: TDisplayTileEncodingSetting =
+    loadDisplayTileEncodingSetting();
 
   restrictAnnotationsToFilters: boolean = true;
   restrictAnnotationsToActive: boolean = true;
@@ -1532,6 +1542,18 @@ export class Main extends VuexModule {
   @Mutation
   public setBackgroundColor(value: string) {
     this.backgroundColor = value;
+  }
+
+  @Mutation
+  public setDisplayTileEncoding(value: TDisplayTileEncodingSetting) {
+    if (!isDisplayTileEncodingSetting(value)) {
+      return;
+    }
+    if (this.displayTileEncoding === value) {
+      return;
+    }
+    this.displayTileEncoding = value;
+    saveDisplayTileEncodingSetting(value);
   }
 
   @Mutation
@@ -4576,6 +4598,10 @@ export class Main extends VuexModule {
     };
   }
 
+  get effectiveDisplayTileEncoding(): TTileEncoding {
+    return resolveDisplayTileEncoding(this.displayTileEncoding, this.dataset);
+  }
+
   get getFullLayerImages() {
     return (time: number, xy: number, z: number) => {
       const results: {
@@ -4590,6 +4616,7 @@ export class Main extends VuexModule {
       if (!this.dataset || !this.configuration || !this.api.histogramsLoaded) {
         return results;
       }
+      const displayEncoding = this.effectiveDisplayTileEncoding;
       this.layers.forEach((layer) => {
         const images = getLayerImages(layer, this.dataset!, time, xy, z);
         const hist = this.api.getResolvedLayerHistogram(images);
@@ -4606,8 +4633,10 @@ export class Main extends VuexModule {
                 layer,
                 this.dataset,
                 this.shareLinkTileToken,
+                displayEncoding,
               )!,
             );
+            // Keep full-range tiles lossless PNG because snapping screenshots fullLayer.
             results.fullUrls.push(
               this.api.tileTemplateUrl(
                 image,
@@ -4621,6 +4650,7 @@ export class Main extends VuexModule {
                 layer,
                 this.dataset,
                 this.shareLinkTileToken,
+                "PNG",
               )!,
             );
           });
@@ -4635,6 +4665,7 @@ export class Main extends VuexModule {
       return [];
     }
 
+    const displayEncoding = this.effectiveDisplayTileEncoding;
     return this.layers.map((layer) => {
       const images = getLayerImages(
         layer,
@@ -4661,8 +4692,10 @@ export class Main extends VuexModule {
             layer,
             this.dataset,
             this.shareLinkTileToken,
+            displayEncoding,
           ),
         ),
+        // Keep full-range tiles lossless PNG because snapping screenshots fullLayer.
         fullUrls: images.map((image) =>
           this.api.tileTemplateUrl(
             image,
@@ -4676,6 +4709,7 @@ export class Main extends VuexModule {
             layer,
             this.dataset,
             this.shareLinkTileToken,
+            "PNG",
           ),
         ),
         hist,

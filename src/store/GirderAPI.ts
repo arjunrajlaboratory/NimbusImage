@@ -50,6 +50,7 @@ import progressStore from "@/store/progress";
 import { Promise as BluebirdPromise } from "bluebird";
 import { AxiosRequestConfig, AxiosResponse, isAxiosError } from "axios";
 import { fetchAllPages } from "@/utils/fetch";
+import type { TTileEncoding } from "@/utils/displayTileEncoding";
 import { stringify } from "qs";
 import { logError, logWarning } from "@/utils/log";
 import { markRaw } from "vue";
@@ -387,6 +388,7 @@ export default class GirderAPI {
     layer: IDisplayLayer | null,
     ds: IDataset | null,
     authToken?: string | null,
+    encoding: TTileEncoding = "PNG",
   ): string | undefined {
     if (hist === null) {
       return;
@@ -394,7 +396,15 @@ export default class GirderAPI {
     const url = new URL(
       `${this.client.apiRoot}/item/${toId(image.item)}/tiles/zxy`,
     );
-    url.searchParams.set("encoding", "PNG");
+    if (encoding === "JPEG") {
+      // Display tiles are opaque (edge=crop, black-to-color palette), so JPEG at
+      // q=90 with 4:4:4 subsampling avoids chroma subsampling bleed while cutting encode CPU and bytes.
+      url.searchParams.set("encoding", "JPEG");
+      url.searchParams.set("jpegQuality", "90");
+      url.searchParams.set("jpegSubsampling", "0");
+    } else {
+      url.searchParams.set("encoding", "PNG");
+    }
     const style = <ITileOptionsBands>(
       toStyle(color, contrast, hist, layer, ds, image)
     );
