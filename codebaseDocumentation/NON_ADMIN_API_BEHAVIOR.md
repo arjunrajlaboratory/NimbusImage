@@ -38,8 +38,10 @@ All `GET /job*` endpoints are decorated `@access.public(scope=REST_LIST_JOB_TOKE
 ## How to verify the API key's scopes
 
 ```bash
-TOKEN=$(curl -s -X POST -H "Content-Length: 0" \
-  "http://localhost:8080/api/v1/api_key/token?key=$API_KEY" \
+# The key goes in the form body, not the URL: URLs end up in error
+# messages, retry logs and access logs.
+TOKEN=$(curl -s --data-urlencode "key=$API_KEY" \
+  http://localhost:8080/api/v1/api_key/token \
   | python3 -c 'import sys,json;print(json.load(sys.stdin)["authToken"]["token"])')
 
 curl -s -H "Girder-Token: $TOKEN" \
